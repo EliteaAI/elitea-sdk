@@ -15,7 +15,7 @@ Every answer is checked for shape: a JSON object with the schema's required fiel
 is the caller's (its model coerces and filters values). A reply without such an object is sent back
 with a correction (no JSON / invalid JSON / missing fields / cut off), up to ``max_attempts``; after
 the last attempt the reply text is returned so the caller reports it as it always has. After one
-provider rejection the run stays on the JSON prompt.
+provider rejection, or a reply that ignored the forced tool, the run stays on the JSON prompt.
 """
 import json
 import logging
@@ -172,7 +172,7 @@ class _Reply:
     text: str
     method: str
     finish_reason: Optional[str]
-    rejected: bool = False  # the provider 400-rejected the tool / schema transform on this call
+    stay_on_json: bool = False  # the provider rejected the transform or the model ignored the forced tool
 
 
 def _call_json_prompt(llm, messages, schema, config) -> _Reply:
@@ -195,7 +195,7 @@ def _call_once(llm, messages, schema, wire_schema, config, json_only: bool) -> _
                 raise
             logger.warning("Structured output via json_schema failed; using the JSON prompt")
             reply = _call_json_prompt(llm, messages, schema, config)
-            reply.rejected = not isinstance(exc, OutputParserException)
+            reply.stay_on_json = not isinstance(exc, OutputParserException)
             return reply
         if isinstance(data, dict):
             return _Reply(data=data, text=json.dumps(data, ensure_ascii=False), method="native_schema", finish_reason=None)
@@ -208,7 +208,7 @@ def _call_once(llm, messages, schema, wire_schema, config, json_only: bool) -> _
             raise
         logger.warning("Forced tool call rejected by the provider; using the JSON prompt")
         reply = _call_json_prompt(llm, messages, schema, config)
-        reply.rejected = True
+        reply.stay_on_json = True
         return reply
     finish_reason = _finish_reason(reply)
     for call in getattr(reply, 'tool_calls', None) or []:
@@ -221,7 +221,9 @@ def _call_once(llm, messages, schema, wire_schema, config, json_only: bool) -> _
                         if isinstance(c.get('args'), str)), '')
         return _Reply(data=None, text=partial, method="tool", finish_reason=finish_reason)
     logger.warning("Model answered without the forced tool call; using the JSON prompt")
-    return _call_json_prompt(llm, messages, schema, config)
+    reply = _call_json_prompt(llm, messages, schema, config)
+    reply.stay_on_json = True  # it will most likely ignore tool_choice again
+    return reply
 
 
 def _is_cut_off(reply: _Reply) -> bool:
@@ -265,7 +267,7 @@ def invoke_structured(llm: Any, messages: List, schema: dict, config: Any = None
     reply = None
     for attempt in range(1, max_attempts + 1):
         reply = _call_once(llm, conversation, schema, wire_schema, config, json_only)
-        json_only = json_only or reply.rejected  # one rejected call per run, not per attempt
+        json_only = json_only or reply.stay_on_json  # one wasted forced call per run, not per attempt
         data, correction = _check(reply, schema)
         logger.info("structured output: attempt=%d method=%s ok=%s", attempt, reply.method, data is not None)
         if data is not None:
@@ -284,15 +286,28 @@ class StructuredAnswerRunnable:
     JSON text, or the last reply text when every attempt failed — so callers parse it as before.
     """
 
-    def __init__(self, llm: Any, instructions: str, schema: dict, max_attempts: int = MAX_ATTEMPTS):
+    def __init__(self, llm: Any, instructions: str, schema: dict, max_attempts: int = MAX_ATTEMPTS,
+                 input_guard: Any = None):
         self.llm = llm
         self.instructions = instructions
         self.schema = schema
         self.max_attempts = max_attempts
+        self.input_guard = input_guard  # InputGuardMiddleware (#6886): no agent middleware runs on this path
+
+    def _guarded(self, history: List, config: Any) -> List:
+        """``history`` as the model may see it: redacted per the input guardrail; a block raises."""
+        if self.input_guard is None or not history:
+            return history
+        # the trailing user message is the current turn; without one, everything is history
+        split = -1 if isinstance(history[-1], HumanMessage) else len(history)
+        prior, current = history[:split], history[split:]
+        updates = self.input_guard.before_model({'input': current, 'messages': prior}, config) or {}
+        return list(updates.get('transient_messages', prior)) + list(updates.get('input', current))
 
     def invoke(self, input: dict, config: Any = None) -> dict:  # pylint: disable=W0622
         history = list((input or {}).get("messages") or [])
-        messages = ([SystemMessage(content=self.instructions)] if self.instructions else []) + history
+        messages = ([SystemMessage(content=self.instructions)] if self.instructions else []) + \
+            self._guarded(history, config)
         result = invoke_structured(self.llm, messages, self.schema, config=config, max_attempts=self.max_attempts)
         output = json.dumps(result.data, ensure_ascii=False) if result.data is not None else (result.text or "")
         thread_id = ((config or {}).get("configurable") or {}).get("thread_id")
