@@ -2153,7 +2153,10 @@ class EliteAClient:
         """
         if output_schema:
             from ..langchain.structured import StructuredAnswerRunnable  # pylint: disable=C0415
-            return StructuredAnswerRunnable(llm=llm, instructions=instructions, schema=output_schema)
+            guard = []
+            self._inject_input_guard(guard, conversation_id)
+            return StructuredAnswerRunnable(llm=llm, instructions=instructions, schema=output_schema,
+                                            input_guard=guard[0] if guard else None)
         auto_approve_sensitive_actions = normalize_auto_approve(auto_approve_sensitive_actions)
         if tools is None:
             tools = []

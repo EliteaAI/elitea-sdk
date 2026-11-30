@@ -417,3 +417,62 @@ class TestReviewFixes:
             {"messages": [HumanMessage(content='u')]}, {})
 
         assert ok["structured_ok"] is True and failed["structured_ok"] is False
+
+
+# PR #1002 review: a model that ignores the forced tool stays on the JSON prompt
+def test_model_ignoring_forced_tool_stays_on_json_prompt():
+    llm = _Recorder(bound_replies=[AIMessage(content=PROSE)],
+                    replies=[AIMessage(content=PROSE), AIMessage(content=json.dumps(VALID))])
+
+    result = invoke_structured(llm, MESSAGES, SCHEMA)
+
+    assert result.data == VALID and result.attempts == 2
+    assert [kind for kind, _ in llm.invocations] == ["bound", "plain", "plain"]
+
+
+# PR #1002 review: the structured path applies the input guardrail (#6886)
+class TestStructuredInputGuard:
+    @staticmethod
+    def _vectors():
+        from pathlib import Path
+        from elitea_sdk.runtime.guardrails import input_detector
+        vectors = json.loads((Path(input_detector.__file__).parent / 'input_guardrail_vectors.json').read_text())
+        return {rule: ''.join(next(v for v in vectors['positive'] if v['rule_id'] == rule)['parts'])
+                for rule in ('github_token', 'email')}
+
+    @staticmethod
+    def _runnable(monkeypatch, policy):
+        from elitea_sdk.runtime.clients import client as client_module
+        from elitea_sdk.runtime.langchain import structured
+        from elitea_sdk.runtime.toolkits import security
+        seen = {}
+        monkeypatch.setattr(security, 'has_input_guard_config', lambda: True)
+        monkeypatch.setattr(security, 'get_input_guard_policy', lambda: policy)
+        monkeypatch.setattr(structured, 'invoke_structured', lambda llm, messages, schema, **k: (
+            seen.setdefault('messages', messages), structured.StructuredResult(data=VALID, text='', method='tool'))[1])
+        client = object.__new__(client_module.EliteAClient)
+        client.project_id = 1
+        return client.predict_agent(llm=object(), instructions='sys', output_schema=SCHEMA), seen
+
+    def test_block_policy_raises_before_the_model_call(self, monkeypatch):
+        from elitea_sdk.runtime.exceptions import InputGuardrailBlocked
+        runnable, seen = self._runnable(monkeypatch, {'enabled': True})
+
+        with pytest.raises(InputGuardrailBlocked):
+            runnable.invoke({"messages": [HumanMessage(content=f"deploy with {self._vectors()['github_token']}")]}, {})
+
+        assert 'messages' not in seen
+
+    def test_redact_policy_changes_what_the_llm_receives(self, monkeypatch):
+        vectors = self._vectors()
+        runnable, seen = self._runnable(
+            monkeypatch, {'enabled': True, 'categories': {'credentials': 'redact', 'personal_data': 'redact'}})
+        history = [HumanMessage(content=f"mail {vectors['email']}"), AIMessage(content='ok'),
+                   HumanMessage(content=f"key {vectors['github_token']}")]
+
+        runnable.invoke({"messages": history}, {})
+
+        sent = [m.content for m in seen['messages']]
+        assert sent[0] == 'sys' and sent[2] == 'ok'
+        assert vectors['email'] not in sent[1] and '[REDACTED:personal_data]' in sent[1]
+        assert vectors['github_token'] not in sent[3] and '[REDACTED:credentials]' in sent[3]
