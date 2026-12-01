@@ -2605,6 +2605,8 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
         if len(totals) > 1:
             return "the total number of issues changed while the pages were read"
         total = next(iter(totals))
+        # lean: an issue that leaves a read page while another joins a later page keeps the total,
+        # so one skipped issue goes unseen; upgrade this end check if that shows in practice.
         return None if distinct == total else f"Jira returned {distinct} of {total} issues"
 
     def _process_issue_for_indexing(self, issue: dict, fields_to_index=None) -> Document:

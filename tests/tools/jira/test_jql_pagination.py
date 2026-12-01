@@ -364,7 +364,7 @@ class TestJqlListingGaps:
             _search("3", _ScriptedClient(answer))
 
     def test_an_api_error_is_still_a_value_error(self):
-        with pytest.raises(ValueError, match="Failed to fetch issues from Jira"):
+        with pytest.raises(ValueError, match="Jira API error: refused"):
             _search("3", _ScriptedClient(ApiError("refused")))
 
 
