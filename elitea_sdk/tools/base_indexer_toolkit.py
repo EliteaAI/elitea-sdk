@@ -3128,8 +3128,12 @@ class BaseIndexerToolkit(VectorStoreWrapperBase):
         """The change marker of a base document the loader yielded."""
         return self._stored_marker(document.metadata)
 
-    def _is_unchecked_row(self, entry: dict[str, Any]) -> bool:
-        """True for a base row that the source listing does not cover; the check leaves it out."""
+    def _is_unchecked_row(self, entry: dict[str, Any], index_configuration: dict[str, Any] | None = None) -> bool:
+        """True for a base row that the source listing does not cover; the check leaves it out.
+
+        ``index_configuration`` is the saved configuration of the index, for a toolkit whose settings
+        decide which rows its listing covers.
+        """
         return False
 
     def _describe_unchecked_rows(self, listing: index_change_check.SourceListing,
@@ -3186,7 +3190,7 @@ class BaseIndexerToolkit(VectorStoreWrapperBase):
         for key, entry in indexed_data.items():
             if not self._is_base_row(key, entry, dependent_keys):
                 continue
-            if self._is_unchecked_row(entry):
+            if self._is_unchecked_row(entry, configuration):
                 excluded_rows.append(entry)
                 continue
             indexed[key] = self._indexed_item(key, entry, listing)

@@ -603,6 +603,48 @@ class TestIndexRun:
 
         assert toolkit.check_for_changes(INDEX_NAME)["reason"].endswith(ending)
 
+    @pytest.mark.parametrize("limit_files", [0, -1])
+    def test_the_change_check_of_a_pages_only_index_leaves_the_library_rows_out(
+            self, world, monkeypatch, limit_files):
+        toolkit = world[0]
+        toolkit.index_data(index_name=INDEX_NAME, include_site_pages=True)
+        monkeypatch.setattr(SharepointApiWrapper, "_stored_index_configuration",
+                            staticmethod(lambda metadata: {"include_site_pages": True, "limit_files": limit_files}))
+
+        report = toolkit.check_for_changes(INDEX_NAME)
+
+        assert report["counts"]["removed"] == 0 and report["items"]["removed"] == []
+        assert report["status"] == "up_to_date"
+        assert "Site pages are not checked, and so are the library files" in report["warnings"]
+        assert "This index lists no library file (its file limit is 0)" in report["reason"]
+
+    @pytest.mark.parametrize("configuration, expected", [
+        ({"include_site_pages": True, "limit_files": 0}, True),
+        ({"include_site_pages": True, "limit_files": -5}, True),
+        ({"include_site_pages": True, "limit_files": 1}, False),
+        ({"include_site_pages": True}, False),
+        ({"include_site_pages": True, "limit_files": None}, False),
+        ({"include_site_pages": False, "limit_files": 0}, False),
+        ({"limit_files": 0}, False),
+        (None, False),
+    ])
+    def test_only_a_pages_only_configuration_leaves_the_library_rows_out(self, configuration, expected):
+        toolkit = toolkit_for(PagesBackend())
+
+        assert toolkit._is_unchecked_row({"metadata": {"Name": "a.txt"}}, configuration) is expected
+
+    def test_the_change_check_of_an_index_with_files_still_compares_the_library_rows(self, world, monkeypatch):
+        toolkit, backend, _ = world
+        toolkit.index_data(index_name=INDEX_NAME, include_site_pages=True)
+        backend.files = backend.files[1:]
+        monkeypatch.setattr(SharepointApiWrapper, "_stored_index_configuration",
+                            staticmethod(lambda metadata: {"include_site_pages": True}))
+
+        report = toolkit.check_for_changes(INDEX_NAME)
+
+        assert report["counts"]["removed"] == 1
+        assert "library files" not in json.dumps(report["warnings"])
+
     def test_a_linked_file_listed_after_the_option_is_turned_off_loses_the_link_source_type(self, world):
         toolkit, backend, store = world
         toolkit.index_data(index_name=INDEX_NAME, include_site_pages=True)

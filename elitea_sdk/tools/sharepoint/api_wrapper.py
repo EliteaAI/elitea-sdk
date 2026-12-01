@@ -1411,9 +1411,21 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             key=key, name=str(metadata.get('Name') or ''), path=str(metadata.get('Path') or ''),
             marker=self._stored_marker(metadata, listing.digests.get(key)))
 
-    def _is_unchecked_row(self, entry) -> bool:
-        return (entry.get('metadata') or {}).get('source_type') in (
-            'onenote', SITE_PAGE_SOURCE, SITE_PAGE_LINK_SOURCE)
+    @staticmethod
+    def _lists_no_files(index_configuration) -> bool:
+        """True for the saved settings of a pages-only run: site pages on and no library file listed."""
+        configuration = index_configuration or {}
+        limit = configuration.get('limit_files')
+        return bool(configuration.get('include_site_pages')) and (
+            DEFAULT_LIMIT_FILES if limit is None else limit) <= 0
+
+    def _is_unchecked_row(self, entry, index_configuration=None) -> bool:
+        """OneNote and site page rows, and every row when the saved settings list no library file.
+
+        A pages-only index lists no file, so the check cannot say which library rows are gone.
+        """
+        return ((entry.get('metadata') or {}).get('source_type') in (
+            'onenote', SITE_PAGE_SOURCE, SITE_PAGE_LINK_SOURCE) or self._lists_no_files(index_configuration))
 
     def _describe_unchecked_rows(self, listing, index_configuration, rows) -> None:
         kinds = {(row.get('metadata') or {}).get('source_type') for row in rows}
@@ -1421,6 +1433,11 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         if index_configuration.get('include_site_pages'):
             if not onenote_on and 'onenote' not in kinds:
                 listing.unchecked_reason = f"{listing.unchecked_note}, so changes there are not reported."
+            if self._lists_no_files(index_configuration) and kinds - {'onenote', SITE_PAGE_SOURCE, SITE_PAGE_LINK_SOURCE}:
+                listing.unchecked_note = f"{listing.unchecked_note}, and so are the library files"
+                listing.unchecked_reason += (
+                    " This index lists no library file (its file limit is 0), so changes to library files "
+                    "are not reported.")
             return
         if not kinds & {SITE_PAGE_SOURCE, SITE_PAGE_LINK_SOURCE}:
             return
