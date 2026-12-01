@@ -1421,19 +1421,25 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         blockers = list(gaps)
         if kwargs.get('include_onenote'):
             blockers.append("OneNote pages are included in the index and are not checked")
-        unchecked = "OneNote pages"
-        reason = ("OneNote pages are not checked, so changes there are not reported."
-                  if kwargs.get('include_onenote') else
-                  "OneNote pages are in the index but OneNote is now off, so the next complete "
-                  "full run can delete them.")
         if kwargs.get('include_site_pages'):
             blockers.append("Site pages are included in the index and are not checked")
             unchecked = "OneNote pages and site pages" if kwargs.get('include_onenote') else "Site pages"
-            reason = f"{unchecked} are not checked, so changes there are not reported."
+            note = f"{unchecked} are not checked"
+            reason = f"{note}, so changes there are not reported."
+            if not kwargs.get('include_onenote'):
+                reason += " OneNote pages left in the index can be deleted by the next complete full run."
+        elif kwargs.get('include_onenote'):
+            note = "OneNote pages are not checked"
+            reason = f"{note}, so changes there are not reported."
+        else:
+            # The saved settings do not tell which of the two sources left the unchecked rows
+            note = "OneNote pages or site pages are not checked"
+            reason = ("OneNote pages or site pages are in the index but are now off, so the next complete "
+                      "full run can delete them.")
         return index_change_check.SourceListing(
             items=items, complete=not gaps, gaps=gaps, id_family=type(self._backend).__name__,
             attest_blockers=blockers, digests=digests,
-            unchecked_note=f"{unchecked} are not checked", unchecked_reason=reason)
+            unchecked_note=note, unchecked_reason=reason)
 
     # ------------------------------------------------------------------ #
     #  Site pages                                                          #
@@ -1452,7 +1458,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         walk = walk_site_pages(backend.library_list_client, self.site_url, backend.find_linked_file, settings)
         sections, unchecked = navigation.document_sections(backend.find_linked_file)
         if unchecked:
-            walk.gap(f"{unchecked} navigation link(s) could not be checked: Microsoft Graph did not answer")
+            # Not a gap: a navigation link gives a section and adds no item, so removal stays possible
+            walk.note(f"{unchecked} navigation link(s) could not be checked: Microsoft Graph did not answer")
         for warning in (navigation.warning, *walk.warnings):
             if warning:
                 stats.add_source_warning(warning)

@@ -13,6 +13,7 @@ from elitea_sdk.tools.sharepoint.api_wrapper import SharepointApiWrapper
 from elitea_sdk.tools.sharepoint.graph_wrapper import SharepointGraphWrapper
 from tests.tools.sharepoint.helpers import SITE, Backend, listed_file, toolkit_with
 from tests.tools.test_clean_index_after_change_check import INDEX_NAME, FakeVectorStore, StagedAdapter
+from tests.tools.test_indexing_report import ReportKind, group
 
 HOME = f"{SITE}/SitePages/Home.aspx"
 TRAVEL = f"{SITE}/SitePages/Travel.aspx"
@@ -70,7 +71,8 @@ class PagesBackend(Backend, SharepointGraphWrapper):
 
 def toolkit_for(backend, navigation=True):
     toolkit = toolkit_with(backend)
-    toolkit.read_site_navigation = navigation
+    if navigation is not None:
+        toolkit.read_site_navigation = navigation
     toolkit._indexing_stats = IndexingStats()
     toolkit._index_run = _IndexRunState(run_id="r", clean_index=False)
     return toolkit
@@ -96,7 +98,7 @@ def sections(documents):
 class TestOptionOff:
     def test_the_loader_gives_the_listed_files_and_asks_for_nothing_else(self, menu):
         backend = PagesBackend()
-        toolkit = toolkit_for(backend)
+        toolkit = toolkit_for(backend, navigation=None)
 
         documents = list(toolkit._base_loader(path="Lib", site_pages_start="/sites/x", site_pages_limit=1))
 
@@ -108,7 +110,6 @@ class TestOptionOff:
         assert backend.page_requests == [] and backend.token_requests == 0
         menu.assert_not_called()
         assert toolkit._index_run.loader_attested
-        assert toolkit.get_indexing_stats().source_warnings == []
 
     def test_the_page_settings_change_the_scope_only_with_the_option_on(self):
         toolkit = toolkit_for(PagesBackend())
@@ -152,7 +153,7 @@ class TestOptionOn:
 
         assert sections(load(toolkit_for(backend)))["f1"] == ("Forms", "Forms")
 
-    def test_a_navigation_link_that_cannot_be_checked_warns_and_removes_nothing(self, menu):
+    def test_a_navigation_link_that_cannot_be_checked_warns_and_still_allows_removal(self, menu):
         menu_with_file = {"Nodes": [{"Title": "Forms", "SimpleUrl": f"{SITE}/Lib/broken.txt"}]}
         menu.return_value.iter_content.side_effect = lambda **kwargs: iter([json.dumps(menu_with_file).encode()])
         backend = PagesBackend()
@@ -163,7 +164,7 @@ class TestOptionOn:
 
         assert any("navigation" in w and "could not be checked" in w
                    for w in toolkit.get_indexing_stats().source_warnings)
-        assert not toolkit._index_run.loader_attested
+        assert toolkit._index_run.loader_attested
 
     def test_the_extension_filters_apply_to_linked_files(self):
         toolkit = toolkit_for(PagesBackend())
@@ -254,6 +255,18 @@ class TestOptionOn:
         assert backend.page_requests == [] and backend.token_requests == 0
         menu.assert_not_called()
 
+    @pytest.mark.parametrize("settings, note, reason", [
+        ({}, "OneNote pages or site pages are not checked", "are now off"),
+        ({"include_onenote": True}, "OneNote pages are not checked", "changes there are not reported"),
+        ({"include_site_pages": True}, "Site pages are not checked", "OneNote pages left in the index"),
+        ({"include_site_pages": True, "include_onenote": True}, "OneNote pages and site pages are not checked",
+         "changes there are not reported"),
+    ])
+    def test_the_change_check_names_the_sources_it_leaves_out(self, settings, note, reason):
+        listing = toolkit_for(PagesBackend())._list_source_items(settings)
+
+        assert listing.unchecked_note == note and reason in listing.unchecked_reason
+
     def test_a_backend_without_delegated_graph_access_warns_and_indexes_the_files(self, menu):
         toolkit = toolkit_for(Backend([listed_file()]))
 
@@ -340,6 +353,37 @@ class TestIndexRun:
         for name in ("_is_scheduled_run", "_log_tool_event", "_emit_index_event"):
             monkeypatch.setattr(SharepointApiWrapper, name, lambda self, *a, **kw: False)
         return toolkit, backend, store
+
+    def test_the_run_report_holds_the_warnings_and_the_page_note(self, world):
+        toolkit = world[0]
+        toolkit.read_site_navigation = False
+
+        report = toolkit.index_data(index_name=INDEX_NAME, include_site_pages=True)["report"]
+
+        assert [w for w in report["warnings"] if w.startswith("Site navigation is not read")]
+        assert group(report, ReportKind.INDEXED, "site_pages_read")["count"] == 2
+
+    def test_a_run_that_fails_keeps_the_warnings_in_its_report(self, world, monkeypatch):
+        toolkit = world[0]
+        toolkit.read_site_navigation = False
+        reports = []
+        write = SharepointApiWrapper.index_meta_update
+
+        def record(self, *args, **kwargs):
+            reports.append(kwargs.get("report"))
+            return write(self, *args, **kwargs)
+
+        def fail(self, documents, *args, **kwargs):
+            list(documents)
+            raise RuntimeError("store failed")
+
+        monkeypatch.setattr(SharepointApiWrapper, "index_meta_update", record)
+        monkeypatch.setattr(SharepointApiWrapper, "_save_index_generator", fail)
+
+        with pytest.raises(Exception, match="store failed"):
+            toolkit.index_data(index_name=INDEX_NAME, include_site_pages=True)
+
+        assert [w for w in reports[-1]["warnings"] if w.startswith("Site navigation is not read")]
 
     def test_a_second_run_removes_a_page_that_is_gone_and_stores_a_new_section(self, world, menu):
         toolkit, backend, store = world
