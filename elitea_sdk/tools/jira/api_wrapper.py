@@ -2292,8 +2292,8 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
 
     def _collect_orphan_candidates(self, indexed_data: Dict[str, Dict[str, Any]],
                                    seen_keys: set) -> tuple:
-        """The rows to remove for the issues this run did not see: the issue rows, and the
-        comment and attachment rows of those issues. The count is of issue rows only.
+        """The rows an attested run removes for the issues it did not see: the issue rows, and
+        the comment and attachment rows of those issues. The count is the number of issues.
         """
         orphan_ids, orphan_issue_count = super()._collect_orphan_candidates(indexed_data, seen_keys)
         # The base list leaves out rows with a parent, so they would stay searchable after
