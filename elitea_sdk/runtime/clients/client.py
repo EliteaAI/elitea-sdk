@@ -1803,7 +1803,7 @@ class EliteAClient:
     def bucket_exists(self, bucket_name):
         try:
             resp = self._process_requst(
-                self._request('get', f'{self.bucket_url}', headers=self.headers, verify=False)
+                self._request('get', f'{self.bucket_url}', params={'with_size': 'false'}, headers=self.headers, verify=False)
             )
             for each in resp.get('rows', []):
                 if each['name'] == bucket_name:
