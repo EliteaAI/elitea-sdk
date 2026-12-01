@@ -92,7 +92,7 @@ class SetupContext:
         self.session_id = session_id
 
         # Add timestamp for unique naming
-        self.env_vars["TIMESTAMP"] = datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.env_vars["TIMESTAMP"] = datetime.now().strftime("%Y%m%d_%H%M%S")
         
         # Store session ID in env vars for propagation
         if session_id:
