@@ -17,11 +17,13 @@ from requests import HTTPError, Response, Timeout
 from elitea_sdk.runtime.langchain.interfaces import llm_processor
 from elitea_sdk.runtime.tools.vectorstore_base import VectorStoreWrapperBase
 from elitea_sdk.tools.confluence.api_wrapper import ConfluenceAPIWrapper
+from elitea_sdk.tools.non_code_indexer_toolkit import NonCodeIndexerToolkit
 
 BASE_URL = "https://example.test/wiki"
 SPACE = {"space_key": "S"}
 WHEN = "2024-03-05T10:00:00.000+02:00"
 LATER = "2024-04-01T10:00:00.000+02:00"
+CLOUD_LATER = "2024-04-01T08:00:00.000Z"
 
 
 def restrictions(users=(), groups=()):
@@ -150,7 +152,8 @@ def run_check(monkeypatch, client, config, rows, unindexed=None):
     meta = {"metadata": {"index_configuration": json.dumps(config), "unindexed_items": json.dumps(unindexed or {})}}
     monkeypatch.setattr(VectorStoreWrapperBase, "_ensure_vectorstore_initialized", lambda self: None)
     monkeypatch.setattr(VectorStoreWrapperBase, "get_index_meta", lambda self, name: meta)
-    monkeypatch.setattr(ConfluenceAPIWrapper, "_get_indexed_data", lambda self, name: rows)
+    # The parent holds the stored-row read, so the Confluence override still runs
+    monkeypatch.setattr(NonCodeIndexerToolkit, "_get_indexed_data", lambda self, name: rows)
     return make_wrapper(client).check_for_changes("idx")
 
 
@@ -260,6 +263,88 @@ def test_scope_change_reports_out_of_scope_pages_removed(monkeypatch):
                          config={"page_ids": ["1", "2"]}, saved={"page_ids": ["1"]})
 
     assert counts(report) == ("needs_clean_reindex", 0, 0, 1, 1)
+
+
+@pytest.mark.parametrize("config, change", [
+    (SPACE, lambda client: client.pages.update({"3": page(3)})),
+    ({"label": "l"}, lambda client: (client.pages.update({"3": page(3)}), client.labelled.append("3"))),
+    ({"cql": "type=page"}, lambda client: (client.pages.update({"3": page(3)}), client.found_by_cql.append("3"))),
+], ids=["space", "label", "cql"])
+def test_new_page_is_added_in_each_scope_and_listed_by_title(monkeypatch, config, change):
+    report = check_after(monkeypatch, FakeConfluence(page(1), page(2)), change, config=config)
+
+    assert counts(report) == ("add_only", 1, 0, 0, 2)
+    assert report["items"] == {"added": ["Page 3"], "changed": [], "removed": []}
+    assert report["listing_complete"] is True
+
+
+def test_several_new_pages_are_all_counted_added(monkeypatch):
+    def add_three(client):
+        client.pages.update({str(n): page(n, CLOUD_LATER) for n in (3, 4, 5)})
+
+    report = check_after(monkeypatch, FakeConfluence(page(1), page(2)), add_three)
+
+    assert counts(report) == ("add_only", 3, 0, 0, 2)
+    assert sorted(report["items"]["added"]) == ["Page 3", "Page 4", "Page 5"]
+
+
+def test_cloud_style_version_instant_marks_the_page_changed(monkeypatch):
+    report = check_after(monkeypatch, FakeConfluence(page(1), page(2)), edit("2", version={"when": CLOUD_LATER}))
+
+    assert counts(report) == ("needs_clean_reindex", 0, 1, 0, 1)
+
+
+def test_renamed_and_edited_page_is_listed_once_as_changed_under_its_new_title(monkeypatch):
+    report = check_after(monkeypatch, FakeConfluence(page(1), page(2)),
+                         edit("2", version={"when": LATER}, title="Renamed page"))
+
+    assert report["items"] == {"added": [], "changed": ["Renamed page"], "removed": []}
+
+
+def test_edit_and_new_page_in_one_check_give_a_clean_reindex_with_both_counts(monkeypatch):
+    def edit_and_add(client):
+        client.pages["2"]["version"] = {"when": LATER}
+        client.pages["3"] = page(3)
+
+    report = check_after(monkeypatch, FakeConfluence(page(1), page(2)), edit_and_add)
+
+    assert counts(report) == ("needs_clean_reindex", 1, 1, 0, 1)
+    assert report["items"]["added"] == ["Page 3"]
+
+
+def test_deleted_page_and_new_page_in_one_check_are_removed_and_added(monkeypatch):
+    def swap(client):
+        client.pages.pop("2")
+        client.pages["3"] = page(3)
+
+    report = check_after(monkeypatch, FakeConfluence(page(1), page(2)), swap)
+
+    assert counts(report) == ("needs_clean_reindex", 1, 0, 1, 1)
+    assert report["items"] == {"added": ["Page 3"], "changed": [], "removed": ["Page 2"]}
+
+
+def test_several_deleted_pages_are_all_counted_removed(monkeypatch):
+    def delete_two(client):
+        client.pages.pop("2")
+        client.pages.pop("3")
+
+    report = check_after(monkeypatch, FakeConfluence(page(1), page(2), page(3)), delete_two)
+
+    assert counts(report) == ("needs_clean_reindex", 0, 0, 2, 1)
+    assert sorted(report["items"]["removed"]) == ["Page 2", "Page 3"]
+
+
+def test_unlisted_page_without_a_verdict_is_kept_and_adds_one_gap():
+    client = FakeConfluence(page(1), page(2))
+    wrapper = make_wrapper(client)
+    # Only the listing ran, so no unlisted page has been asked about
+    listing = wrapper._list_source_items(SPACE)
+
+    assert wrapper._is_unchecked_row({"metadata": {"id": "9"}}) is True
+    assert wrapper._is_unchecked_row({"metadata": {"id": "8"}}) is True
+    assert wrapper._is_unchecked_row({"metadata": {"id": "1"}}) is False
+    assert len(listing.gaps) == 1
+    assert [call for call, _ in client.calls].count("page") == 0
 
 
 ID_SEARCH = {"cql": 'id in ("1","2","3")', "includeArchivedSpaces": True}
@@ -625,10 +710,13 @@ def test_index_run_does_not_skip_a_saved_page_id_with_an_empty_answer(caplog):
     # The client library returns None for a successful answer without a body
     client.get_page_by_id = lambda page_id, expand=None: None
 
-    with pytest.raises(TypeError):
-        loaded_ids(make_wrapper(client), {"page_ids": ["1"]})
+    wrapper = make_wrapper(client)
+
+    with pytest.raises(Exception):
+        loaded_ids(wrapper, {"page_ids": ["1"]})
 
     assert "answers 404" not in caplog.text
+    assert "1" not in wrapper._run_loader[1].skipped_page_ids
 
 
 def test_index_run_fails_on_a_404_for_a_page_that_only_the_label_names():

@@ -59,10 +59,11 @@ BLANK_PAGE_KEY = '_blank_page'
 # The change check reads this many pages in one listing call
 LISTING_PAGE_SIZE = 100
 # Page calls that run at the same time: attachments and restrictions in the change check, and the
-# reads of unlisted pages in an index run
+# reads of unlisted pages in an index run and in the change check
 LISTING_WORKERS = 4
-# The loader, the listed page ids and the listing gaps of the running change check. A ContextVar, so
-# that checks that run in parallel on one toolkit do not read each other's listing.
+# The loader, the listed page ids, the listing gaps and the verdicts of the running change check. The
+# verdicts (page id to `_page_has_left` answer) stay None until the stored rows are read. A ContextVar,
+# so that checks that run in parallel on one toolkit do not read each other's listing.
 _CHECK_LISTING: ContextVar = ContextVar('confluence_check_listing', default=None)
 
 ATTACHMENT_DOWNLOAD_ATTEMPTS = 3
@@ -1541,7 +1542,7 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
             marker=_page_marker((page.get('version') or {}).get('when'), attachment_ids.get(str(page['id']), ())),
         ) for page in pages]
         # An empty or partial listing already reports no removed page, so no unlisted page is asked about
-        _CHECK_LISTING.set((loader, {item.key for item in items}, gaps) if items and not gaps else None)
+        _CHECK_LISTING.set((loader, {item.key for item in items}, gaps, None) if items and not gaps else None)
         return index_change_check.SourceListing(
             items=items, complete=not gaps, gaps=gaps, id_family='confluence content id', attest_blockers=blockers,
             unchecked_note="Some indexed pages are not in the listing and are not confirmed as gone, "
@@ -1549,24 +1550,44 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
             # Only these pages have their stored attachment ids compared, so both sides hold the same parts
             digests=dict.fromkeys(attachment_ids))
 
+    def _get_indexed_data(self, index_name: str):
+        """The stored rows. A change check also asks here about every page its listing lacks.
+
+        The pages are asked about together, a few at a time, like the unlisted pages of an index run,
+        so that a narrowed scope does not cost one round trip after the other.
+        """
+        indexed_data = super()._get_indexed_data(index_name)
+        state = _CHECK_LISTING.get()
+        if state is None or state[3] is not None:
+            return indexed_data
+        loader, listed, gaps, _ = state
+        dependent_keys = self._dependent_keys(indexed_data)
+        unlisted = {}
+        for key, entry in indexed_data.items():
+            page_id = (entry.get('metadata') or {}).get('id')
+            if page_id is not None and str(page_id) not in listed and self._is_base_row(key, entry, dependent_keys):
+                unlisted[str(page_id)] = None
+        unlisted = list(unlisted)
+        answers = self._in_listing_workers(lambda page_id: self._page_has_left(loader, page_id), unlisted)
+        _CHECK_LISTING.set((loader, listed, gaps, dict(zip(unlisted, answers))))
+        return indexed_data
+
     def _is_unchecked_row(self, entry: Dict[str, Any], index_configuration: Optional[Dict[str, Any]] = None) -> bool:
         """True for a page that the listing lacks and that is not confirmed to have left the filters.
 
-        An index run keeps such a page, so the change check does not count it as removed. A page that
-        could not be confirmed either way also adds a gap to the listing, so the check reports an
-        incomplete result.
+        An index run keeps such a page, so the change check does not count it as removed. The answer
+        comes from the verdicts that `_get_indexed_data` collected; a page without one counts as not
+        confirmed. A page that could not be confirmed either way also adds a gap to the listing, so the
+        check reports an incomplete result. A newer base class passes `index_configuration`; this check
+        does not need it.
         """
-        loader, listed, gaps = _CHECK_LISTING.get() or (None, None, None)
+        loader, listed, gaps, verdicts = _CHECK_LISTING.get() or (None, None, None, None)
         if loader is None:
             return False
         page_id = str(entry['metadata']['id'])
         if page_id in listed:
             return False
-        try:
-            left = self._page_has_left(loader, page_id)
-        except Exception:
-            logger.warning("Some Confluence page calls failed")
-            left = None
+        left = (verdicts or {}).get(page_id)
         gap = ("Some pages that the listing lacks could not be confirmed as removed, "
                "because a Confluence call failed or its answer was incomplete.")
         # The listing holds this same list and is compared after the last row is asked about
