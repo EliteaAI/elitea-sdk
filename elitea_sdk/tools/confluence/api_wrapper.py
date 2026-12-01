@@ -1409,8 +1409,9 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
     def _page_has_left(self, loader, page_id: str) -> Optional[bool]:
         """True when Confluence confirms that a run with the filters of `loader` no longer covers the page.
 
-        A 404 on a read by id confirms it. So does an answer that shows the page archived or trashed while
-        archived content is off, restricted while restricted content is off, or outside the saved filters.
+        A 404 on a read by id confirms it. So does an answer that shows the page archived while archived
+        content is off, restricted while restricted content is off, or outside the saved filters. A trashed
+        page has left unless the space is the one filter and archived and restricted content are both on.
         False means that no answer shows the page as left. A failed call confirms nothing: unless another
         answer shows that the page left, the method raises or returns None.
         """
@@ -1423,7 +1424,11 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
         if not found:
             return True
         page = found[0]
-        if not loader.include_archived_content and page.get('status') in ('archived', 'trashed'):
+        if page.get('status') == 'archived' and not loader.include_archived_content:
+            return True
+        # Only the space listing holds trashed pages, and a run without restricted content drops them
+        if page.get('status') == 'trashed' and not (
+                loader.include_archived_content and loader.include_restricted_content and loader.space_key):
             return True
         unchecked = 0
         if not loader.include_restricted_content:

@@ -764,6 +764,9 @@ def test_staged_run_removes_only_pages_confirmed_as_left_and_their_attachments(m
 
 @pytest.mark.parametrize("clean_index", [False, True], ids=["incremental", "clean"])
 def test_plain_adapter_run_removes_no_single_row(monkeypatch, clean_index):
+    """Pins the accepted limit that a plain adapter run removes no single row; it does not exercise
+    _collect_orphan_candidates.
+    """
     client = narrowed_source()
     wrapper, adapter = index_wrapper(monkeypatch, client, staging=False, rows=rows_with_attachments())
 
@@ -930,11 +933,17 @@ def check_then_run(monkeypatch, client, config, clean_index):
     ({**SPACE, "include_restricted_content": True}, second_page(status="archived")),
     (SPACE, changes(second_page(space={"key": "T"}), not_expanded, fail("restrictions", http_error(429)))),
     ({**SPACE, **ARCHIVED_ON}, lambda client: client.pages.pop("2")),
+    # A run without restricted content keeps current pages only
+    ({**SPACE, **ARCHIVED_ON}, second_page(status="trashed")),
+    # Only the space listing holds a trashed page
+    ({**BY_CQL, **ARCHIVED_ON, "include_restricted_content": True}, second_page(status="trashed")),
+    ({"page_ids": ["1", "2"], **ARCHIVED_ON, "include_restricted_content": True}, second_page(status="trashed")),
 ], ids=["deleted", "left-space", "left-label", "left-cql", "left-space-cql",
         "left-label-not-a-saved-id", "left-cql-not-a-saved-id", "restricted", "restricted-not-expanded",
         "restricted-archived-allowed",
         "archived", "trashed", "archived-restricted-allowed", "left-space-restriction-unknown",
-        "deleted-archived-allowed"])
+        "deleted-archived-allowed", "trashed-archived-allowed", "trashed-archived-cql",
+        "trashed-archived-saved-id"])
 def test_page_confirmed_as_left_is_removed_by_the_check_and_the_run(monkeypatch, config, change, clean_index):
     client = FakeConfluence(page(1), page(2))
     change(client)
@@ -956,7 +965,7 @@ def test_page_confirmed_as_left_is_removed_by_the_check_and_the_run(monkeypatch,
     (BY_CQL, second_page()),
     ({**SPACE, "include_restricted_content": True}, second_page(**RESTRICTED)),
     ({**SPACE, **ARCHIVED_ON}, second_page(status="archived")),
-    ({**SPACE, **ARCHIVED_ON}, second_page(status="trashed")),
+    ({**SPACE, **ARCHIVED_ON, "include_restricted_content": True}, second_page(status="trashed")),
     ({**BY_CQL, **ARCHIVED_ON}, changes(second_page(status="archived"), leave_cql)),
     (BY_CQL, changes(second_page(), lambda client: confirm_answers(client, {"results": None}))),
     ({"page_ids": ["1", "2"], **ARCHIVED_ON}, second_page(status="archived")),
