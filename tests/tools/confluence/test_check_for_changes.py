@@ -14,6 +14,7 @@ from atlassian.errors import ApiError
 from langchain_core.tools import ToolException
 from requests import HTTPError, Response
 
+from elitea_sdk.runtime.langchain.interfaces import llm_processor
 from elitea_sdk.runtime.tools.vectorstore_base import VectorStoreWrapperBase
 from elitea_sdk.tools.confluence.api_wrapper import ConfluenceAPIWrapper
 
@@ -246,31 +247,34 @@ def test_scope_change_reports_out_of_scope_pages_removed(monkeypatch):
     assert counts(report) == ("needs_clean_reindex", 0, 0, 1, 1)
 
 
-@pytest.mark.parametrize("config, methods, search", [
-    (SPACE, ["space"], None),
-    ({**SPACE, "include_archived_content": True}, ["space"], None),
-    ({**SPACE, "label": "l"}, ["search"], ('space="S" AND ((type=page AND label="l"))', False)),
-    ({"cql": "type=page"}, ["search"], ("type=page", False)),
-    ({"label": "l"}, ["label", "search"], ('id in ("1","2","3")', True)),
-    ({"page_ids": ["3", "1", "3"]}, ["search"], ('id in ("3","1")', True)),
-    ({"label": "l", "page_ids": ["3"]}, ["label", "search"], ('id in ("3","1","2")', True)),
+ID_SEARCH = {"cql": 'id in ("1","2","3")', "includeArchivedSpaces": True}
+
+
+@pytest.mark.parametrize("config, methods, last_call", [
+    (SPACE, ["space"], {"status": "current"}),
+    ({**SPACE, "include_archived_content": True}, ["space"], {"status": "any"}),
+    ({**SPACE, "label": "l"}, ["search"],
+     {"cql": 'space="S" AND ((type=page AND label="l"))', "includeArchivedSpaces": False}),
+    ({"cql": "type=page"}, ["search"], {"cql": "type=page", "includeArchivedSpaces": False}),
+    ({"label": "l"}, ["label", "search"], ID_SEARCH),
+    ({"page_ids": ["3", "1", "3"]}, ["page"],
+     {"expand": "version,restrictions.read.restrictions.user,restrictions.read.restrictions.group"}),
+    ({"label": "l", "page_ids": ["3"]}, ["label", "page", "search"], ID_SEARCH),
 ], ids=["space", "space-archived", "space-label", "cql", "label", "page-ids", "label-page-ids"])
-def test_each_scope_is_listed_like_the_index_run_without_bodies(monkeypatch, config, methods, search):
+def test_each_scope_is_listed_like_the_index_run_without_bodies(monkeypatch, config, methods, last_call):
     client = FakeConfluence(page(1), page(2), page(3))
 
     report = check_after(monkeypatch, client, config=config)
 
     assert report["status"] == "up_to_date" and report["counts"]["unchanged"] >= 2
-    assert list(dict.fromkeys(method for method, _ in client.calls)) == methods
+    called = list(dict.fromkeys(method for method, _ in client.calls))
+    assert called == methods
     assert not any("body" in arguments.get("expand", "") for _, arguments in client.calls)
-    first = client.calls[-1][1]
-    if search:
-        assert (first["cql"], first["includeArchivedSpaces"]) == search
-    else:
-        assert first["status"] == ("any" if config.get("include_archived_content") else "current")
+    sent = {name: client.calls[-1][1][name] for name in last_call}
+    assert sent == last_call
 
 
-@pytest.mark.parametrize("config", [SPACE, {"cql": "type=page"}, {"page_ids": ["1", "2", "3"]}],
+@pytest.mark.parametrize("config", [SPACE, {"cql": "type=page"}, {"label": "l"}],
                          ids=["offset", "cursor", "id-lookup"])
 def test_listing_follows_pages_cut_short_by_the_server(monkeypatch, config):
     client = FakeConfluence(page(1), page(2), page(3))
@@ -282,20 +286,75 @@ def test_listing_follows_pages_cut_short_by_the_server(monkeypatch, config):
 def test_id_lookup_splits_the_ids_into_batches(monkeypatch):
     client = FakeConfluence(*[page(number) for number in range(101)])
 
-    report = check_after(monkeypatch, client, config={"page_ids": list(client.pages)})
+    report = check_after(monkeypatch, client, config={"label": "l"})
 
     assert counts(report) == ("up_to_date", 0, 0, 0, 101)
-    assert [arguments["cql"].count(",") + 1 for _, arguments in client.calls] == [100, 1]
+    batches = [arguments["cql"].count(",") + 1 for method, arguments in client.calls if method == "search"]
+    assert batches == [100, 1]
 
 
 def test_page_the_search_misses_is_read_by_id(monkeypatch):
     client = FakeConfluence(page(1), page(2))
     client.missed_by_search = {"2"}
 
-    report = check_after(monkeypatch, client, config={"page_ids": ["1", "2"]})
+    report = check_after(monkeypatch, client, config={"label": "l"})
 
     assert counts(report) == ("up_to_date", 0, 0, 0, 2)
-    assert [method for method, _ in client.calls] == ["search", "page"]
+    called = [method for method, _ in client.calls]
+    # The label listing ends on an empty answer, so it is called twice
+    assert called == ["label", "label", "search", "page"]
+
+
+def test_saved_page_ids_are_each_read_once_and_never_searched(monkeypatch):
+    client = FakeConfluence(page(1), page(2))
+    # A search can still return a page that is gone, and can miss a page that is there
+    client.missed_by_search = {"1", "2"}
+
+    report = check_after(monkeypatch, client, lambda source: source.pages.pop("2"),
+                         config={"page_ids": ["1", "2", "1"]})
+
+    assert counts(report) == ("needs_clean_reindex", 0, 0, 1, 1)
+    called = [method for method, _ in client.calls]
+    assert called == ["page", "page"]
+
+
+@pytest.mark.parametrize("config", [{"label": "l"}, {"label": "l", "page_ids": ["9"]}],
+                         ids=["label-only", "label-and-saved-id"])
+def test_label_id_that_answers_404_is_a_listing_gap(monkeypatch, config):
+    client = FakeConfluence(page(1))
+    client.labelled.append("9")
+
+    report = run_check(monkeypatch, client, config, {})
+
+    assert report["status"] == "incomplete" and report["items"]["added"] == ["Page 1"]
+    assert report["warnings"] == ["the label listing failed, so its pages are missing"]
+
+
+def test_id_lookup_ends_when_the_server_repeats_the_next_link(monkeypatch):
+    client = FakeConfluence(page(1), page(2))
+    answer = client.get
+
+    def repeat_the_next_link(url, params=None):
+        client.cursors.setdefault("again", (params, 0))
+        if len(client.calls) > 5:
+            raise http_error(500)
+        return {**answer(url, params), "_links": {"next": "again"}}
+
+    client.get = repeat_the_next_link
+
+    report = run_check(monkeypatch, client, {"label": "l"}, {})
+
+    assert report["status"] == "add_only" and report["counts"]["added"] == 2
+    searches = [method for method, _ in client.calls].count("search")
+    assert searches == 2
+
+
+@pytest.mark.parametrize("config", [{**SPACE, "max_pages": None}, {**SPACE, "content_format": None}],
+                         ids=["max-pages", "content-format"])
+def test_saved_null_setting_uses_its_default(monkeypatch, config):
+    report = check_after(monkeypatch, FakeConfluence(page(1), page(2)), config=config)
+
+    assert counts(report) == ("up_to_date", 0, 0, 0, 2)
 
 
 @pytest.mark.parametrize("expanded", [True, False], ids=["expanded", "fallback"])
@@ -376,7 +435,7 @@ def test_page_cap_reached_reports_incomplete(monkeypatch, max_pages, status):
     (SPACE, "space"),
     ({"cql": "type=page"}, "search"),
     ({"label": "l"}, "label"),
-    ({"page_ids": ["1"]}, "search"),
+    ({"label": "l"}, "search"),
     ({"page_ids": ["9"]}, "page"),
 ])
 def test_rate_limit_after_retries_reports_incomplete(monkeypatch, config, failing):
@@ -405,7 +464,8 @@ def test_refused_listing_raises_with_the_status(monkeypatch, status, config, fai
     with pytest.raises(ToolException, match=f"HTTP {status}") as raised:
         run_check(monkeypatch, client, config, {})
 
-    assert (raised.value.status_code, raised.value.body) == (status, "")
+    refusal = (raised.value.status_code, raised.value.body)
+    assert refusal == (status, "")
 
 
 def test_check_without_a_scope_raises_the_index_run_message(monkeypatch):
@@ -425,7 +485,8 @@ def test_listing_reads_no_body_and_keeps_stored_metadata(monkeypatch):
     wrapper._list_source_items(ATTACHED)
     run_check(monkeypatch, client, ATTACHED, rows)
 
-    assert (dict(wrapper.__dict__), dict(wrapper.__pydantic_private__ or {})) == state
+    state_after = (dict(wrapper.__dict__), dict(wrapper.__pydantic_private__ or {}))
+    assert state_after == state
     assert set(rows["1"]["metadata"]) == {"id", "title", "source", "when", "updated_on", "dependent_docs"}
     assert rows == before
     assert client.calls[0][1]["expand"] == (
@@ -560,3 +621,205 @@ def test_index_run_fails_on_a_404_for_a_page_that_only_the_label_names():
 
     with pytest.raises(ApiError):
         loaded_ids(make_wrapper(client), {"label": "l", "page_ids": ["1"]})
+
+
+class IndexRunAdapter:
+    """The adapter calls of `index_data` runs; `deleted` holds the row ids a run asks to remove."""
+
+    def __init__(self, staging, rows):
+        self.supports_run_staging, self.rows = staging, rows
+        self.meta, self.deleted, self.cleaned = None, [], 0
+
+    def get_indexed_data(self, wrapper, index_name):
+        return self.rows
+
+    def ensure_index_runs_table(self, wrapper):
+        pass
+
+    def register_index_run(self, *args, **kwargs):
+        return True, None
+
+    def claim_adoptable_run(self, *args, **kwargs):
+        return None
+
+    def sweep_stale_index_runs(self, *args, **kwargs):
+        return []
+
+    def heartbeat_index_run(self, *args, **kwargs):
+        pass
+
+    def get_pending_run_ids(self, *args, **kwargs):
+        return []
+
+    def update_index_meta_keys(self, wrapper, meta_id, run_id, patch):
+        self.meta["metadata"].update(patch)
+        return 1
+
+    def promote_run(self, wrapper, index_name, run_id, superseded_ids, orphan_ids, damaged_ids):
+        self.deleted.extend(superseded_ids + orphan_ids)
+        return "promoted"
+
+    def discard_run(self, *args, **kwargs):
+        return "discarded"
+
+
+def index_wrapper(monkeypatch, client, staging=True, rows=None):
+    """A wrapper whose `index_data` runs for real, except that no document is embedded."""
+    adapter = IndexRunAdapter(staging, rows or {})
+
+    def write_meta(vectorstore=None, documents=None, ids=None):
+        adapter.meta = {"id": "meta", "metadata": dict(documents[0].metadata)}
+        return ["meta"]
+
+    def consume(self, documents, total, chunking_tool, chunking_config, index_name=None, result=None):
+        result["count"] = result["docs_count"] = len(list(documents))
+
+    def clean(self, index_name):
+        adapter.cleaned += 1
+        adapter.rows = {}
+
+    monkeypatch.setattr(llm_processor, "add_documents", write_meta)
+    monkeypatch.setattr(VectorStoreWrapperBase, "_ensure_vectorstore_initialized", lambda self: None)
+    monkeypatch.setattr(VectorStoreWrapperBase, "get_index_meta", lambda self, name: adapter.meta)
+    monkeypatch.setattr(VectorStoreWrapperBase, "get_indexed_count", lambda self, name: 0)
+    for name, replacement in (
+            ("_save_index_generator", consume), ("_clean_index", clean),
+            ("_is_scheduled_run", lambda self: False), ("_log_tool_event", lambda self, *a, **kw: None),
+            ("_emit_index_event", lambda self, *a, **kw: None)):
+        monkeypatch.setattr(ConfluenceAPIWrapper, name, replacement)
+    wrapper = make_wrapper(client)
+    object.__setattr__(wrapper, "vector_adapter", adapter)
+    object.__setattr__(wrapper, "vectorstore", SimpleNamespace(delete=lambda ids: adapter.deleted.extend(ids)))
+    return wrapper, adapter
+
+
+def row(key, parent=-1, dependents=()):
+    return {"metadata": {"id": key, "updated_on": WHEN}, "id": f"row-{key}", "all_chunks": [f"row-{key}"],
+            "dependent_docs": list(dependents), "parent_id": parent}
+
+
+def rows_with_attachments():
+    return {
+        # Listed
+        "1": row("1", dependents=["moved"]),
+        # Gone; one of its attachments is now listed by page 1
+        "2": row("2", dependents=["att2", "moved"]),
+        "att2": row("att2", parent="2"),
+        "moved": row("moved", parent="2"),
+        # The page row is gone already, and so is the page
+        "att7": row("att7", parent="7"),
+        # There, but out of the listing
+        "3": row("3", dependents=["att3"]),
+        "att3": row("att3", parent="3"),
+        # Out of the listing, and the read by id fails
+        "4": row("4", dependents=["att4"]),
+        "att4": row("att4", parent="4"),
+        # No page row, but the page is there
+        "att8": row("att8", parent="8"),
+    }
+
+
+def narrowed_source(status=429):
+    """Pages 1, 3, 4 and 8 exist, the listing returns page 1 alone, and the read of page 4 fails."""
+    client = FakeConfluence(page(1), page(3), page(4), page(8))
+    client.found_by_cql = ["1"]
+    client.errors[("page", "4")] = http_error(status)
+    return client
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 500])
+def test_staged_run_removes_only_pages_that_answer_404_and_their_attachments(monkeypatch, status):
+    wrapper, adapter = index_wrapper(monkeypatch, narrowed_source(status), rows=rows_with_attachments())
+
+    result = wrapper.index_data(index_name="idx", cql="type=page")
+
+    assert result["status"] == "ok"
+    removed = sorted(adapter.deleted)
+    assert removed == ["row-2", "row-att2", "row-att7"]
+
+
+@pytest.mark.parametrize("clean_index", [False, True], ids=["incremental", "clean"])
+def test_plain_adapter_run_removes_no_single_row(monkeypatch, clean_index):
+    client = narrowed_source()
+    wrapper, adapter = index_wrapper(monkeypatch, client, staging=False, rows=rows_with_attachments())
+
+    wrapper.index_data(index_name="idx", cql="type=page", clean_index=clean_index)
+
+    assert adapter.deleted == []
+    assert adapter.cleaned == int(clean_index)
+    reads = [method for method, _ in client.calls].count("page")
+    assert reads == 0
+
+
+def test_run_that_hits_the_page_cap_removes_nothing_and_reads_no_unlisted_page(monkeypatch):
+    client = narrowed_source()
+    wrapper, adapter = index_wrapper(monkeypatch, client, rows=rows_with_attachments())
+
+    result = wrapper.index_data(index_name="idx", cql="type=page", max_pages=1)
+
+    assert adapter.deleted == []
+    assert any(warning.startswith("Kept 3 previously indexed") for warning in result["report"]["warnings"])
+    reads = [method for method, _ in client.calls].count("page")
+    assert reads == 0
+
+
+def test_staged_run_removes_a_skipped_saved_page_with_its_attachments(monkeypatch):
+    rows = {"1": row("1"), "9": row("9", dependents=["att9"]), "att9": row("att9", parent="9")}
+    wrapper, adapter = index_wrapper(monkeypatch, FakeConfluence(page(1)), rows=rows)
+
+    wrapper.index_data(index_name="idx", page_ids=["1", "9"])
+
+    removed = sorted(adapter.deleted)
+    assert removed == ["row-9", "row-att9"]
+
+
+def skip_warnings(report):
+    return [warning for warning in report.get("warnings", []) if warning.startswith("Skipped saved page IDs")]
+
+
+@pytest.mark.parametrize("staging", [False, True], ids=["plain", "staged"])
+def test_run_report_names_every_skipped_page_id(monkeypatch, staging):
+    gone = [str(number) for number in range(901, 908)]
+    wrapper, adapter = index_wrapper(monkeypatch, FakeConfluence(page(1)), staging)
+
+    result = wrapper.index_data(index_name="idx", page_ids=["1", *gone, "901"])
+
+    expected = [f"Skipped saved page IDs that Confluence answers with 404 (not found): {', '.join(gone)}."]
+    assert result["status"] == "ok"
+    assert skip_warnings(result["report"]) == expected
+    assert skip_warnings(json.loads(adapter.meta["metadata"]["report"])) == expected
+    assert "page ID 901 (answered 404)" in result["message"]
+
+
+@pytest.mark.parametrize("staging", [False, True], ids=["plain", "staged"])
+def test_failed_run_still_names_the_skipped_page_ids(monkeypatch, staging):
+    client = FakeConfluence(page(2))
+    client.errors[("page", "2")] = http_error(500)
+    wrapper, adapter = index_wrapper(monkeypatch, client, staging)
+    # The first id is skipped before the second one fails the run
+    with pytest.raises(HTTPError):
+        wrapper.index_data(index_name="idx", page_ids=["9", "2"])
+
+    report = json.loads(adapter.meta["metadata"]["report"])
+    assert skip_warnings(report) == ["Skipped saved page IDs that Confluence answers with 404 (not found): 9."]
+    assert "page ID 9 (answered 404)" in json.dumps(report["categories"])
+
+
+@pytest.mark.parametrize("fails_before_loading", [False, True], ids=["clean-run", "early-failure"])
+def test_later_run_does_not_repeat_the_skipped_ids_of_an_earlier_run(monkeypatch, fails_before_loading):
+    wrapper, adapter = index_wrapper(monkeypatch, FakeConfluence(page(1)))
+    wrapper.index_data(index_name="idx", page_ids=["1", "9"])
+
+    if fails_before_loading:
+        def refuse(self, params):
+            raise ToolException("refused")
+
+        monkeypatch.setattr(ConfluenceAPIWrapper, "_index_loader", refuse)
+        with pytest.raises(ToolException):
+            wrapper.index_data(index_name="idx", page_ids=["1"])
+    else:
+        wrapper.index_data(index_name="idx", page_ids=["1"])
+
+    report = json.loads(adapter.meta["metadata"]["report"])
+    assert skip_warnings(report) == []
+    assert "answered 404" not in json.dumps(report)

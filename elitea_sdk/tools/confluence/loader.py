@@ -83,7 +83,10 @@ class EliteAConfluenceLoader(ConfluenceLoader):
         self.include_labels = kwargs.get('include_labels', False)
         self.content_format: ContentFormat = kwargs.get('content_format', ContentFormat.VIEW)
         self.limit = kwargs.get('limit', 10)
-        self.max_pages = kwargs.get('max_pages', 1000)
+        max_pages = kwargs.get('max_pages')  # a saved configuration can hold null
+        self.max_pages = 1000 if max_pages is None else max_pages
+        # The saved page ids that the index run skipped on a 404
+        self.skipped_page_ids: List[str] = []
         self.ocr_languages = kwargs.get('ocr_languages')
         self.keep_markdown_format = kwargs.get('keep_markdown_format', True)
         self.keep_newlines = kwargs.get('keep_newlines', True)
@@ -138,7 +141,7 @@ class EliteAConfluenceLoader(ConfluenceLoader):
                      wait=wait_exponential(multiplier=1, min=self.min_retry_seconds, max=self.max_retry_seconds),
                      **options)(call)
 
-    def _read_unless_gone(self, page_id: str, expand: str) -> List[dict]:
+    def read_unless_gone(self, page_id: str, expand: str) -> List[dict]:
         """A list with the answer for `page_id`, empty only on a 404. Any other failure raises after the retries."""
         read_page = self.with_retries(self.confluence.get_page_by_id, retry=retry_if_exception(
             lambda error: isinstance(error, Exception) and _error_status(error) != 404))
@@ -154,13 +157,15 @@ class EliteAConfluenceLoader(ConfluenceLoader):
 
         The upstream load stops on the first such id, so each saved id is read once before it starts.
         A page search is not used for this: it can still return a page that is gone.
+        The skipped ids are kept in `skipped_page_ids` for the run report.
         """
         if self.page_ids:
             present = []
             for page_id in self.page_ids:
-                if self._read_unless_gone(page_id, 'version'):
+                if self.read_unless_gone(page_id, 'version'):
                     present.append(page_id)
                 else:
+                    self.skipped_page_ids.append(page_id)
                     logger.warning("A saved Confluence page id answers 404, so the index run skips it")
             self.page_ids = present
             if not (present or self.label or self.cql):
@@ -170,11 +175,14 @@ class EliteAConfluenceLoader(ConfluenceLoader):
     def list_pages(self, page_size: int):
         """The pages of the saved filters without their bodies, as (pages, failed filters, page cap reached).
 
-        Each filter is listed by the call the index run makes for it. A refused call (401 or 403) raises.
-        Any other failure drops the pages of that filter, so the caller can report an incomplete listing.
+        Space and CQL filters are listed by the call the index run makes. A saved page id is read on its
+        own, as the index run reads it. The ids of a label are looked up by an id search; an id that the
+        search misses is read on its own. A refused call (401 or 403) raises. Any other failure drops the
+        pages of that filter, so the caller can report an incomplete listing. A label id that cannot be
+        found is reported the same way.
         """
         sizes = {'limit': page_size, 'max_pages': self.max_pages}
-        pages, page_ids, failed = [], list(self.page_ids or []), []
+        pages, label_ids, failed = [], [], []
 
         def read(name, call, into=pages):
             try:
@@ -195,9 +203,20 @@ class EliteAConfluenceLoader(ConfluenceLoader):
                 include_archived_spaces=self.include_archived_content, **sizes))
         if self.label:
             read('label', lambda: [page['id'] for page in self.paginate_request(
-                self.confluence.get_all_pages_by_label, label=self.label, **sizes)], into=page_ids)
-        if page_ids:
-            read('page id', lambda: self._look_up_pages(list(dict.fromkeys(map(str, page_ids))), page_size))
+                self.confluence.get_all_pages_by_label, label=self.label, **sizes)], into=label_ids)
+
+        def look_up_label_pages():
+            wanted = list(dict.fromkeys(map(str, label_ids)))
+            found = self._look_up_pages(wanted, page_size)
+            if set(wanted) - {str(page['id']) for page in found}:
+                failed.append('label')  # the index run stops on a label id that answers 404
+            return found
+
+        if self.page_ids:
+            read('page id', lambda: [page for page_id in dict.fromkeys(map(str, self.page_ids))
+                                     for page in self.read_unless_gone(page_id, LISTING_EXPAND)])
+        if label_ids:
+            read('label', look_up_label_pages)
         unique = {str(page['id']): page for page in pages}
         return list(unique.values()), failed, self.reached_page_cap
 
@@ -206,10 +225,12 @@ class EliteAConfluenceLoader(ConfluenceLoader):
         search = self.with_retries(self._search_content_by_cql)
         pages = []
         for start in range(0, len(page_ids), page_size):
-            cql = f'id in ({",".join(map(self._cql_quote, page_ids[start:start + page_size]))})'
+            chunk = page_ids[start:start + page_size]
+            cql = f'id in ({",".join(map(self._cql_quote, chunk))})'
             next_url = ''
-            # paginate_request picks cursor or offset paging from self.cql, so the next links are followed here
-            while True:
+            # paginate_request picks cursor or offset paging from self.cql, so the next links are followed here.
+            # A correct server never needs more answers than ids, so a repeated next link ends here too.
+            for _ in chunk:
                 found, next_url = search(cql=cql, include_archived_spaces=True, next_url=next_url,
                                          limit=page_size, expand=LISTING_EXPAND)
                 pages.extend(found)
@@ -218,7 +239,7 @@ class EliteAConfluenceLoader(ConfluenceLoader):
         found_ids = {str(page['id']) for page in pages}
         # A search can lag behind the source, so only a 404 on the page itself shows that it is gone
         for page_id in (page_id for page_id in page_ids if page_id not in found_ids):
-            pages.extend(self._read_unless_gone(page_id, LISTING_EXPAND))
+            pages.extend(self.read_unless_gone(page_id, LISTING_EXPAND))
         return pages
 
     def __perform_llm_prediction_for_image(self, image: Image) -> str:
