@@ -77,9 +77,10 @@ def is_transient_db_error(exception: BaseException) -> bool:
     return _sqlstate(exception) in _TRANSIENT_SQLSTATES
 
 
-def _server_forbids_retry(response) -> bool:
-    """True when the server already retried on its side and marked the response final."""
-    return response.headers.get("x-should-retry") == "false"
+def _marked_final_by_server(exception: BaseException) -> bool:
+    """True when the failed response says the server already retried on its side and the result is final."""
+    headers = getattr(getattr(exception, "response", None), "headers", None)
+    return headers is not None and headers.get("x-should-retry") == "false"
 
 
 def is_server_error_retriable(exception: BaseException) -> bool:
@@ -101,13 +102,14 @@ def is_server_error_retriable(exception: BaseException) -> bool:
     Returns:
         True if the error is retriable, False otherwise
     """
+    if _marked_final_by_server(exception):
+        return False
+
     try:
         import httpx
         if isinstance(exception, httpx.RemoteProtocolError):
             return True
         if isinstance(exception, httpx.HTTPStatusError):
-            if _server_forbids_retry(exception.response):
-                return False
             status = exception.response.status_code
             return 500 <= status < 600 or status == 429
     except ImportError:
@@ -118,8 +120,6 @@ def is_server_error_retriable(exception: BaseException) -> bool:
         if isinstance(exception, openai.APIConnectionError):
             return True
         if isinstance(exception, openai.APIStatusError):
-            if _server_forbids_retry(exception.response):
-                return False
             return 500 <= exception.status_code < 600 or exception.status_code == 429
     except ImportError:
         pass
@@ -196,6 +196,9 @@ def is_llm_error_retriable(exception: BaseException) -> bool:
     Returns:
         True if the LLM error is retriable, False otherwise
     """
+    if _marked_final_by_server(exception):
+        return False
+
     error_str = str(exception).lower()
 
     if any(f"{code}" in str(exception) for code in [429, 500, 502, 503, 504]):
