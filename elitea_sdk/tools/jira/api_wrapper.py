@@ -2403,6 +2403,24 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                     orphan_ids.extend(str(row_id) for row_id in indexed_data[key]['all_chunks'])
         return orphan_ids, orphan_issue_count
 
+    def _append_retained_orphan_warning(self, report: Dict[str, Any]):
+        """Warn about the kept issues in Jira terms.
+
+        The Jira loader does attest completion, so the base text ("the loader cannot confirm
+        source deletions") would be wrong here. The run keeps rows when Jira did not confirm
+        which issues left the query, and a later run can remove them.
+        """
+        run = getattr(self, '_index_run', None)
+        if run is None or not run.orphan_candidate_ids or run.loader_attested:
+            return
+        count = run.orphan_candidate_doc_count
+        noun = self.index_item_labels[0] if count == 1 else self.index_item_labels[1]
+        report.setdefault("warnings", []).append(
+            f"Kept {count} previously indexed {noun} that this run did not return: "
+            "Jira did not confirm which issues left the query, so they stay searchable. "
+            "Run the index again to remove the issues that left the query."
+        )
+
     def _base_loader(self, **kwargs) -> Generator[Document, None, None]:
         """
         Base loader for Jira issues, used to load issues as documents.

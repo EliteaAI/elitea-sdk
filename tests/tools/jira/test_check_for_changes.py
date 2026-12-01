@@ -927,7 +927,10 @@ class TestRemovalIsConfirmed:
 
         assert not attested(toolkit)
         assert store.ids() == {"101", "102", "103"}
-        assert "Kept 1 previously indexed issue the source did not return in this run" in str(result)
+        assert "Kept 1 previously indexed issue that this run did not return" in str(result)
+        assert "Jira did not confirm which issues left the query, so they stay searchable" in str(result)
+        assert "Run the index again to remove the issues that left the query" in str(result)
+        assert "loader cannot confirm" not in str(result)
         assert "removes no issue: Jira did not confirm which issues left the query" in caplog.text
 
         jira.confirm_failure = None
