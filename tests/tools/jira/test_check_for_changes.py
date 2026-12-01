@@ -1,4 +1,5 @@
 """The Jira change check, and the rule that decides when a full index run may remove issues."""
+import re
 import time
 from unittest.mock import Mock
 
@@ -34,6 +35,9 @@ class StubJira:
         self.calls: list[dict] = []
         self.answers_total = True
         self.failure = None
+        # Issue ids the page walk misses, as Jira Cloud can for an issue edited while it is read.
+        self.skipped: set = set()
+        self.confirm_failure = None
 
     def put(self, issue_id, key, updated=JANUARY, **fields):
         self.issues[str(issue_id)] = {"id": str(issue_id), "key": key, "fields": {
@@ -46,8 +50,17 @@ class StubJira:
         self.calls.append(dict(params))
         if self.failure:
             raise self.failure
-        jql = params["jql"]
-        found = [issue for issue in self.issues.values()
+        by_id = re.fullmatch(r"id in \(([\d,]+)\)(?: AND \((.*)\))?", params["jql"], re.DOTALL)
+        if by_id:
+            if self.confirm_failure == "http":
+                raise HTTPError("server error", response=Mock(status_code=500))
+            wanted = by_id.group(1).split(",")
+            jql = by_id.group(2) or ""
+            candidates = [issue for issue_id, issue in self.issues.items() if issue_id in wanted]
+        else:
+            jql = params["jql"].split(" ORDER BY ")[0]
+            candidates = [issue for issue_id, issue in self.issues.items() if issue_id not in self.skipped]
+        found = [issue for issue in candidates
                  if not jql.startswith("project = ") or issue["key"].startswith(jql.split()[-1] + "-")]
         start = int(params.get("nextPageToken") or params.get("startAt") or 0)
         end = start + params["maxResults"]
@@ -58,6 +71,9 @@ class StubJira:
                 answer["nextPageToken"] = str(end)
         elif self.answers_total:
             answer["total"] = len(found)
+        if by_id and self.confirm_failure == "no-end-proof":
+            answer.pop("total", None)
+            answer.pop("isLast", None)
         return answer
 
 
@@ -771,3 +787,203 @@ class TestOrphanRemoval:
 
         assert sorted(row_ids) == ["gone", "gone-attachment", "gone-comment-1", "gone-comment-2", "left-behind"]
         assert issues == 1
+
+
+def older_index_with_the_issue_row_first(monkeypatch, adapter=StagedAdapter):
+    """AAA-2 holds a comment stored under the bare id 101, after the row of the issue AAA-1."""
+    toolkit, jira, store = build_world(monkeypatch, adapter=adapter)
+    monkeypatch.setattr(JiraApiWrapper, "get_processed_comments_list_with_image_description",
+                        lambda self, client, key, **kw: [{"id": "101", "processed_content": "a comment"}]
+                        if key == "AAA-2" else [])
+    index(toolkit, include_comments=True)
+    strip_comment_id_prefix(store)
+    return toolkit, jira, store
+
+
+def old_comment_row_is_stored(store):
+    return any(row["metadata"].get("id") == "101" and row["metadata"].get("type") == "comment"
+               for row in store.rows.values())
+
+
+class TestIssueRowSharedWithABareCommentId:
+
+    def test_the_check_does_not_report_the_live_issue_as_added(self, monkeypatch):
+        toolkit, _, _ = older_index_with_the_issue_row_first(monkeypatch)
+
+        report = checked(toolkit)
+
+        assert report["status"] == check.STATUS_UP_TO_DATE
+        assert report["counts"]["unchanged"] == 3
+
+    def test_the_check_reports_the_deleted_issue_as_removed(self, monkeypatch):
+        toolkit, jira, _ = older_index_with_the_issue_row_first(monkeypatch)
+        del jira.issues["101"]
+
+        report = checked(toolkit)
+
+        assert report["items"] == {"added": [], "changed": [], "removed": ["AAA-1"]}
+
+    @pytest.mark.parametrize("adapter", [PlainAdapter, StagedAdapter])
+    def test_one_clean_index_run_removes_the_deleted_issue(self, monkeypatch, adapter):
+        toolkit, jira, store = older_index_with_the_issue_row_first(monkeypatch, adapter)
+        del jira.issues["101"]
+
+        index(toolkit, include_comments=True, clean_index=True)
+
+        assert store.ids() == {"102", "103", "comment_101"}
+        assert checked(toolkit)["status"] == check.STATUS_UP_TO_DATE
+
+    def test_a_full_run_keeps_the_comment_of_the_live_issue_until_it_is_written_again(self, monkeypatch):
+        toolkit, jira, store = older_index_with_the_issue_row_first(monkeypatch)
+        del jira.issues["101"]
+
+        index(toolkit, include_comments=True)
+
+        assert attested(toolkit)
+        assert old_comment_row_is_stored(store)
+
+        jira.put(102, "AAA-2", updated=MARCH)
+        index(toolkit, include_comments=True)
+        index(toolkit, include_comments=True)
+
+        assert store.ids() == {"102", "103", "comment_101"}
+
+    def test_a_clean_index_run_keeps_the_comment_of_a_live_issue_that_the_walk_missed(self, monkeypatch):
+        toolkit, jira, store = older_index_with_the_issue_row_first(monkeypatch)
+        del jira.issues["101"]
+        jira.skipped = {"102"}
+
+        index(toolkit, include_comments=True, clean_index=True)
+
+        assert attested(toolkit)
+        assert "102" in store.ids()
+        assert old_comment_row_is_stored(store)
+
+
+def id_queries(jira):
+    return [call["jql"] for call in jira.calls if call["jql"].startswith("id in (")]
+
+
+class TestRemovalIsConfirmed:
+
+    @pytest.mark.parametrize("clean_index", [False, True], ids=["full", "clean-index"])
+    def test_a_run_keeps_a_live_issue_that_the_walk_missed(self, monkeypatch, clean_index):
+        toolkit, jira, store = with_dependents(monkeypatch)
+        index(toolkit, include_comments=True, include_attachments=True)
+        before = store.ids()
+        jira.issues["102"]["fields"]["updated"] = MARCH
+        jira.skipped = {"102"}
+
+        index(toolkit, include_comments=True, include_attachments=True, clean_index=clean_index)
+
+        assert attested(toolkit)
+        assert before <= store.ids()
+
+    def test_a_run_removes_only_the_issue_that_jira_no_longer_matches(self, world):
+        toolkit, jira, store = world
+        index(toolkit)
+        del jira.issues["103"]
+        jira.skipped = {"102"}
+
+        index(toolkit)
+
+        assert store.ids() == {"101", "102"}
+
+    def test_a_run_removes_an_issue_that_left_a_saved_jql_with_an_order(self, world):
+        toolkit, jira, store = world
+        index(toolkit, jql="project = AAA ORDER BY created")
+        jira.put(103, "BBB-3", updated=MARCH)
+        report = checked(toolkit)
+
+        index(toolkit, jql="project = AAA ORDER BY created")
+
+        assert report["items"]["removed"] == ["AAA-3"]
+        assert store.ids() == {"101", "102"}
+        assert id_queries(jira) == ["id in (103) AND (project = AAA)"] * 2
+
+    @pytest.mark.parametrize("edited, status, changed", [
+        (MARCH, check.STATUS_NEEDS_CLEAN_REINDEX, ["AAA-2"]), (JANUARY, check.STATUS_UP_TO_DATE, [])],
+        ids=["edited", "unedited"])
+    def test_the_check_compares_a_live_issue_that_the_walk_missed(self, world, edited, status, changed):
+        toolkit, jira, _ = world
+        index(toolkit)
+        jira.put(102, "AAA-2", updated=edited)
+        jira.skipped = {"102"}
+
+        report = checked(toolkit)
+
+        assert report["status"] == status
+        assert report["items"] == {"added": [], "changed": changed, "removed": []}
+
+    @pytest.mark.parametrize("failure", ["http", "no-end-proof"])
+    def test_a_run_removes_no_issue_when_jira_does_not_confirm(self, world, caplog, failure):
+        toolkit, jira, store = world
+        index(toolkit)
+        del jira.issues["102"]
+        jira.confirm_failure = failure
+
+        index(toolkit)
+
+        assert attested(toolkit)
+        assert store.ids() == {"101", "102", "103"}
+        assert "removes no issue: Jira did not confirm which issues left the query" in caplog.text
+
+    @pytest.mark.parametrize("failure", ["http", "no-end-proof"])
+    def test_the_check_names_no_removed_issue_when_jira_does_not_confirm(self, world, failure):
+        toolkit, jira, _ = world
+        index(toolkit)
+        del jira.issues["102"]
+        jira.confirm_failure = failure
+
+        report = checked(toolkit)
+
+        assert report["status"] == check.STATUS_INCOMPLETE
+        assert report["counts"]["removed"] == 0
+        assert "Jira did not confirm which unlisted issues left the query" in report["warnings"]
+
+    def test_nothing_is_asked_when_no_issue_is_missing_or_the_listing_is_incomplete(self, world):
+        toolkit, jira, _ = world
+        index(toolkit)
+        index(toolkit)
+        checked(toolkit)
+        index(toolkit, max_total_issues=2)
+        checked(toolkit)
+
+        assert id_queries(jira) == []
+
+    def test_the_ids_are_asked_in_batches_of_one_hundred(self, world):
+        toolkit, jira, _ = world
+
+        matching = toolkit._issues_still_matching(None, {str(issue_id) for issue_id in range(100, 350)})
+
+        assert [len(query.split(")")[0].split(",")) for query in id_queries(jira)] == [100, 100, 50]
+        assert sorted(item.key for item in matching) == ["101", "102", "103"]
+
+    @pytest.mark.parametrize("ids", [set(), {"attach_9", ""}], ids=["none", "no-issue-id"])
+    def test_nothing_is_asked_without_an_issue_id(self, world, ids):
+        toolkit, jira, _ = world
+
+        assert toolkit._issues_still_matching(None, ids) == []
+        assert jira.calls == []
+
+    def test_only_the_older_search_turns_the_query_validation_off(self, world):
+        toolkit, jira, _ = world
+
+        toolkit._issues_still_matching(None, {"101"})
+
+        assert jira.calls[-1].get("validateQuery") == ("false" if jira.api_version == "2" else None)
+
+    @pytest.mark.parametrize("jql, saved", [
+        (None, ' AND (created >= "1970-01-01")'),
+        ("ORDER BY updated", ""),
+        ("project = AAA order\n  by created, key", " AND (project = AAA)"),
+        ('summary ~ "order by" OR key = AAA-1 Order By key', ' AND (summary ~ "order by" OR key = AAA-1)'),
+        ("summary ~ 'é \\' order by' ORDER BY key", " AND (summary ~ 'é \\' order by')"),
+        ("sortorder = 1", " AND (sortorder = 1)")],
+        ids=["default", "order-only", "lower-case", "words-in-a-value", "escaped-quote", "word-inside-a-name"])
+    def test_the_saved_query_is_asked_without_its_order(self, monkeypatch, jql, saved):
+        toolkit, jira, _ = build_world(monkeypatch)
+
+        toolkit._issues_still_matching(jql, {"101"})
+
+        assert jira.calls[-1]["jql"] == "id in (101)" + saved

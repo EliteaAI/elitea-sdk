@@ -63,6 +63,22 @@ def _issue_marker(updated: Any) -> str:
         return value
 
 
+def _listed_issue(issue: Dict[str, Any]) -> index_change_check.ListedItem:
+    """One issue of a search answer. No path on either side, so the report names it by its key."""
+    return index_change_check.ListedItem(
+        key=str(issue['id']), name=str(issue.get('key') or ''), path='',
+        marker=_issue_marker((issue.get('fields') or {}).get('updated')))
+
+
+def _without_order(jql: str) -> str:
+    """The query without its ORDER BY part, which cannot stand inside parentheses."""
+    # Quoted text is matched first, so the words inside a value stay.
+    for match in re.finditer(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|(\border\s+by\b)', jql, re.IGNORECASE):
+        if match.group(1):
+            return jql[:match.start()].strip()
+    return jql.strip()
+
+
 def _get_result_page(client: Jira, url: str, params: Dict[str, Any]) -> Any:
     """One JQL result page, asked for again after a 429 answer.
 
@@ -2259,6 +2275,65 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
         return {'jql': str(index_configuration.get('jql') or '').strip() or None,
                 'max_total_issues': _max_total_issues(index_configuration)}
 
+    def _is_base_row(self, doc_key: str, entry: Dict[str, Any], dependent_keys: set) -> bool:
+        """True for a row that stands for a source item. An entry that shows an issue row does,
+        also when an older index lists its number as the bare comment id of another issue.
+        """
+        if (entry.get('metadata') or {}).get('type') == 'jira_issue':
+            dependent_keys = set()
+        return super()._is_base_row(doc_key, entry, dependent_keys)
+
+    def _issues_still_matching(self, jql: Optional[str],
+                               issue_ids: set) -> Optional[List[index_change_check.ListedItem]]:
+        """The issues among `issue_ids` that match the saved query now, or None when Jira does not
+        confirm it. A walk over the result pages can skip an issue that is edited during the walk
+        and still reach the last page, so a missing issue alone is no proof that it left the query.
+        """
+        ids = sorted(issue_id for issue_id in issue_ids if issue_id.isdecimal())
+        if not ids:
+            return []
+        client = self._get_client()
+        saved = _without_order(jql or _ALL_ISSUES_JQL)
+        # Server and Data Center can reject a query that names a deleted id while validation is on.
+        validate_query = None if self.api_version == '3' else 'false'
+        found: List[index_change_check.ListedItem] = []
+        gaps: List[str] = []
+        try:
+            # 100 ids fit one result page.
+            for start in range(0, len(ids), 100):
+                query = f"id in ({','.join(ids[start:start + 100])})"
+                if saved:
+                    query += f" AND ({saved})"
+                for batch in self._jql_get_tickets(client, query, fields='updated', validate_query=validate_query,
+                                                   on_listing_gap=gaps.append):
+                    found.extend(_listed_issue(issue) for issue in batch)
+        except (requests.RequestException, ValueError, KeyError):
+            return None
+        return None if gaps else found
+
+    def _add_scope_blocker(self, listing: index_change_check.SourceListing, configuration: Dict[str, Any],
+                           metadata: Dict[str, Any]):
+        """Add the scope blocker, then confirm the indexed issues that a complete listing lacks.
+
+        This is the one step of the check that gets both the listing and the index name before
+        the two are compared. An issue that still matches joins the listing. Without an answer
+        the listing is incomplete, so the report names no removed issue.
+        """
+        super()._add_scope_blocker(listing, configuration, metadata)
+        if not listing.complete:
+            return
+        indexed_data = self._get_indexed_data(metadata.get('collection'))
+        dependent_keys = self._dependent_keys(indexed_data)
+        listed = {item.key for item in listing.items}
+        unlisted = {key for key, entry in indexed_data.items()
+                    if key not in listed and self._is_base_row(key, entry, dependent_keys)}
+        matching = self._issues_still_matching(configuration.get('jql'), unlisted)
+        if matching is None:
+            listing.complete = False
+            listing.gaps.append("Jira did not confirm which unlisted issues left the query")
+        else:
+            listing.items.extend(matching)
+
     def _list_source_items(self, index_configuration: Dict[str, Any]) -> index_change_check.SourceListing:
         """The issues of the saved JQL query, read with their update time only."""
         client = self._get_client()
@@ -2268,9 +2343,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
             for batch in self._jql_get_tickets(
                     client, index_configuration.get('jql') or _ALL_ISSUES_JQL, fields='updated',
                     limit=_max_total_issues(index_configuration), on_listing_gap=gaps.append):
-                items.extend(index_change_check.ListedItem(
-                    key=str(issue['id']), name=str(issue.get('key') or ''), path='',
-                    marker=_issue_marker((issue.get('fields') or {}).get('updated'))) for issue in batch)
+                items.extend(_listed_issue(issue) for issue in batch)
         except (requests.RequestException, ValueError, KeyError) as e:
             if getattr(getattr(e, 'response', None), 'status_code', None) != 429:
                 raise ToolException(f"Unable to list Jira issues: {e}") from e
@@ -2291,19 +2364,40 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
 
     def _collect_orphan_candidates(self, indexed_data: Dict[str, Dict[str, Any]],
                                    seen_keys: set) -> tuple:
-        """The rows an attested run removes for the issues it did not see: the issue rows, and
+        """The rows an attested run removes for the issues that left its query: the issue rows, and
         the comment and attachment rows of those issues. The count is the number of issues.
+
+        An attested run first asks Jira which unseen issues still match, and keeps their rows.
+        It removes nothing when Jira does not confirm them.
         """
-        orphan_ids, orphan_issue_count = super()._collect_orphan_candidates(indexed_data, seen_keys)
+        run = getattr(self, '_index_run', None)
+        dependents_by_parent = self._dependents_by_parent(indexed_data)
+        alive = set(seen_keys)
+        if run is not None and run.loader_attested:
+            dependent_keys = self._dependent_keys(indexed_data)
+            issue_ids = {key for key, entry in indexed_data.items()
+                         if self._is_base_row(key, entry, dependent_keys)} | set(dependents_by_parent)
+            matching = self._issues_still_matching((run.run_scope or {}).get('jql'), issue_ids - alive)
+            if matching is None:
+                logger.warning("Jira index run removes no issue: Jira did not confirm which issues left the query")
+                return [], 0
+            alive.update(item.key for item in matching)
+        kept = set(alive)
+        if run is not None:
+            # An older index stores a comment under its bare id, which can equal an issue id; one
+            # entry then holds both rows. A Clean index writes the comment again only for an issue
+            # it read, so the entry stays while another issue that lists it is alive.
+            for holder in (alive - seen_keys if run.clean_index else alive):
+                dependents = (indexed_data.get(holder) or {}).get(IndexerKeywords.DEPENDENT_DOCS.value) or []
+                kept.update(str(dependent) for dependent in dependents)
+        orphan_ids, orphan_issue_count = super()._collect_orphan_candidates(indexed_data, kept)
         # The base list leaves out rows with a parent, so they would stay searchable after
         # their issue is gone, and the change check does not look at them.
-        for parent, dependents in self._dependents_by_parent(indexed_data).items():
-            if parent in seen_keys:
+        for parent, dependents in dependents_by_parent.items():
+            if parent in alive:
                 continue
             for key in dependents:
-                # An older index stores a comment under its bare id, which can equal an issue id;
-                # one entry then holds the rows of both.
-                if key not in seen_keys:
+                if key not in kept:
                     orphan_ids.extend(str(row_id) for row_id in indexed_data[key]['all_chunks'])
         return orphan_ids, orphan_issue_count
 
