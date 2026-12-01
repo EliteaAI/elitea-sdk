@@ -395,6 +395,10 @@ def _metadata_responses():
          "AttributeOf": "epam_accountid"},
         {"LogicalName": "createdon", "AttributeTypeName": {"Value": "DateTimeType"}, "IsValidForUpdate": True},
         {"LogicalName": "epam_number", "AttributeTypeName": {"Value": "StringType"}, "IsValidForUpdate": False},
+        {"LogicalName": "owningbusinessunit", "AttributeTypeName": {"Value": "LookupType"}, "IsValidForCreate": True,
+         "IsValidForUpdate": True},
+        {"LogicalName": "epam_parentid", "AttributeTypeName": {"Value": "StringType"}, "IsValidForCreate": True,
+         "IsValidForUpdate": False},
     ]}
     picklists = {"value": [{"LogicalName": "epam_prioritycode", "OptionSet": {"Options": [
         {"Value": 895450001, "Label": {"UserLocalizedLabel": {"Label": "P1 - High"}}}]}}]}
@@ -587,3 +591,45 @@ def test_create_record_duplicate_key_shows_dataverse_message(http):
     with pytest.raises(ToolException, match="duplicate record") as e:
         tools()["create_record"].run({"entity_set": "epam_contributors", "fields": CONTRIBUTOR_FIELDS})
     assert "never create" not in str(e.value)
+
+
+@pytest.mark.parametrize("key", ["ownerid@odata.bind", "OwnerId@odata.bind", "owninguser@odata.bind",
+                                 "owningbusinessunit@odata.bind", "createdby@odata.bind", "ownerid_team@odata.bind"])
+@pytest.mark.parametrize("tool, extra", [("create_record", {}), ("update_record", {"record_id": RECORD_ID})])
+def test_ownership_cannot_be_set_through_bind_keys(http, key, tool, extra):
+    fields = {key: f"/systemusers({RECORD_ID})"}
+    with pytest.raises(ToolException, match="cannot be updated"):
+        tools()[tool].run({"entity_set": "epam_contributors", "fields": fields, **extra})
+    assert http.api_calls == []
+
+
+def test_contributor_of_another_person_can_still_be_bound(http):
+    # Only record ownership is blocked; the contributor and role lookups work for any user.
+    other = "11111111-2222-4333-8444-555555555555"
+    http.api_responses = [FakeResponse(204)]
+    fields = {**CONTRIBUTOR_FIELDS, "epam_contributornameid_epam_aaduser@odata.bind": f"/epam_aadusers({other})",
+              "epam_crmuserid@odata.bind": f"/systemusers({other})"}
+    tools()["create_record"].run({"entity_set": "epam_contributors", "fields": fields})
+    assert http.api_calls[0]["json"] == fields
+
+
+@pytest.mark.parametrize("entity_set", ["epam_contributors", "accounts", "any_company_child_rows"])
+def test_deactivate_record_is_table_agnostic(http, entity_set):
+    # The toolkit is generic Dataverse: no company-specific table list.
+    http.api_responses = [FakeResponse(200, {})]
+    tools()["deactivate_record"].run({"entity_set": entity_set, "record_id": RECORD_ID})
+    assert http.api_calls[0]["url"] == f"{ORG}/api/data/v9.2/{entity_set}({RECORD_ID})"
+    assert http.api_calls[0]["json"] == {"statecode": 1}
+
+
+def test_describe_entity_for_create_lists_create_only_columns(http):
+    responses = _metadata_responses()
+    http.api_responses = [responses[0], responses[1], responses[3], responses[4]]
+    result = tools()["describe_entity"].run({"entity_set": "epam_engagements", "for_create": True})
+    names = {c["name"] for c in result["columns"]}
+    assert "epam_parentid" in names
+    assert "owningbusinessunit" not in names  # ownership is refused by create_record, so it is not offered
+    assert "epam_description" not in names
+    updatable = tools()["describe_entity"]
+    http.api_responses = [responses[0], responses[1], responses[3], responses[4]]
+    assert "epam_parentid" not in {c["name"] for c in updatable.run({"entity_set": "epam_engagements"})["columns"]}

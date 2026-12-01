@@ -22,6 +22,9 @@ MAX_OPTIONS_PER_COLUMN = 60
 # System-owned columns; ownership and state changes need dedicated Dataverse actions
 _READONLY_COLUMNS = {"createdon", "createdby", "modifiedon", "modifiedby", "ownerid", "statecode", "statuscode",
                      "versionnumber", "overriddencreatedon", "importsequencenumber", "timezoneruleversionnumber"}
+# Navigation names (ownerid, owninguser, ...) are checked by prefix because binds may carry a target-table suffix
+_READONLY_NAV_PREFIXES = ("ownerid", "owninguser", "owningteam", "owningbusinessunit", "createdby", "modifiedby",
+                          "createdonbehalfby", "modifiedonbehalfby")
 _ENTITY_SET_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _GUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _SELECT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(,[A-Za-z_][A-Za-z0-9_]*)*$")
@@ -56,6 +59,9 @@ def _check_update_fields(fields: dict) -> dict:
         if _BIND_KEY_RE.match(column or ""):
             if not isinstance(value, str) or not _BIND_VALUE_RE.match(value):
                 raise ToolException(f"'{column}' must be '/<entity_set>(<guid>)', e.g. '/accounts(00000000-...)'")
+            nav = column[:-len("@odata.bind")].lower()
+            if nav in _READONLY_COLUMNS or nav.startswith(_READONLY_NAV_PREFIXES):
+                raise ToolException(f"'{column}' cannot be updated with this tool")
             continue
         if not _COLUMN_RE.match(column or "") or column.startswith("_"):
             raise ToolException(f"'{column}' is not a column logical name; set lookups as '<navigation>@odata.bind'")
@@ -165,21 +171,23 @@ class DataverseApiWrapper(BaseToolApiWrapper):
         return {"records": records[:top], "count": min(len(records), top), "more_available": len(records) > top}
 
     @tool_group('read')
-    def describe_entity(self, entity_set: str, search: Optional[str] = None) -> dict:
+    def describe_entity(self, entity_set: str, search: Optional[str] = None, for_create: bool = False) -> dict:
         """List the columns of a Dataverse table that can be updated: logical name, display label, type, required level,
         choice values for option columns and the bind target for lookups. Use search (matches name or label) to narrow it down.
-        Call this before update_record or create_record to get exact column names and option codes."""
+        Call this before update_record to get exact column names and option codes; before create_record pass
+        for_create=true to list the columns that can be set on a new record (parent lookups are often create-only)."""
         entity_set = _check_entity_set(entity_set)
         found = self._get("EntityDefinitions", {"$select": "LogicalName", "$filter": f"EntitySetName eq '{entity_set}'"})
         if not found.get("value"):
             raise ToolException(f"No table with entity set '{entity_set}'")
         entity = f"EntityDefinitions(LogicalName='{found['value'][0]['LogicalName']}')"
         attributes = self._get(f"{entity}/Attributes", {"$select": "LogicalName,AttributeTypeName,DisplayName,"
-                                                         "IsValidForUpdate,RequiredLevel,AttributeOf"}).get("value", [])
+                                                         "IsValidForCreate,IsValidForUpdate,RequiredLevel,AttributeOf"}).get("value", [])
         needle = (search or "").strip().lower()
         columns = []
         for a in attributes:
-            if not a.get("IsValidForUpdate") or a.get("AttributeOf") or a["LogicalName"] in _READONLY_COLUMNS:
+            if not a.get("IsValidForCreate" if for_create else "IsValidForUpdate") or a.get("AttributeOf") or a["LogicalName"] in _READONLY_COLUMNS \
+                    or a["LogicalName"].startswith(_READONLY_NAV_PREFIXES):
                 continue
             label = _label(a.get("DisplayName"))
             if needle and needle not in a["LogicalName"].lower() and needle not in (label or "").lower():
@@ -269,7 +277,7 @@ class DataverseApiWrapper(BaseToolApiWrapper):
     def deactivate_record(self, entity_set: str, record_id: str) -> dict:
         """Deactivate one Dataverse record (the same as Deactivate in OneCRM), acting as the signed-in user.
         This is how rows are removed from lists like an engagement's Active Contributors; it can be reactivated in OneCRM.
-        Confirm with the user first and only deactivate a record you just looked up with query_records or get_record."""
+        Only deactivate a record you just looked up with query_records or get_record, and confirm with the user first."""
         entity_set = _check_entity_set(entity_set)
         record_id = _check_record_id(record_id)
         # statuscode is left to Dataverse, which picks the table's default inactive reason
@@ -325,6 +333,7 @@ class DataverseApiWrapper(BaseToolApiWrapper):
                     "DataverseDescribeEntity",
                     entity_set=(str, Field(description="Entity set name, e.g. 'epam_engagements', 'opportunities'")),
                     search=(Optional[str], Field(default=None, description="Filter by column name or label, e.g. 'priority'")),
+                    for_create=(bool, Field(default=False, description="List columns settable on a new record (for create_record)")),
                 ),
             },
             {
