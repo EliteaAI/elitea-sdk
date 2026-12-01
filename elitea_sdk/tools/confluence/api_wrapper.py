@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import logging
 import re
@@ -7,17 +8,20 @@ import tempfile
 import time
 import traceback
 import unicodedata
+from contextvars import ContextVar
+from datetime import datetime, timezone
 from io import BytesIO
 from json import JSONDecodeError
 from pathlib import Path
 from traceback import format_exc
-from typing import Optional, List, Any, Dict, Callable, Generator, Literal, NamedTuple
+from typing import Optional, List, Any, Dict, Callable, Generator, Iterable, Iterator, Literal, NamedTuple
 
 import requests
 from atlassian.errors import ApiError
 from langchain_community.document_loaders.confluence import ContentFormat
 from langchain_core.documents import Document
 from langchain_core.messages import HumanMessage
+from langchain_core.runnables.config import ContextThreadPoolExecutor
 from langchain_core.tools import ToolException
 from markdownify import markdownify
 from pydantic import Field, PrivateAttr, model_validator, create_model, SecretStr
@@ -26,6 +30,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential, before_sleep_l
 
 from elitea_sdk.tools.non_code_indexer_toolkit import NonCodeIndexerToolkit
 from elitea_sdk.tools.utils.available_tools_decorator import extend_with_parent_available_tools
+from .. import index_change_check
 from ..llm.img_utils import ImageDescriptionCache
 from ..utils import is_cookie_token, parse_cookie_string
 from ...runtime.langchain.document_loaders.utils import perform_llm_prediction_for_image_bytes
@@ -51,6 +56,16 @@ PAGE_SOURCE_KEY = '_page_source'
 
 BLANK_PAGE_KEY = '_blank_page'
 
+# The change check reads this many pages in one listing call
+LISTING_PAGE_SIZE = 100
+# Page calls that run at the same time: attachments and restrictions in the change check, and the
+# reads of unlisted pages in an index run and in the change check
+LISTING_WORKERS = 4
+# The loader, the listed page ids, the listing gaps and the verdicts of the running change check. The
+# verdicts (page id to `_page_has_left` answer) stay None until the stored rows are read. A ContextVar,
+# so that checks that run in parallel on one toolkit do not read each other's listing.
+_CHECK_LISTING: ContextVar = ContextVar('confluence_check_listing', default=None)
+
 ATTACHMENT_DOWNLOAD_ATTEMPTS = 3
 ATTACHMENT_DOWNLOAD_INITIAL_BACKOFF = 0.5
 TRANSIENT_DOWNLOAD_STATUSES = frozenset({408, 429, 502, 503, 504})
@@ -59,6 +74,34 @@ TRANSIENT_DOWNLOAD_EXCEPTIONS = (requests.ConnectionError, requests.Timeout, Con
 
 def _has_visible_text(text: str) -> bool:
     return any(not character.isspace() and unicodedata.category(character) != 'Cf' for character in text)
+
+
+def _page_marker(when: Any, attachment_ids: Iterable = ()) -> str:
+    """The change marker of a page: the time of its version, plus a digest of its attachment ids.
+
+    Confluence Server and Cloud write one instant with different time zones, so a time with a zone is
+    compared in UTC. A value without a zone, or one that is no time, is compared as written.
+    """
+    marker = str(when or '')
+    try:
+        zoned = marker[:-1] + '+00:00' if marker.endswith('Z') else marker
+        instant = datetime.fromisoformat(zoned)
+        if instant.tzinfo:
+            marker = instant.astimezone(timezone.utc).isoformat()
+    except (ValueError, OverflowError):
+        pass  # no time, or a time that has no UTC date: the value is compared as written
+    ids = sorted(str(attachment_id) for attachment_id in attachment_ids)
+    if not ids:
+        return marker
+    digest = hashlib.sha256(json.dumps(ids, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+    return f"{marker}|{digest}"
+
+
+def _dependent_ids(value: Any) -> set:
+    """The ids of `dependent_docs`: a ';' joined string on a document and in stored metadata."""
+    if isinstance(value, str):
+        value = value.split(';')
+    return {str(item).strip() for item in value or [] if str(item).strip()}
 
 
 def _extract_legacy_doc(file_content: bytes) -> str:
@@ -340,6 +383,11 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
     keep_newlines: Optional[bool] = True
     _errors: Optional[list[str]] = None
     _image_cache: ImageDescriptionCache = PrivateAttr(default_factory=ImageDescriptionCache)
+    # The index run and its loader, for the steps that follow the load
+    _run_loader: Optional[tuple] = PrivateAttr(default=None)
+
+    # An index run that reads its whole listing may remove the rows of pages that are gone
+    loader_attests_completion = True
 
     @model_validator(mode='before')
     @classmethod
@@ -1316,37 +1364,19 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
             docs.extend(batch)
         return docs[:max_pages]
 
-    def _base_loader(self, **kwargs) -> Generator[Document, None, None]:
-        """
-        Loads content from Confluence based on parameters.
-        Returns:
-            Generator: A generator that yields content of pages that match specified criteria
+    def _index_loader(self, params: Dict[str, Any]):
+        """The loader of one index configuration, for the index run and the change check.
+
+        It sets nothing on the toolkit, so a check leaves no run state behind.
         """
         from .loader import EliteAConfluenceLoader
-        from copy import copy
 
-        content_format = kwargs.get('content_format', 'view').lower()
-
-        self._index_include_attachments = kwargs.get('include_attachments', False)
-        self._include_extensions = kwargs.get('include_extensions', [])
-        self._skip_extensions = kwargs.get('skip_extensions', [])
-        self._chunking_tool = kwargs.get('chunking_tool')
         # The index space narrows the toolkit scope and can never widen it
-        index_space = self._resolve_space(kwargs.get('space_key'))
-        if not (index_space or kwargs.get('page_ids') or kwargs.get('label') or kwargs.get('cql')):
+        index_space = self._resolve_space(params.get('space_key'))
+        if not (index_space or params.get('page_ids') or params.get('label') or params.get('cql')):
             raise ToolException(
                 "Specify at least one of Space Key, Page IDs, Label or CQL to index Confluence content."
             )
-        self._record_index_source(location=self._index_scope(index_space, kwargs), url=web_base(self.base_url))
-        base_params = {
-            'url': self.base_url,
-            'space_key': index_space,
-            'min_retry_seconds': self.min_retry_seconds,
-            'max_retry_seconds': self.max_retry_seconds,
-            'number_of_retries': self.number_of_retries
-        }
-        confluence_loader_params = copy(kwargs)
-        confluence_loader_params.update(base_params)
         mapping = {
             'view': ContentFormat.VIEW,
             'storage': ContentFormat.STORAGE,
@@ -1354,17 +1384,299 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
             'editor': ContentFormat.EDITOR,
             'anonymous': ContentFormat.ANONYMOUS_EXPORT_VIEW
         }
-        confluence_loader_params['content_format'] = mapping.get(content_format, ContentFormat.VIEW)
-        confluence_loader_params['url'] = self.base_url
-        confluence_loader_params['space_key'] = index_space
-        confluence_loader_params['min_retry_seconds'] = self.min_retry_seconds
-        confluence_loader_params['max_retry_seconds'] = self.max_retry_seconds
-        confluence_loader_params['number_of_retries'] = self.number_of_retries
-        confluence_loader_params['include_attachments'] = False
-        bins_with_llm = confluence_loader_params.pop('bins_with_llm', False)
-        loader = EliteAConfluenceLoader(self.client, self.llm, bins_with_llm, **confluence_loader_params)
+        loader_params = {
+            **params,
+            'url': self.base_url,
+            'space_key': index_space,
+            'min_retry_seconds': self.min_retry_seconds,
+            'max_retry_seconds': self.max_retry_seconds,
+            'number_of_retries': self.number_of_retries,
+            'content_format': mapping.get((params.get('content_format') or 'view').lower(), ContentFormat.VIEW),
+            'include_attachments': False,
+        }
+        bins_with_llm = loader_params.pop('bins_with_llm', False)
+        return EliteAConfluenceLoader(self.client, self.llm, bins_with_llm, **loader_params)
 
-        for document in loader._lazy_load(kwargs={}):
+    def _run_may_remove_orphans(self, reached_page_cap: bool, listed: int) -> bool:
+        """True when this run read its whole listing, so the clean-up may look for pages that are gone."""
+        run = getattr(self, '_index_run', None)
+        if run is None or reached_page_cap:
+            return False
+        if listed == 0 and self._has_previous_index_run():
+            # An empty listing of an index that held pages can come from lost access to them.
+            return False
+        return not run.meta_existed or run.run_scope == run.last_run_scope
+
+    def _page_has_left(self, loader, page_id: str) -> Optional[bool]:
+        """True when Confluence confirms that a run with the filters of `loader` no longer covers the page.
+
+        A 404 on a read by id confirms it. So does an answer that shows the page archived while archived
+        content is off, restricted while restricted content is off, or outside the saved filters. A trashed
+        page has left unless the space is the one filter and archived and restricted content are both on.
+        False means that no answer shows the page as left. A failed call confirms nothing: unless another
+        answer shows that the page left, the method raises or returns None.
+        """
+        from .loader import LISTING_EXPAND
+
+        expand = f'{LISTING_EXPAND},space' + (',metadata.labels' if loader.label else '')
+        # A read that names no status misses an archived page that a run with archived content covers
+        found = loader.read_unless_gone(page_id, expand,
+                                        status='any' if loader.include_archived_content else None)
+        if not found:
+            return True
+        page = found[0]
+        if page.get('status') == 'archived' and not loader.include_archived_content:
+            return True
+        # Only the space listing holds trashed pages, and a run without restricted content drops them
+        if page.get('status') == 'trashed' and not (
+                loader.include_archived_content and loader.include_restricted_content and loader.space_key):
+            return True
+        unchecked = 0
+        if not loader.include_restricted_content:
+            # The restriction check also fails a page that is not current, so only its readers are asked about
+            public, unchecked = self._readable_pages(loader, [{**page, 'status': 'current'}])
+            if not (public or unchecked):
+                return True
+        if not loader.filters_cover(page):
+            return True
+        return None if unchecked else False
+
+    def _collect_orphan_candidates(self, indexed_data: Dict[str, Dict[str, Any]], seen_keys: set) -> tuple:
+        """The rows to remove for the unlisted pages, and the count of those pages that had a page row.
+
+        A page can drop out of a listing and still be covered, so only a page that `_page_has_left`
+        confirms is removed, together with its attachment rows. A page with attachment rows and no page
+        row is asked about the same way. The loader keeps the count of the pages that could not be
+        confirmed, for the run report. A run that did not read its whole listing removes nothing: the
+        base result then only feeds the warning about kept pages.
+        """
+        if not self._index_run.loader_attested:
+            return super()._collect_orphan_candidates(indexed_data, seen_keys)
+        dependent_keys = self._dependent_keys(indexed_data)
+        attachments = self._dependents_by_parent(indexed_data)
+        unlisted = [key for key, entry in indexed_data.items()
+                    if key not in seen_keys and self._is_base_row(key, entry, dependent_keys)]
+        unlisted += [key for key in attachments if key not in indexed_data and key not in seen_keys]
+        loader = self._run_loader[1]
+        answers = self._in_listing_workers(lambda page_id: self._page_has_left(loader, page_id), unlisted)
+        loader.unconfirmed_pages = answers.count(None)
+        gone = {page_id for page_id, answer in zip(unlisted, answers) if answer}
+        pages = [key for key in indexed_data if key in gone]
+        # A moved attachment keeps its id, so one that a remaining page lists is not removed
+        still_listed = self._dependent_keys(
+            {key: entry for key, entry in indexed_data.items() if key not in gone})
+        dependents = [key for page_id in gone for key in attachments.get(page_id, ()) if key not in still_listed]
+        row_ids = [str(row_id) for key in dict.fromkeys(pages + dependents)
+                   for row_id in indexed_data[key]['all_chunks']]
+        return row_ids, len(pages)
+
+    def _append_retained_orphan_warning(self, report: Dict[str, Any]):
+        """Adds the base warning about kept pages, and the count of pages that could not be confirmed.
+
+        A run that read its whole listing gets no base warning, but it still keeps each unlisted page
+        that it could not confirm as left.
+        """
+        super()._append_retained_orphan_warning(report)
+        # Only an attested run asks about its unlisted pages, and its loader is the one of this run
+        if self._index_run.loader_attested and self._run_loader[1].unconfirmed_pages:
+            report.setdefault('warnings', []).append(
+                "Pages that could not be confirmed as removed, because a Confluence call failed or its "
+                f"answer was incomplete: {self._run_loader[1].unconfirmed_pages}. The index keeps them.")
+
+    def index_meta_update(self, index_name: str, state: str, result: int, *args, **kwargs):
+        """Writes the index meta row. The report of the run first names each saved page id it skipped."""
+        report = kwargs.get('report')
+        run, loader = self._run_loader or (None, None)
+        # The loader of an earlier run on this toolkit says nothing about this one
+        if report is not None and run is not None and run is getattr(self, '_index_run', None):
+            if loader.skipped_page_ids:
+                skipped = ', '.join(dict.fromkeys(map(str, loader.skipped_page_ids)))
+                report.setdefault('warnings', []).append(
+                    f"Skipped saved page IDs that Confluence answers with 404 (not found): {skipped}.")
+        return super().index_meta_update(index_name, state, result, *args, **kwargs)
+
+    def _run_scope_keys(self, index_configuration: Dict[str, Any]) -> Dict[str, Any]:
+        page_ids = index_configuration.get('page_ids') or []
+        max_pages = index_configuration.get('max_pages')
+        scope = {
+            'space': self.space or self._normalize_space(index_configuration.get('space_key')),
+            'page_ids': sorted(str(page_id) for page_id in page_ids),
+            'label': index_configuration.get('label'),
+            'cql': str(index_configuration.get('cql') or '').strip(),
+            'include_restricted_content': index_configuration.get('include_restricted_content'),
+            'include_archived_content': index_configuration.get('include_archived_content'),
+            # The loader reads this many pages when the configuration names no cap
+            'max_pages': 1000 if max_pages is None else max_pages,
+        }
+        # An unset value and an empty one cover the same pages
+        return {key: value or None for key, value in scope.items()}
+
+    def _list_source_items(self, index_configuration: Dict[str, Any]) -> index_change_check.SourceListing:
+        """The pages the saved filters cover now, read without their bodies."""
+        from .loader import error_response
+
+        loader = self._index_loader(index_configuration)
+        try:
+            pages, failed, capped = loader.list_pages(LISTING_PAGE_SIZE)
+        except (HTTPError, ApiError) as error:
+            response = error_response(error)
+            status = getattr(response, 'status_code', None)
+            refusal = ToolException(f"Confluence refused the page listing (HTTP {status}). "
+                                    "Check the toolkit credentials and their permissions.")
+            refusal.status_code, refusal.body = status, getattr(response, 'text', '')
+            raise refusal from error
+        blockers = [f"the listing reached the limit of {loader.max_pages} pages (max_pages)"] if capped else []
+        gaps = [f"the {name} listing failed, so its pages are missing" for name in failed] + blockers
+        if not loader.include_restricted_content:
+            pages, unchecked = self._readable_pages(loader, pages)
+            if unchecked:
+                gaps.append(f"the restriction check failed for {unchecked} page(s), so they are not listed")
+        attachment_ids = {}
+        if index_configuration.get('include_attachments'):
+            attachment_ids = self._listed_attachment_ids(loader, pages, index_configuration)
+            unchecked = len(pages) - len(attachment_ids)
+            if unchecked:
+                gaps.append(f"the attachment check failed for {unchecked} page(s), so their version alone is compared")
+        items = [index_change_check.ListedItem(
+            key=str(page['id']), name=str(page.get('title') or 'Untitled'), path='',
+            marker=_page_marker((page.get('version') or {}).get('when'), attachment_ids.get(str(page['id']), ())),
+        ) for page in pages]
+        # An empty or partial listing already reports no removed page, so no unlisted page is asked about
+        _CHECK_LISTING.set((loader, {item.key for item in items}, gaps, None) if items and not gaps else None)
+        return index_change_check.SourceListing(
+            items=items, complete=not gaps, gaps=gaps, id_family='confluence content id', attest_blockers=blockers,
+            unchecked_note="Some indexed pages are not in the listing and are not confirmed as gone, "
+                           "so they are not counted as removed.",
+            # Only these pages have their stored attachment ids compared, so both sides hold the same parts
+            digests=dict.fromkeys(attachment_ids))
+
+    def _get_indexed_data(self, index_name: str):
+        """The stored rows. A change check also asks here about every page its listing lacks.
+
+        The pages are asked about together, a few at a time, like the unlisted pages of an index run,
+        so that a narrowed scope does not cost one round trip after the other.
+        """
+        indexed_data = super()._get_indexed_data(index_name)
+        state = _CHECK_LISTING.get()
+        if state is None or state[3] is not None:
+            return indexed_data
+        loader, listed, gaps, _ = state
+        dependent_keys = self._dependent_keys(indexed_data)
+        unlisted = {}
+        for key, entry in indexed_data.items():
+            page_id = (entry.get('metadata') or {}).get('id')
+            if page_id is not None and str(page_id) not in listed and self._is_base_row(key, entry, dependent_keys):
+                unlisted[str(page_id)] = None
+        unlisted = list(unlisted)
+        answers = self._in_listing_workers(lambda page_id: self._page_has_left(loader, page_id), unlisted)
+        _CHECK_LISTING.set((loader, listed, gaps, dict(zip(unlisted, answers))))
+        return indexed_data
+
+    def _is_unchecked_row(self, entry: Dict[str, Any], index_configuration: Optional[Dict[str, Any]] = None) -> bool:
+        """True for a page that the listing lacks and that is not confirmed to have left the filters.
+
+        An index run keeps such a page, so the change check does not count it as removed. The answer
+        comes from the verdicts that `_get_indexed_data` collected; a page without one counts as not
+        confirmed. A page that could not be confirmed either way also adds a gap to the listing, so the
+        check reports an incomplete result. A newer base class passes `index_configuration`; this check
+        does not need it.
+        """
+        loader, listed, gaps, verdicts = _CHECK_LISTING.get() or (None, None, None, None)
+        if loader is None:
+            return False
+        page_id = str(entry['metadata']['id'])
+        if page_id in listed:
+            return False
+        left = (verdicts or {}).get(page_id)
+        gap = ("Some pages that the listing lacks could not be confirmed as removed, "
+               "because a Confluence call failed or its answer was incomplete.")
+        # The listing holds this same list and is compared after the last row is asked about
+        if left is None and gap not in gaps:
+            gaps.append(gap)
+        return not left
+
+    @staticmethod
+    def _in_listing_workers(call: Callable, items: list) -> list:
+        """`call` on every item, a few at a time and in order. A failed call gives None."""
+        def attempt(item):
+            try:
+                return call(item)
+            except Exception:
+                return None
+
+        with ContextThreadPoolExecutor(max_workers=LISTING_WORKERS) as executor:
+            results = list(executor.map(attempt, items))
+        if None in results:
+            logger.warning("Some Confluence page calls failed")
+        return results
+
+    def _readable_pages(self, loader, pages: list) -> tuple:
+        """The pages an index run without restricted content keeps, and the count that could not be checked."""
+        verdicts = [self._listed_page_is_public(page) for page in pages]
+        unknown = [position for position, verdict in enumerate(verdicts) if verdict is None]
+        asked = self._in_listing_workers(loader.with_retries(loader.is_public_page),
+                                         [pages[position] for position in unknown])
+        for position, verdict in zip(unknown, asked):
+            verdicts[position] = verdict
+        return [page for page, verdict in zip(pages, verdicts) if verdict], verdicts.count(None)
+
+    @staticmethod
+    def _listed_page_is_public(page: dict) -> Optional[bool]:
+        """`is_public_page` of the loader on a listed page, or None when its restrictions are not expanded."""
+        try:
+            read = page['restrictions']['read']['restrictions']
+            readers = [read['user']['results'], read['group']['results']]
+        except (KeyError, TypeError):
+            return None
+        if not all(isinstance(found, list) for found in readers):
+            return None
+        return page.get('status') == 'current' and not any(readers)
+
+    def _listed_attachment_ids(self, loader, pages: list, index_configuration: Dict[str, Any]) -> dict:
+        """The in-scope attachment ids by page id, for the pages whose attachment call succeeded."""
+        include_extensions = index_configuration.get('include_extensions') or []
+        skip_extensions = index_configuration.get('skip_extensions') or []
+        read_attachments = loader.with_retries(self._page_attachments)
+
+        def read_ids(page):
+            return self._attachment_ids_in_scope(read_attachments(page['id']), include_extensions, skip_extensions)
+
+        found = self._in_listing_workers(read_ids, pages)
+        return {str(page['id']): ids for page, ids in zip(pages, found) if ids is not None}
+
+    def _indexed_item(self, key: str, entry: Dict[str, Any],
+                      listing: index_change_check.SourceListing) -> index_change_check.ListedItem:
+        metadata = entry.get('metadata') or {}
+        return index_change_check.ListedItem(
+            key=key, name=str(metadata.get('title') or ''), path='',
+            marker=self._stored_marker(metadata, with_attachments=key in listing.digests))
+
+    def _stored_marker(self, metadata: Dict[str, Any], with_attachments: bool = False) -> str:
+        """`with_attachments` is off for a page whose attachments the listing did not read."""
+        dependents = metadata.get(IndexerKeywords.DEPENDENT_DOCS.value) if with_attachments else None
+        return _page_marker(metadata.get('updated_on'), _dependent_ids(dependents))
+
+    def _document_marker(self, document: Document) -> str:
+        return self._stored_marker(document.metadata, with_attachments=True)
+
+    def _base_loader(self, **kwargs) -> Generator[Document, None, None]:
+        """
+        Loads content from Confluence based on parameters.
+        Returns:
+            Generator: A generator that yields content of pages that match specified criteria
+        """
+        self._index_include_attachments = kwargs.get('include_attachments', False)
+        self._include_extensions = kwargs.get('include_extensions', [])
+        self._skip_extensions = kwargs.get('skip_extensions', [])
+        self._chunking_tool = kwargs.get('chunking_tool')
+        loader = self._index_loader(kwargs)
+        self._run_loader = (getattr(self, '_index_run', None), loader)
+        index_space = self._resolve_space(kwargs.get('space_key'))
+        self._record_index_source(location=self._index_scope(index_space, kwargs), url=web_base(self.base_url))
+
+        listed = 0
+        for document in self._loaded_pages(loader):
+            listed += 1
             if 'updated_on' not in document.metadata and 'when' in document.metadata:
                 document.metadata['updated_on'] = document.metadata['when']
             if not _has_visible_text(document.page_content):
@@ -1377,13 +1689,28 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
                 page_id = document.metadata.get('id')
                 if page_id:
                     try:
-                        attachments = self.client.get_attachments_from_content(page_id) or {}
-                        document.metadata['_attachments_data'] = attachments.get('results') or []
+                        document.metadata['_attachments_data'] = self._page_attachments(page_id)
                     except Exception as e:
                         logger.warning(
                             f"Failed to fetch attachments for page {page_id}: {e}."
                         )
             yield document
+        # Reached only after the whole listing: a run that fails or stops early attests nothing
+        if self._run_may_remove_orphans(loader.reached_page_cap, listed):
+            self._attest_loader_completion()
+
+    def _loaded_pages(self, loader) -> Iterator[Document]:
+        """The documents of the loader. The saved page ids it skipped are counted in the run report."""
+        try:
+            yield from loader._lazy_load(kwargs={})
+        finally:
+            # A run that fails later still names the skipped ids in its report
+            for page_id in loader.skipped_page_ids:
+                # The run goes on without the id, so the report counts it as skipped and not as failed
+                self._track_skipped_document(f"page ID {page_id} (answered 404)", reason="filtered")
+
+    def _page_attachments(self, page_id: str) -> list:
+        return (self.client.get_attachments_from_content(page_id) or {}).get('results') or []
 
     @staticmethod
     def _keep_attachment_as_dependent(document: Document, attachment_id: str):
@@ -1451,15 +1778,27 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
                 document.metadata['source'] = page_source
             yield document
 
-    def _attachment_passes_extension_filters(self, title: str) -> bool:
+    def _attachment_passes_extension_filters(self, title: str, include_extensions: Optional[list] = None,
+                                             skip_extensions: Optional[list] = None) -> bool:
+        """A filter that is not passed is the one of the running index run."""
+        if include_extensions is None:
+            include_extensions = getattr(self, '_include_extensions', None)
+        if skip_extensions is None:
+            skip_extensions = getattr(self, '_skip_extensions', None)
+
         def matches(patterns):
             return any(re.match(re.escape(pattern).replace(r'\*', '.*') + '$', title, re.IGNORECASE)
                        for pattern in patterns or [])
 
-        if matches(getattr(self, '_skip_extensions', None)):
+        if matches(skip_extensions):
             return False
-        include_extensions = getattr(self, '_include_extensions', None)
         return not include_extensions or matches(include_extensions)
+
+    def _attachment_ids_in_scope(self, attachments: list, include_extensions: Optional[list] = None,
+                                 skip_extensions: Optional[list] = None) -> set:
+        """The ids of the attachments that become dependents of their page."""
+        return {a['id'] for a in attachments if a.get('id') and self._attachment_passes_extension_filters(
+            a.get('title', ''), include_extensions, skip_extensions)}
 
     def _dependents_diverged(self, document: Document, idx_data) -> bool:
         # Attachments are the only dependents Confluence emits, and only when
@@ -1472,9 +1811,7 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
         if '_attachments_data' not in document.metadata:
             return False
         stored = set(idx_data.get(IndexerKeywords.DEPENDENT_DOCS.value, []) or [])
-        current = {a['id'] for a in document.metadata['_attachments_data']
-                   if a.get('id') and self._attachment_passes_extension_filters(a.get('title', ''))}
-        return current != stored
+        return self._attachment_ids_in_scope(document.metadata['_attachments_data']) != stored
 
     def _process_document(self, document: Document) -> Generator[Document, None, None]:
         attachments_yielded = False
