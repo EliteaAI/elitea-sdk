@@ -9,6 +9,7 @@ from ..elitea_base import BaseToolApiWrapper
 from ..utils.tool_groups import tool_group, with_tool_groups
 from ...configurations.dataverse import (
     DataverseError, DataverseLoginRequired, build_login_required, dataverse_get, dataverse_patch,
+    dataverse_post,
 )
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,7 @@ _GUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F
 _SELECT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(,[A-Za-z_][A-Za-z0-9_]*)*$")
 _BIND_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}@odata\.bind$")
 _BIND_VALUE_RE = re.compile(r"^/[A-Za-z_][A-Za-z0-9_]{0,127}\([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\)$")
+_ENTITY_ID_RE = re.compile(r"\(([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\)$")
 _OPTION_TYPES = ("Picklist", "MultiSelectPicklist", "Boolean")
 
 
@@ -166,7 +168,7 @@ class DataverseApiWrapper(BaseToolApiWrapper):
     def describe_entity(self, entity_set: str, search: Optional[str] = None) -> dict:
         """List the columns of a Dataverse table that can be updated: logical name, display label, type, required level,
         choice values for option columns and the bind target for lookups. Use search (matches name or label) to narrow it down.
-        Call this before update_record to get exact column names and option codes."""
+        Call this before update_record or create_record to get exact column names and option codes."""
         entity_set = _check_entity_set(entity_set)
         found = self._get("EntityDefinitions", {"$select": "LogicalName", "$filter": f"EntitySetName eq '{entity_set}'"})
         if not found.get("value"):
@@ -241,6 +243,39 @@ class DataverseApiWrapper(BaseToolApiWrapper):
         updated = {k: data.get(k) for k in fields if k in data} if data else {}
         return {"message": f"Updated {len(fields)} column(s) on {entity_set}({record_id})", "record": updated}
 
+    @tool_group('write')
+    def create_record(self, entity_set: str, fields: dict) -> dict:
+        """Create one new Dataverse record, acting as the signed-in user (their OneCRM rights apply).
+        Use it to add child rows, e.g. a contributor on an engagement: entity_set 'epam_contributors' with
+        {"epam_contributornameid_epam_aaduser@odata.bind": "/epam_aadusers(<guid>)",
+         "epam_contributorroleid@odata.bind": "/epam_contributorroles(<guid>)",
+         "epam_regardingid_epam_engagement@odata.bind": "/epam_engagements(<guid>)"}.
+        Call describe_entity on the target table first: fill every required column and bind the parent lookup.
+        Look up GUIDs for lookups with query_records. Ownership and status columns are not supported."""
+        entity_set = _check_entity_set(entity_set)
+        fields = _check_update_fields(fields)
+        try:
+            data = dataverse_post(self._settings(), entity_set, fields)
+        except DataverseLoginRequired as e:
+            raise self._login_required(e) from None
+        except DataverseError as e:
+            raise ToolException(str(e)) from None
+        match = _ENTITY_ID_RE.search((data or {}).get("@odata.entityid") or "")
+        record_id = match.group(1) if match else None
+        return {"message": f"Created a record in {entity_set}" + (f" with id {record_id}" if record_id else ""),
+                "record_id": record_id}
+
+    @tool_group('write')
+    def deactivate_record(self, entity_set: str, record_id: str) -> dict:
+        """Deactivate one Dataverse record (the same as Deactivate in OneCRM), acting as the signed-in user.
+        This is how rows are removed from lists like an engagement's Active Contributors; it can be reactivated in OneCRM.
+        Confirm with the user first and only deactivate a record you just looked up with query_records or get_record."""
+        entity_set = _check_entity_set(entity_set)
+        record_id = _check_record_id(record_id)
+        # statuscode is left to Dataverse, which picks the table's default inactive reason
+        self._patch(f"{entity_set}({record_id})", {"statecode": 1})
+        return {"message": f"Deactivated {entity_set}({record_id})"}
+
     def _patch(self, path: str, fields: dict) -> Any:
         try:
             return dataverse_patch(self._settings(), path, fields)
@@ -301,6 +336,26 @@ class DataverseApiWrapper(BaseToolApiWrapper):
                     entity_set=(str, Field(description="Entity set name, e.g. 'epam_engagements', 'opportunities'")),
                     record_id=(str, Field(description="GUID of the record to update")),
                     fields=(dict, Field(description="Column logical names (or '<nav>@odata.bind' for lookups) mapped to new values")),
+                ),
+            },
+            {
+                "name": "create_record",
+                "ref": self.create_record,
+                "description": self.create_record.__doc__,
+                "args_schema": create_model(
+                    "DataverseCreateRecord",
+                    entity_set=(str, Field(description="Entity set of the table to add to, e.g. 'epam_contributors'")),
+                    fields=(dict, Field(description="Column logical names (or '<nav>@odata.bind' for lookups) mapped to values")),
+                ),
+            },
+            {
+                "name": "deactivate_record",
+                "ref": self.deactivate_record,
+                "description": self.deactivate_record.__doc__,
+                "args_schema": create_model(
+                    "DataverseDeactivateRecord",
+                    entity_set=(str, Field(description="Entity set name, e.g. 'epam_contributors'")),
+                    record_id=(str, Field(description="GUID of the record to deactivate")),
                 ),
             },
         ]

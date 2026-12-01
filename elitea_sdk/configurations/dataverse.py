@@ -145,6 +145,11 @@ def dataverse_patch(settings: dict, path: str, fields: dict) -> dict:
     })
 
 
+def dataverse_post(settings: dict, entity_set: str, fields: dict) -> dict:
+    """Create a record; Dataverse replies 204 with the new record's URL in OData-EntityId."""
+    return _dataverse_request(settings, "POST", entity_set, json_body=fields)
+
+
 def _send(settings: dict, method: str, url: str, token: str, json_body, extra_headers) -> requests.Response:
     headers = {
         "Authorization": f"Bearer {token}",
@@ -174,14 +179,15 @@ def _dataverse_request(settings: dict, method: str, path: str, params: Optional[
     if resp.status_code == 200:
         return resp.json()
     if resp.status_code == 204:
-        return {}
+        entity_id = (getattr(resp, "headers", None) or {}).get("OData-EntityId")
+        return {"@odata.entityid": entity_id} if entity_id else {}
     if resp.status_code == 401:
         raise DataverseError("Dataverse rejected the access token")
     if resp.status_code == 403:
         raise DataverseError("Your Dataverse user has no permission for this operation")
     if resp.status_code == 404:
         raise DataverseError("Record or table not found")
-    if resp.status_code == 412:
+    if resp.status_code == 412 and method == "PATCH":
         raise DataverseError("Record not found (updates never create new records)")
     if resp.status_code == 429:
         raise DataverseError("Dataverse rate limit reached, try again later")

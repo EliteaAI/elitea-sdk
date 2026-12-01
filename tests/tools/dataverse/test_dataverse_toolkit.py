@@ -489,3 +489,101 @@ def test_injected_token_401_without_stored_login_is_reported(http):
     with pytest.raises(DataverseError, match="rejected"):
         dv._dataverse_request(settings, "GET", "/WhoAmI")
     assert http.token_calls == []
+
+
+ENGAGEMENT_ID = "42d69bb0-e9ce-f111-a05c-7c1e52204a69"
+CONTRIBUTOR_FIELDS = {
+    "epam_contributornameid_epam_aaduser@odata.bind": f"/epam_aadusers({RECORD_ID})",
+    "epam_contributorroleid@odata.bind": f"/epam_contributorroles({RECORD_ID})",
+    "epam_regardingid_epam_engagement@odata.bind": f"/epam_engagements({ENGAGEMENT_ID})",
+}
+
+
+def test_create_record_posts_to_the_table_and_returns_new_id(http):
+    # Dataverse answers a create with 204 and the new row's URL in OData-EntityId.
+    created = "0d7e3c08-39e7-f111-84e9-000d3ab87221"
+    reply = FakeResponse(204)
+    reply.headers = {"OData-EntityId": f"{ORG}/api/data/v9.2/epam_contributors({created})"}
+    http.api_responses = [reply]
+    result = tools()["create_record"].run({"entity_set": "epam_contributors", "fields": CONTRIBUTOR_FIELDS})
+    call = http.api_calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == f"{ORG}/api/data/v9.2/epam_contributors"
+    assert call["json"] == CONTRIBUTOR_FIELDS
+    assert "If-Match" not in call["headers"]
+    assert result == {"message": f"Created a record in epam_contributors with id {created}", "record_id": created}
+
+
+def test_create_record_without_entity_id_header_still_succeeds(http):
+    http.api_responses = [FakeResponse(204)]
+    result = tools()["create_record"].run({"entity_set": "epam_contributors", "fields": {"epam_description": "x"}})
+    assert result["record_id"] is None
+
+
+def test_create_record_reports_dataverse_errors(http):
+    http.api_responses = [FakeResponse(400, {"error": {"message": "Required field missing"}})]
+    with pytest.raises(ToolException, match="Required field missing"):
+        tools()["create_record"].run({"entity_set": "epam_contributors", "fields": {"epam_description": "x"}})
+
+
+def test_create_record_without_login_asks_for_a_sign_in(http):
+    with pytest.raises(McpAuthorizationRequired):
+        tools(LOGGED_OUT)["create_record"].run({"entity_set": "epam_contributors", "fields": CONTRIBUTOR_FIELDS})
+    assert http.api_calls == []
+
+
+@pytest.mark.parametrize("entity_set, fields, message", [
+    ("epam_contributors", {}, "non-empty"),
+    ("epam_contributors", {"ownerid": "x"}, "cannot be updated"),
+    ("epam_contributors", {"epam_regardingid_epam_engagement@odata.bind": "https://evil/x"}, "must be '/<entity_set>"),
+    ("epam_contributors(1)", {"epam_description": "x"}, ""),
+])
+def test_create_record_rejects_bad_input_without_calling_dataverse(http, entity_set, fields, message):
+    with pytest.raises(ToolException, match=message):
+        tools()["create_record"].run({"entity_set": entity_set, "fields": fields})
+    assert http.api_calls == []
+
+
+
+def test_deactivate_record_only_sets_statecode_on_existing_record(http):
+    # Only statecode is sent so Dataverse picks the table's default inactive status reason.
+    http.api_responses = [FakeResponse(200, {"statecode": 1, "statuscode": 2})]
+    result = tools()["deactivate_record"].run({"entity_set": "epam_contributors", "record_id": "{%s}" % RECORD_ID})
+    call = http.api_calls[0]
+    assert call["method"] == "PATCH"
+    assert call["url"] == f"{ORG}/api/data/v9.2/epam_contributors({RECORD_ID})"
+    assert call["json"] == {"statecode": 1}
+    assert call["headers"]["If-Match"] == "*"
+    assert result == {"message": f"Deactivated epam_contributors({RECORD_ID})"}
+
+
+@pytest.mark.parametrize("status, message", [(412, "never create"), (403, "no permission")])
+def test_deactivate_record_reports_dataverse_errors(http, status, message):
+    http.api_responses = [FakeResponse(status, {"error": {"message": "x"}})]
+    with pytest.raises(ToolException, match=message):
+        tools()["deactivate_record"].run({"entity_set": "epam_contributors", "record_id": RECORD_ID})
+
+
+def test_deactivate_record_without_login_asks_for_a_sign_in(http):
+    with pytest.raises(McpAuthorizationRequired):
+        tools(LOGGED_OUT)["deactivate_record"].run({"entity_set": "epam_contributors", "record_id": RECORD_ID})
+    assert http.api_calls == []
+
+
+@pytest.mark.parametrize("entity_set, record_id", [
+    ("epam_contributors", "not-a-guid"),
+    ("epam_contributors", f"{RECORD_ID})/x("),
+    ("epam_contributors(1)", RECORD_ID),
+])
+def test_deactivate_record_rejects_bad_input_without_calling_dataverse(http, entity_set, record_id):
+    with pytest.raises(ToolException):
+        tools()["deactivate_record"].run({"entity_set": entity_set, "record_id": record_id})
+    assert http.api_calls == []
+
+
+def test_create_record_duplicate_key_shows_dataverse_message(http):
+    # A 412 on POST is a duplicate alternate key, not the PATCH "record not found" case.
+    http.api_responses = [FakeResponse(412, {"error": {"message": "A duplicate record cannot be created."}})]
+    with pytest.raises(ToolException, match="duplicate record") as e:
+        tools()["create_record"].run({"entity_set": "epam_contributors", "fields": CONTRIBUTOR_FIELDS})
+    assert "never create" not in str(e.value)
