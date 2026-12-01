@@ -77,6 +77,11 @@ def is_transient_db_error(exception: BaseException) -> bool:
     return _sqlstate(exception) in _TRANSIENT_SQLSTATES
 
 
+def _server_forbids_retry(response) -> bool:
+    """True when the server already retried on its side and marked the response final."""
+    return response.headers.get("x-should-retry") == "false"
+
+
 def is_server_error_retriable(exception: BaseException) -> bool:
     """
     Check if exception is a retriable server error (5xx, 429).
@@ -101,6 +106,8 @@ def is_server_error_retriable(exception: BaseException) -> bool:
         if isinstance(exception, httpx.RemoteProtocolError):
             return True
         if isinstance(exception, httpx.HTTPStatusError):
+            if _server_forbids_retry(exception.response):
+                return False
             status = exception.response.status_code
             return 500 <= status < 600 or status == 429
     except ImportError:
@@ -111,6 +118,8 @@ def is_server_error_retriable(exception: BaseException) -> bool:
         if isinstance(exception, openai.APIConnectionError):
             return True
         if isinstance(exception, openai.APIStatusError):
+            if _server_forbids_retry(exception.response):
+                return False
             return 500 <= exception.status_code < 600 or exception.status_code == 429
     except ImportError:
         pass
