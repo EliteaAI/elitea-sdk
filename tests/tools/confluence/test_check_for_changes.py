@@ -483,3 +483,80 @@ def test_index_run_that_fails_after_the_first_page_attests_nothing():
         list(documents)
 
     assert wrapper._index_run.loader_attested is False
+
+
+def loaded_ids(wrapper, config):
+    return [document.metadata["id"] for document in wrapper._base_loader(**config)]
+
+
+def rerun_of_the_same_scope(wrapper, config):
+    """Puts the wrapper into a second index run of an unchanged saved scope."""
+    scope = wrapper._run_scope_keys(config)
+    wrapper._index_run = SimpleNamespace(loader_attested=False, meta_existed=True, run_scope=scope,
+                                         last_run_scope=scope)
+    wrapper._index_meta_config = {"previous_runs": 1}
+    return wrapper._index_run
+
+
+def test_index_run_skips_a_saved_page_id_that_answers_404(caplog):
+    client = FakeConfluence(page(1))
+    config = {"page_ids": ["9", "1"]}
+    wrapper = make_wrapper(client)
+    run = rerun_of_the_same_scope(wrapper, config)
+
+    assert loaded_ids(wrapper, config) == ["1"]
+    # One call for the missing id, then the existence read and the load of the page that is there
+    assert [method for method, _ in client.calls].count("page") == 3
+    skips = [record.getMessage() for record in caplog.records if "answers 404" in record.getMessage()]
+    assert skips == ["A saved Confluence page id answers 404, so the index run skips it"]
+    # A staging adapter removes the rows of an unlisted page only after this attest
+    assert run.loader_attested is True
+
+
+@pytest.mark.parametrize("config", [{"label": "l", "page_ids": ["9"]}, {"cql": "type=page", "page_ids": ["9"]}],
+                         ids=["label", "cql"])
+def test_index_run_keeps_the_other_filters_when_every_saved_id_is_gone(config):
+    assert loaded_ids(make_wrapper(FakeConfluence(page(1))), config) == ["1"]
+
+
+def test_index_run_with_only_gone_page_ids_loads_nothing_and_attests_nothing_after_a_run():
+    config = {"page_ids": ["8", "9"]}
+    wrapper = make_wrapper(FakeConfluence(page(1)))
+    run = rerun_of_the_same_scope(wrapper, config)
+
+    assert loaded_ids(wrapper, config) == []
+    assert run.loader_attested is False
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 500])
+def test_index_run_fails_on_any_other_answer_for_a_saved_page_id(status):
+    client = FakeConfluence(page(1), page(2))
+    client.errors[("page", "2")] = http_error(status)
+    config = {"page_ids": ["1", "2"]}
+    wrapper = make_wrapper(client)
+    run = rerun_of_the_same_scope(wrapper, config)
+
+    with pytest.raises(HTTPError) as raised:
+        loaded_ids(wrapper, config)
+
+    assert raised.value.response.status_code == status
+    assert run.loader_attested is False
+
+
+def test_index_run_does_not_skip_a_saved_page_id_with_an_empty_answer(caplog):
+    client = FakeConfluence()
+    # The client library returns None for a successful answer without a body
+    client.get_page_by_id = lambda page_id, expand=None: None
+
+    with pytest.raises(TypeError):
+        loaded_ids(make_wrapper(client), {"page_ids": ["1"]})
+
+    assert "answers 404" not in caplog.text
+
+
+def test_index_run_fails_on_a_404_for_a_page_that_only_the_label_names():
+    client = FakeConfluence(page(1))
+    client.labelled.append("9")
+
+    with pytest.raises(ApiError):
+        loaded_ids(make_wrapper(client), {"label": "l", "page_ids": ["1"]})

@@ -1,6 +1,6 @@
 import re
 from io import BytesIO
-from typing import Optional, List
+from typing import Iterator, Optional, List
 from logging import getLogger
 
 import requests
@@ -138,6 +138,35 @@ class EliteAConfluenceLoader(ConfluenceLoader):
                      wait=wait_exponential(multiplier=1, min=self.min_retry_seconds, max=self.max_retry_seconds),
                      **options)(call)
 
+    def _read_unless_gone(self, page_id: str, expand: str) -> List[dict]:
+        """A list with the answer for `page_id`, empty only on a 404. Any other failure raises after the retries."""
+        read_page = self.with_retries(self.confluence.get_page_by_id, retry=retry_if_exception(
+            lambda error: isinstance(error, Exception) and _error_status(error) != 404))
+        try:
+            return [read_page(page_id=page_id, expand=expand)]
+        except Exception as error:
+            if _error_status(error) != 404:
+                raise
+            return []
+
+    def _lazy_load(self, **kwargs) -> Iterator[Document]:
+        """The upstream load, without the saved page ids that Confluence answers with 404.
+
+        The upstream load stops on the first such id, so each saved id is read once before it starts.
+        A page search is not used for this: it can still return a page that is gone.
+        """
+        if self.page_ids:
+            present = []
+            for page_id in self.page_ids:
+                if self._read_unless_gone(page_id, 'version'):
+                    present.append(page_id)
+                else:
+                    logger.warning("A saved Confluence page id answers 404, so the index run skips it")
+            self.page_ids = present
+            if not (present or self.label or self.cql):
+                return  # the upstream load refuses to run without a filter
+        yield from super()._lazy_load(**kwargs)
+
     def list_pages(self, page_size: int):
         """The pages of the saved filters without their bodies, as (pages, failed filters, page cap reached).
 
@@ -186,16 +215,10 @@ class EliteAConfluenceLoader(ConfluenceLoader):
                 pages.extend(found)
                 if not (found and next_url):
                     break
-        read_page = self.with_retries(self.confluence.get_page_by_id, retry=retry_if_exception(
-            lambda error: isinstance(error, Exception) and _error_status(error) != 404))
         found_ids = {str(page['id']) for page in pages}
         # A search can lag behind the source, so only a 404 on the page itself shows that it is gone
         for page_id in (page_id for page_id in page_ids if page_id not in found_ids):
-            try:
-                pages.append(read_page(page_id=page_id, expand=LISTING_EXPAND))
-            except Exception as error:
-                if _error_status(error) != 404:
-                    raise
+            pages.extend(self._read_unless_gone(page_id, LISTING_EXPAND))
         return pages
 
     def __perform_llm_prediction_for_image(self, image: Image) -> str:

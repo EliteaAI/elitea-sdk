@@ -1396,7 +1396,6 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
             return False
         if listed == 0 and self._has_previous_index_run():
             # An empty listing of an index that held pages can come from lost access to them.
-            # Clean index is the way to empty such an index on purpose.
             return False
         return not run.meta_existed or run.run_scope == run.last_run_scope
 
