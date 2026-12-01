@@ -11,6 +11,7 @@ from elitea_sdk.runtime.utils.utils import IndexerKeywords
 from elitea_sdk.tools.base_indexer_toolkit import IndexingStats, _IndexRunState
 from elitea_sdk.tools.sharepoint.api_wrapper import SharepointApiWrapper
 from elitea_sdk.tools.sharepoint.graph_wrapper import SharepointGraphWrapper
+from elitea_sdk.tools.sharepoint.library_metadata import JoinCounts, LibraryEntry, LibraryIndex, LibrarySettings
 from tests.tools.sharepoint.helpers import SITE, Backend, listed_file, toolkit_with
 from tests.tools.test_clean_index_after_change_check import INDEX_NAME, FakeVectorStore, StagedAdapter
 from tests.tools.test_indexing_report import ReportKind, group
@@ -95,6 +96,22 @@ def sections(documents):
     return {d.metadata["id"]: (d.metadata["section_path"], d.metadata["section"]) for d in documents}
 
 
+def library_toolkit(fields_by_name, categories=None):
+    """A toolkit whose run with library_lists joins files to a list holding these fields, and the counts."""
+    index = LibraryIndex()
+    for item_id, (name, fields) in enumerate(fields_by_name.items()):
+        index.add(LibraryEntry("Lib", str(item_id), None, name, fields))
+    library = LibrarySettings.from_settings(["Lib"], None, categories), index, JoinCounts()
+    toolkit = toolkit_for(PagesBackend())
+    # The file listing names no lists, so only the loader gets a join, as in the product
+    toolkit._library_join_context = lambda lists=None, *args, **kwargs: library if lists else None
+    return toolkit, library[2]
+
+
+def load_with_library(toolkit, **kwargs):
+    return load(toolkit, library_lists=["Lib"], **kwargs)
+
+
 class TestOptionOff:
     def test_the_loader_gives_the_listed_files_and_asks_for_nothing_else(self, menu):
         backend = PagesBackend()
@@ -173,6 +190,54 @@ class TestOptionOn:
 
         assert "f3" not in sections(documents)
         assert "extra.txt" in toolkit.get_indexing_stats().documents_skipped_filtered
+
+    @pytest.mark.parametrize("pattern", ["txt", ".txt", "*.txt", "TXT"])
+    @pytest.mark.parametrize("setting, loaded", [("include_extensions", True), ("skip_extensions", False)])
+    def test_linked_files_follow_the_extension_rules_of_listed_files(self, setting, loaded, pattern):
+        documents = load(toolkit_for(PagesBackend()), **{setting: [pattern]})
+
+        assert ("f3" in sections(documents)) is loaded
+
+    def test_a_blank_include_pattern_keeps_the_linked_files(self):
+        assert "f3" in sections(load(toolkit_for(PagesBackend()), include_extensions=[""]))
+
+    @pytest.mark.parametrize("category, loaded", [("HR", True), ("Legal", False)])
+    def test_a_linked_file_after_the_file_limit_is_loaded_when_its_category_passes(self, category, loaded):
+        toolkit, _ = library_toolkit(
+            {"a.txt": {"category": "HR"}, "linked.txt": {"category": category}}, ["HR"])
+
+        documents = load_with_library(toolkit, limit_files=1)
+
+        assert [d.metadata.get("source_type") for d in documents if d.metadata["id"] == "f2"] == (
+            ["site_page_link"] if loaded else [])
+        assert [d.metadata["id"] for d in documents][0] == "f1"
+
+    def test_a_file_the_categories_filter_drops_is_judged_once(self):
+        toolkit, counts = library_toolkit(
+            {"a.txt": {"category": "HR"}, "linked.txt": {"category": "Legal"}, "extra.txt": {"category": "HR"}},
+            ["HR"])
+
+        documents = load_with_library(toolkit)
+
+        assert "f2" not in sections(documents) and counts.category_skipped == 1
+
+    @pytest.mark.parametrize("item_id, section", [("f1", OTHER), ("f3", TRAVEL_SECTION)])
+    def test_library_columns_named_like_the_site_fields_keep_their_values(self, item_id, section):
+        columns = {"section": "Finance", "section_path": "Company / Finance", "linked_from": "Intranet"}
+        toolkit, _ = library_toolkit({"a.txt": dict(columns), "extra.txt": dict(columns)})
+
+        [metadata] = [d.metadata for d in load_with_library(toolkit) if d.metadata["id"] == item_id]
+
+        assert {key: metadata[f"list_{key}"] for key in columns} == columns
+        assert (metadata["section_path"], metadata["section"]) == section
+        assert metadata["linked_from"] != columns["linked_from"]
+
+    def test_library_columns_keep_their_names_with_the_option_off(self):
+        toolkit, _ = library_toolkit({"a.txt": {"section": "Finance"}})
+
+        metadata = load_with_library(toolkit, include_site_pages=False)[0].metadata
+
+        assert metadata["section"] == "Finance" and "list_section" not in metadata
 
     def test_without_library_files_the_pages_and_their_files_are_loaded(self):
         backend = PagesBackend()

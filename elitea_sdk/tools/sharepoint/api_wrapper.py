@@ -19,6 +19,7 @@ from langchain_core.tools import ToolException
 from pydantic import Field, PrivateAttr, create_model, model_validator, SecretStr
 
 from .base_wrapper import BaseSharepointWrapper
+from .file_filters import matches_extension_filter, normalize_extension_filters
 from .graph_wrapper import SharepointGraphWrapper
 from .rest_wrapper import SharepointRestWrapper
 from .models import OnenotePageItems
@@ -1273,6 +1274,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 if kept >= limit_files:
                     break
                 metadata = self._file_metadata(file)
+                # Files after the file limit stay out of this set, so a page link can still load one
+                listed_ids.add(metadata.get('id'))
                 if library is not None and not self._apply_library_metadata(metadata, *library):
                     continue
                 kept += 1
@@ -1281,7 +1284,6 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 yield Document(page_content="", metadata=metadata)
             if library is not None:
                 logging.info("[SP-library] join: %s", library[2].as_dict())
-            listed_ids = {str(file.get('id')) for file in all_files}
             if kept < limit_files:
                 full_listing = (gaps, len(all_files), list_limit)
 
@@ -1487,19 +1489,29 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         return _SiteRead(navigation, walk, sections)
 
     def _add_section(self, metadata: dict[str, Any], site_read: _SiteRead) -> None:
-        """Give a file its section and linking pages; the section of a navigation link to the file wins."""
+        """Give a file its section and linking pages; the section of a navigation link to the file wins.
+
+        A library list value stored under one of these names moves to its `list_` name.
+        """
         item_id = metadata.get('id')
         document = site_read.walk.documents.get(item_id)
         pages = list(document.linked_from) if document else []
         section = site_read.document_sections.get(item_id) or site_read.navigation.first_section(pages)
-        metadata.update(_section_metadata(section, pages))
+        site_fields = _section_metadata(section, pages)
+        for key in site_fields:
+            if key in metadata:
+                metadata[f"list_{key}"] = metadata.pop(key)
+        metadata.update(site_fields)
         if document:
             stats = self.get_indexing_stats() or self._init_indexing_stats()
             stats.documents_from_site_pages.add(report_label(metadata))
 
     def _site_page_documents(self, kwargs: dict[str, Any], site_read: _SiteRead, library,
                              listed_ids: set) -> Generator[Document, None, None]:
-        """The pages the walk read, then the linked files the file listing does not hold."""
+        """The pages the walk read, then the linked files the file loop did not look at.
+
+        The linked files pass the extension filters by the rules of the file listing.
+        """
         stats = self.get_indexing_stats() or self._init_indexing_stats()
         for page in site_read.walk.pages:
             stats.site_pages_read.add(page.path)
@@ -1509,13 +1521,15 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 'updated_on': page.modified,
                 **_section_metadata(site_read.navigation.first_section([page.url]), page.linked_from)}
             yield Document(page_content="", metadata=metadata)
+        include = normalize_extension_filters(kwargs.get('include_extensions'))
+        skip = normalize_extension_filters(kwargs.get('skip_extensions'))
         for item_id, document in site_read.walk.documents.items():
             if item_id in listed_ids:
                 continue
             metadata = {**self._file_metadata(document.listing), 'source_type': SITE_PAGE_LINK_SOURCE}
-            if not self._onenote_attachment_passes_filters(
-                    metadata['Name'], kwargs.get('include_extensions') or [], kwargs.get('skip_extensions') or []):
-                self._track_skipped_document(metadata['Name'], reason="filtered")
+            name = metadata['Name']
+            if matches_extension_filter(name, skip) or (include and not matches_extension_filter(name, include)):
+                self._track_skipped_document(name, reason="filtered")
                 continue
             if library is not None and not self._apply_library_metadata(metadata, *library):
                 continue
