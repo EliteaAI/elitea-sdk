@@ -340,7 +340,7 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
             [d.get('name', '?') for d in self.__drives_cache])
         return self.__drives_cache
 
-    def _resolve_drive_and_folder(self, folder_path: str) -> List[Tuple[str, str]]:
+    def _resolve_drive_and_folder(self, folder_path: str, probe: bool = True) -> List[Tuple[str, str]]:
         """Resolve a server-relative *folder_path* to a list of ``(drive_id, drive_relative_folder)`` pairs.
 
         The method enumerates all document-library drives on the site and
@@ -371,6 +371,9 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
         Falls back to the default drive (keeping the full cleaned path) when
         no drive matches and no probe succeeds, so existing callers that already
         pass a drive-relative path continue to work.
+
+        With ``probe`` False only the library matches are returned: a path under no
+        library gives an empty list, with no probe request and no default drive.
         """
         # Derive the site-relative path portion of the site URL
         # e.g. "https://tenant.sharepoint.com/sites/MySite" → "sites/MySite"
@@ -414,6 +417,9 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
                 folder_path, len(matched),
             )
             return matched
+
+        if not probe:
+            return []
 
         # Fallback: no drive's library name matched the first path segment.
         # This happens when folder_clean is a bare subfolder name (e.g. "test")
@@ -2351,26 +2357,45 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
         """The driveItem of the file an https link points at, or None when the link is no file the sign-in
         can read. Raises when Graph does not answer, because the file may exist then.
 
-        A path of this site is read from its drive, which needs no ``/shares`` permission; every other
-        link, and a path the drives do not hold, goes to ``/shares``.
+        A path of this site, taken from the link or from its viewer parameters, is read from its drive,
+        which needs no ``/shares`` permission. A sharing link goes to ``/shares``. Every other link, and
+        a path the drives do not hold, is located as :meth:`read_file_from_url` locates it. A link with
+        dot segments or a backslash in one of those paths is no file.
         """
         link, site = urlparse(url), urlparse(self.site_url)
-        path = unquote(link.path)
-        if link.hostname == site.hostname and path.casefold().startswith(unquote(site.path).casefold() + "/"):
-            for drive_id, relative in self._resolve_drive_and_folder(link.path):
-                if not relative:
-                    continue
-                item = self._get_linked_item(f"{_GRAPH_BASE}/drives/{drive_id}/root:/{quote(relative, safe='/')}")
-                if item is not None:
-                    return item if "file" in item else None
         try:
             target = parse_sharepoint_file_url(url)
-            _, item = self._locate_drive_item(target, get=self._get_linked_item)
-        except McpAuthorizationRequired:
-            raise
         except ToolException:
+            target = None
+        paths = (unquote(link.path), *(target.server_relative_paths if target else ()))
+        # The HTTP client collapses dot segments, which moves the read to another Graph resource
+        if any("\\" in path or {".", ".."} & set(path.split("/")) for path in paths):
             return None
-        return item if "file" in item else None
+        if link.hostname == site.hostname:
+            prefix = unquote(site.path).casefold() + "/"
+            for path in dict.fromkeys(path.rstrip("/") for path in paths):
+                if not path.casefold().startswith(prefix):
+                    continue
+                # quote() here, because the resolver decodes its argument and these paths are decoded
+                for drive_id, relative in self._resolve_drive_and_folder(quote(path), probe=False):
+                    if not relative:
+                        continue
+                    item = self._get_linked_item(
+                        f"{_GRAPH_BASE}/drives/{drive_id}/root:/{quote(relative, safe='/')}")
+                    if item is not None:
+                        return item if "file" in item else None
+        if target is None:
+            return None
+        if target.is_sharing_link:
+            item = self._get_linked_item(f"{_GRAPH_BASE}/shares/{self._encode_share_id(url)}/driveItem")
+        else:
+            try:
+                _, item = self._locate_drive_item(target, get=self._get_linked_item)
+            except McpAuthorizationRequired:
+                raise
+            except ToolException:
+                return None
+        return item if item and "file" in item else None
 
     def _get_linked_item(self, url: str, forbidden_means_missing: bool = True) -> Optional[dict]:
         """Like :meth:`_get_json_or_none` for a link a page holds: a refused read is always a missing

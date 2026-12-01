@@ -192,6 +192,97 @@ class TestLinkedDocuments:
         assert not result.complete
         assert result.warnings == ["1 link could not be checked: Microsoft Graph did not answer"]
 
+    @pytest.mark.parametrize("href", [
+        "/sites/x/Shared%20Documents/%2E%2E/%2E%2E/%2E%2E/me/drive/items/ITEM",
+        f"{SITE}/Shared%20Documents/../../../me/drive/items/ITEM",
+        f"{SITE}/Shared%20Documents/%2E/a.pdf",
+        f"{SITE}/Shared%20Documents/..%5C..%5Cme/drive/items/ITEM",
+        f"{SITE}/_layouts/15/download.aspx?id=/sites/x/Shared%20Documents/%2E%2E/%2E%2E/me/drive/items/ITEM",
+        f"{HOST}/:b:/r/sites/x/Shared%20Documents/%2E%2E/%2E%2E/me/drive/items/ITEM",
+        f"{HOST}/sites/x/%2E%2E/%2E%2E/me/_layouts/15/Doc.aspx"
+        "?sourcedoc=%7B0f8fad5b-d9cb-469f-a165-70867728950e%7D",
+    ])
+    def test_a_link_with_dot_segments_is_unresolved_and_asks_graph_for_nothing(self, href):
+        graph = FakeGraph()
+        graph.page("Home", text_part(href))
+
+        result = walk(graph)
+
+        assert result.documents == {} and result.complete
+        assert result.warnings == ["1 link could not be resolved to a file or a page"]
+        assert [url for url in graph.urls if "/pages/" not in url] == [
+            f"{GRAPH}/sites/tenant.sharepoint.com:/sites/x"]
+
+    def test_encoded_dots_in_a_viewer_parameter_are_not_decoded_a_second_time(self):
+        graph = FakeGraph()
+        graph.page("Home", text_part(
+            f"{SITE}/_layouts/15/download.aspx"
+            "?id=/sites/x/Shared%20Documents/%252E%252E/%252E%252E/me/drive/items/ITEM"))
+
+        walk(graph)
+
+        assert f"{GRAPH}/drives/docs/root:/%252E%252E/%252E%252E/me/drive/items/ITEM" in graph.urls
+        assert not [url for url in graph.urls if "/.." in url]
+
+    def test_a_sharing_link_is_read_with_one_shares_call(self):
+        graph = FakeGraph()
+        sharing = f"{HOST}/:w:/s/x/EaBc?e=1"
+        graph.page("Home", text_part(sharing))
+        graph.share(sharing, {"id": "s0", "name": "doc.docx", "file": {},
+                              "parentReference": {"path": "/drives/else/root:"}})
+
+        result = walk(graph)
+
+        assert list(result.documents) == ["s0"] and result.warnings == []
+        assert [url for url in graph.urls if "/shares/" in url or "/drives/" in url] == [
+            f"{GRAPH}/shares/{SharepointGraphWrapper._encode_share_id(sharing)}/driveItem"]
+
+    @pytest.mark.parametrize("answer", [Answer(403), Answer(404), Answer(body={"id": "d", "folder": {}})])
+    def test_a_refused_or_folder_sharing_link_is_unresolved_and_the_walk_is_complete(self, answer):
+        graph = FakeGraph()
+        sharing = f"{HOST}/:f:/s/x/EaBc?e=1"
+        graph.page("Home", text_part(sharing))
+        graph.share(sharing, answer)
+
+        result = walk(graph)
+
+        assert result.documents == {} and result.complete
+        assert result.warnings == ["1 link could not be resolved to a file or a page"]
+        assert sum("/shares/" in url for url in graph.urls) == 1
+
+    @pytest.mark.parametrize("href", [
+        f"{HOST}/:b:/r/sites/x/Shared%20Documents/HR/a.pdf?csf=1",
+        f"{SITE}/Shared%20Documents/Forms/AllItems.aspx?id=%2Fsites%2Fx%2FShared%20Documents%2FHR%2Fa.pdf",
+    ])
+    def test_a_viewer_link_to_a_file_of_this_site_is_read_by_its_drive_path(self, href):
+        graph = FakeGraph()
+        graph.page("Home", text_part(href))
+        graph.item("docs", "HR/a.pdf", "f1")
+
+        result = walk(graph)
+
+        assert list(result.documents) == ["f1"] and result.warnings == []
+        assert not [url for url in graph.urls if "/shares/" in url]
+
+    def test_a_path_its_library_does_not_hold_is_looked_up_once_before_shares(self):
+        graph = FakeGraph()
+        graph.page("Home", text_part("/sites/x/Shared%20Documents/gone.pdf"))
+
+        walk(graph)
+
+        assert sum("/drives/docs/root:" in url for url in graph.urls) == 1
+        assert sum("/shares/" in url for url in graph.urls) == 1
+
+    def test_a_link_outside_the_libraries_probes_no_drive_and_logs_no_path(self, caplog):
+        graph = FakeGraph()
+        graph.page("Home", text_part("/sites/x/_layouts/15/download.ashx"))
+
+        result = walk(graph)
+
+        assert result.documents == {} and result.complete
+        assert not [url for url in graph.urls if "/drives/" in url or url.endswith("/drive")]
+        assert "download.ashx" not in caplog.text
+
 
 class TestPagesFromAStart:
     def test_relative_links_are_joined_and_followed_and_unlinked_pages_are_not_read(self):

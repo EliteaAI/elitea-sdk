@@ -403,6 +403,16 @@ class TestIndexRun:
         assert "Site pages are not checked" in report["warnings"]
         assert "OneNote" not in json.dumps(report)
 
+    def test_a_linked_file_listed_after_the_option_is_turned_off_loses_the_link_source_type(self, world):
+        toolkit, backend, store = world
+        toolkit.index_data(index_name=INDEX_NAME, include_site_pages=True)
+        backend.files.append(listed_file("extra.txt", file_id="f3"))
+
+        toolkit.index_data(index_name=INDEX_NAME, include_site_pages=False)
+
+        rows = {row["metadata"]["id"]: row["metadata"] for row in store.data_rows()}
+        assert rows["f3"].get("source_type") != "site_page_link"
+
     def test_a_second_run_removes_a_page_that_is_gone_and_stores_a_new_section(self, world, menu):
         toolkit, backend, store = world
 

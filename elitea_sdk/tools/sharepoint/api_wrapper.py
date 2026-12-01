@@ -1822,16 +1822,20 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         return True
 
     def _site_metadata_diverged(self, document: Document, idx_data) -> bool:
-        """True when a run with site pages must store an unchanged item again for its site metadata."""
+        """True when an unchanged item must be stored again for its site metadata.
+
+        The linked-file source type is compared in every run, the sections and linking pages only in a
+        run with site pages.
+        """
         current = document.metadata
-        if self._navigation_unreadable is None or 'section_path' not in current:
-            return False
         stored = idx_data.get('metadata') or {}
         # A file that moved into or out of the file listing needs its new source type, or the change
         # check keeps reporting it
         if ((stored.get('source_type') == SITE_PAGE_LINK_SOURCE)
                 != (current.get('source_type') == SITE_PAGE_LINK_SOURCE)):
             return True
+        if self._navigation_unreadable is None or 'section_path' not in current:
+            return False
         keys = ['linked_from']
         # An unreadable navigation must not replace the sections an earlier run stored
         if not self._navigation_unreadable or 'section_path' not in stored:
