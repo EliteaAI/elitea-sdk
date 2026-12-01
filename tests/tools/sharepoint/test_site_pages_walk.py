@@ -1,0 +1,369 @@
+"""The walk over a site's pages: which pages are read, which linked documents are found, and what it reports."""
+import json
+from contextlib import contextmanager
+from urllib.parse import urlsplit
+from unittest.mock import patch
+
+import pytest
+from langchain_core.tools import ToolException
+
+from elitea_sdk.tools.sharepoint import site_pages
+from elitea_sdk.tools.sharepoint.graph_wrapper import SharepointGraphWrapper
+from tests.tools.sharepoint.helpers import SITE
+
+GRAPH = "https://graph.microsoft.com/v1.0"
+HOST = "https://tenant.sharepoint.com"
+PAGE_LIST = f"{GRAPH}/sites/site-id/pages/microsoft.graph.sitePage"
+
+
+class Answer:
+    def __init__(self, status=200, body=None):
+        self.status_code = status
+        self.ok = status < 400
+        self.headers = {}
+        self.url = ""
+        self._body = body if body is not None else {}
+        self.text = json.dumps(self._body)
+
+    def json(self):
+        return self._body
+
+    def iter_content(self, chunk_size=1):
+        yield self.text.encode()
+
+    def raise_for_status(self):
+        if not self.ok:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def close(self):
+        pass
+
+
+def text_part(*hrefs):
+    anchors = "".join(f'<a href="{href}">link</a>' for href in hrefs)
+    return {"innerHtml": f"<p>Texte à lire {anchors}</p>"}
+
+
+def link_part(*urls):
+    return {"data": {"serverProcessedContent": {"links": [{"key": "url", "value": url} for url in urls]}}}
+
+
+def layout(*parts):
+    return {"horizontalSections": [{"columns": [{"webparts": list(parts)}]}]}
+
+
+class FakeGraph:
+    """Answers the GET requests the walk makes; every other URL is a 404."""
+
+    def __init__(self):
+        self.requests = []
+        self.routes = {
+            f"{GRAPH}/sites/tenant.sharepoint.com:/sites/x": {"id": "site-id"},
+            f"{GRAPH}/sites/site-id/drives": {"value": [
+                {"id": "docs", "name": "Documents", "webUrl": f"{SITE}/Shared%20Documents"},
+                {"id": "assets", "name": "Site Assets", "webUrl": f"{SITE}/SiteAssets"},
+            ]},
+            f"{GRAPH}/sites/site-id/drive": {"id": "docs"},
+            PAGE_LIST: {"value": []},
+        }
+
+    def page(self, name, *parts, title=None):
+        page_id = "id-" + name.replace(" ", "-").replace("/", "-")
+        self.routes[PAGE_LIST]["value"].append({
+            "id": page_id, "name": f"{name}.aspx", "title": title or name,
+            "webUrl": f"{SITE}/SitePages/{name}.aspx", "lastModifiedDateTime": "2026-01-01T00:00:00Z",
+        })
+        self.routes[f"{GRAPH}/sites/site-id/pages/{page_id}/microsoft.graph.sitePage"] = {
+            "canvasLayout": layout(*parts)}
+
+    def item(self, drive, path, item_id, **extra):
+        folder, _, name = path.rpartition("/")
+        body = {"id": item_id, "name": name, "file": {}, "webUrl": f"{HOST}/{item_id}",
+                "parentReference": {"path": f"/drives/{drive}/root:/{folder}"},
+                "lastModifiedDateTime": "2026-02-02T00:00:00Z", **extra}
+        self.routes[f"{GRAPH}/drives/{drive}/root:/{path}"] = body
+        return body
+
+    def share(self, url, answer):
+        self.routes[f"{GRAPH}/shares/{SharepointGraphWrapper._encode_share_id(url)}/driveItem"] = answer
+
+    def get(self, url, **kwargs):
+        self.requests.append((url, kwargs))
+        answer = self.routes.get(url, Answer(404))
+        return answer if isinstance(answer, Answer) else Answer(body=answer)
+
+    @property
+    def urls(self):
+        return [url for url, _ in self.requests]
+
+
+@contextmanager
+def serving(graph):
+    with patch("requests.get", side_effect=graph.get), \
+            patch("elitea_sdk.tools.sharepoint.graph_retry.time.sleep"):
+        yield
+
+
+def walk(graph, site=SITE, **settings):
+    backend = SharepointGraphWrapper(site_url=site, token="graph-token", scopes=["Sites.Read.All"])
+    with serving(graph):
+        return site_pages.walk_site_pages(backend.library_list_client, site, backend.find_linked_file,
+                                          site_pages.read_settings(site, **settings))
+
+
+def page_url(name):
+    return f"{SITE}/SitePages/{name}.aspx"
+
+
+class TestLinkedDocuments:
+    def test_documents_in_a_library_and_in_page_assets_are_found_by_path_with_their_pages(self):
+        graph = FakeGraph()
+        policy = "/sites/x/Shared%20Documents/HR/R%C3%A8gles.pdf"
+        graph.page("Home", text_part(policy), link_part(f"{SITE}/SiteAssets/SitePages/Home/guide.pdf"))
+        graph.page("Other", text_part(f"{HOST}{policy}#page=2", f"{HOST}{policy}"))
+        graph.item("docs", "HR/R%C3%A8gles.pdf", "f1")
+        graph.item("assets", "SitePages/Home/guide.pdf", "f2")
+
+        result = walk(graph)
+
+        assert result.complete and result.warnings == []
+        assert [page.title for page in result.pages] == ["Home", "Other"]
+        assert "Texte à lire" in result.pages[0].html and result.pages[0].html.startswith("<h1>Home</h1>")
+        assert sorted(result.documents) == ["f1", "f2"]
+        assert list(result.documents["f1"].linked_from) == [page_url("Home"), page_url("Other")]
+        assert result.documents["f2"].listing == {
+            "Name": "guide.pdf", "Path": "/drives/assets/root:/SitePages/Home/guide.pdf", "Created": "",
+            "Modified": "2026-02-02T00:00:00Z", "Link": f"{HOST}/f2", "id": "f2"}
+        assert not [url for url in graph.urls if "/shares/" in url]
+        assert sum(url.endswith("HR/R%C3%A8gles.pdf") for url in graph.urls) == 1
+
+    def test_a_link_to_another_site_of_the_tenant_is_read_through_shares(self):
+        graph = FakeGraph()
+        other = f"{HOST}/sites/other/Docs/a.pdf"
+        personal = "https://tenant-my.sharepoint.com/personal/u/Documents/b.pdf"
+        missed = f"{SITE}/subsite/Docs/c.pdf"
+        graph.page("Home", text_part(other, personal, missed))
+        for number, url in enumerate((other, personal, missed)):
+            graph.share(url, {"id": f"s{number}", "name": "doc.pdf", "file": {},
+                              "parentReference": {"path": "/drives/else/root:"}})
+
+        result = walk(graph)
+
+        assert sorted(result.documents) == ["s0", "s1", "s2"]
+        assert result.complete and result.warnings == []
+
+    def test_only_graph_is_called_and_links_to_other_hosts_are_counted(self):
+        graph = FakeGraph()
+        graph.page("Home", text_part(
+            "https://example.com/a.pdf", "https://tenant.sharepoint.com.evil.com/b.pdf",
+            "https://othertenant.sharepoint.com/sites/x/Docs/c.pdf", "http://tenant.sharepoint.com/sites/x/d.pdf",
+            "https://user@tenant.sharepoint.com/sites/x/e.pdf", "https://tenant.sharepoint.com:8443/f.pdf",
+            "mailto:someone@example.com", "http://[broken", "", "#top"))
+
+        result = walk(graph)
+
+        assert result.documents == {} and result.complete
+        assert result.warnings == ["3 links to other hosts not followed"]
+        assert all(url.startswith("https://graph.microsoft.com/") for url in graph.urls)
+        assert not [url for url in graph.urls if "/drives/" in url or "/shares/" in url]
+
+    @pytest.mark.parametrize("status", [403, 404])
+    def test_a_refused_or_missing_file_and_a_folder_are_unresolved_but_the_walk_is_complete(self, status):
+        graph = FakeGraph()
+        refused = f"{HOST}/sites/other/Docs/secret.pdf"
+        graph.page("Home", text_part(refused, "/sites/x/Shared%20Documents/HR"))
+        graph.share(refused, Answer(status))
+        graph.item("docs", "HR", "folder", file=None)
+        del graph.routes[f"{GRAPH}/drives/docs/root:/HR"]["file"]
+
+        result = walk(graph)
+
+        assert result.documents == {} and result.complete
+        assert result.warnings == ["2 links could not be resolved to a file or a page"]
+
+    @pytest.mark.parametrize("status", [429, 500, 302])
+    def test_a_link_graph_does_not_answer_for_leaves_the_walk_incomplete(self, status):
+        graph = FakeGraph()
+        graph.page("Home", text_part("/sites/x/Shared%20Documents/a.pdf"))
+        graph.routes[f"{GRAPH}/drives/docs/root:/a.pdf"] = Answer(status)
+
+        result = walk(graph)
+
+        assert not result.complete
+        assert result.warnings == ["1 link could not be checked: Microsoft Graph did not answer"]
+
+
+class TestPagesFromAStart:
+    def test_relative_links_are_joined_and_followed_and_unlinked_pages_are_not_read(self):
+        graph = FakeGraph()
+        graph.page("Home", text_part("/sites/x/SitePages/Child.aspx", "Grand%20Child.aspx", "Home.aspx",
+                                     "Gone.aspx"))
+        graph.page("Child", text_part(page_url("Home")))
+        graph.page("Grand Child")
+        graph.page("Unlinked")
+
+        result = walk(graph, start="/sites/x/SitePages/home.aspx")
+
+        assert [page.title for page in result.pages] == ["Home", "Child", "Grand Child"]
+        by_title = {page.title: list(page.linked_from) for page in result.pages}
+        assert by_title["Child"] == [page_url("Home")] and by_title["Home"] == [page_url("Child")]
+        assert result.complete
+        assert result.warnings == ["1 link could not be resolved to a file or a page"]
+
+    def test_a_folder_start_reads_the_pages_under_it(self):
+        graph = FakeGraph()
+        graph.page("Policies/One")
+        graph.page("PoliciesArchive")
+
+        result = walk(graph, start=f"{SITE}/SitePages/Policies/")
+
+        assert [page.title for page in result.pages] == ["Policies/One"] and result.complete
+
+    @pytest.mark.parametrize("start, warning", [
+        ("/sites/x/SitePages/Missing.aspx", "The start page was not found"),
+        ("/sites/x/SitePages/Missing", "No site pages found under /sites/x/SitePages/Missing"),
+        (None, "No site pages found on the site"),
+    ])
+    def test_a_start_with_no_page_is_reported(self, start, warning):
+        graph = FakeGraph()
+        if start:
+            graph.page("Home")
+
+        result = walk(graph, start=start)
+
+        assert result.pages == [] and result.warnings == [warning] and not result.complete
+
+
+class TestLimitsAndFailures:
+    def test_the_page_limit_is_reported_with_the_number_of_pages_left(self):
+        graph = FakeGraph()
+        for name in ("C", "A", "B"):
+            graph.page(name)
+
+        result = walk(graph, limit=1)
+
+        assert [page.title for page in result.pages] == ["A"]
+        assert result.warnings == ["2 pages were not read: the page limit is 1"] and not result.complete
+
+    def test_link_and_document_caps_are_reported(self):
+        graph = FakeGraph()
+        graph.page("Home", text_part(*[f"/sites/x/Shared%20Documents/{n}.pdf" for n in range(4)]))
+        for n in range(4):
+            graph.item("docs", f"{n}.pdf", f"f{n}")
+
+        with patch.object(site_pages, "MAX_LINKS_PER_PAGE", 3), patch.object(site_pages, "MAX_LINKED_DOCUMENTS", 2):
+            result = walk(graph)
+
+        assert sorted(result.documents) == ["f0", "f1"] and not result.complete
+        assert result.warnings == [
+            "1 link was not followed: only the first 3 links of a page are followed",
+            "1 document link was not followed: the limit is 2 linked documents in a run"]
+
+    def test_a_page_that_cannot_be_read_is_counted_and_the_others_are_read(self):
+        graph = FakeGraph()
+        graph.page("Bad")
+        graph.page("Good")
+        graph.routes[f"{GRAPH}/sites/site-id/pages/id-Bad/microsoft.graph.sitePage"] = Answer(500)
+
+        result = walk(graph)
+
+        assert [page.title for page in result.pages] == ["Good"]
+        assert result.warnings == ["1 page could not be read"] and not result.complete
+
+    def test_unexpected_shapes_in_the_list_and_the_layout_are_skipped(self):
+        graph = FakeGraph()
+        graph.page("Home")
+        graph.routes[PAGE_LIST]["value"] += [None, "text", {"id": 7, "name": "N.aspx"}, {"id": "no-name"},
+                                             {"id": "away", "webUrl": "https://example.com/SitePages/A.aspx"}]
+        parts = [5, {"innerHtml": ["a"]}, {"data": []},
+                 {"data": {"serverProcessedContent": {"links": {"a": 1}}}},
+                 {"data": {"serverProcessedContent": {"links": [None, {"value": 3}]}}}]
+        columns = [{"webparts": parts}]
+        graph.routes[f"{GRAPH}/sites/site-id/pages/id-Home/microsoft.graph.sitePage"] = {"canvasLayout": {
+            "horizontalSections": [None, {"columns": "x"}, {"columns": columns}],
+            "verticalSection": {"webparts": [link_part("https://example.com/v.pdf")]}}}
+
+        result = walk(graph)
+
+        assert [page.title for page in result.pages] == ["Home"] and result.complete
+        assert result.warnings == ["1 link to other hosts not followed"]
+
+    def test_the_page_list_is_read_to_its_end(self):
+        graph = FakeGraph()
+        graph.page("Second")
+        second = graph.routes[PAGE_LIST]
+        graph.routes[f"{PAGE_LIST}?$skiptoken=2"] = second
+        graph.routes[PAGE_LIST] = {"value": [], "@odata.nextLink": f"{PAGE_LIST}?$skiptoken=2"}
+
+        assert [page.title for page in walk(graph).pages] == ["Second"]
+
+    @pytest.mark.parametrize("answer", [
+        Answer(403), Answer(404), {"value": [], "@odata.nextLink": "https://example.com/next"},
+    ])
+    def test_a_refused_page_list_is_a_warning(self, answer):
+        graph = FakeGraph()
+        graph.routes[PAGE_LIST] = answer
+
+        result = walk(graph)
+
+        assert result.pages == [] and not result.complete
+        assert len(result.warnings) == 1 and result.warnings[0].startswith("Site pages could not be read: ")
+        assert "example.com" not in result.warnings[0]
+
+    def test_an_expired_sign_in_is_a_warning(self):
+        graph = FakeGraph()
+        graph.routes[PAGE_LIST] = Answer(401)
+        backend = SharepointGraphWrapper(site_url=SITE, token="graph-token", scopes=[],
+                                         oauth_discovery_endpoint="https://login.microsoftonline.com/tenant/v2.0")
+        with serving(graph), patch("elitea_sdk.runtime.utils.mcp_oauth.fetch_oauth_authorization_server_metadata",
+                                   return_value=None):
+            result = site_pages.walk_site_pages(backend.library_list_client, SITE, backend.find_linked_file,
+                                                site_pages.read_settings(SITE))
+
+        assert result.warnings == ["Site pages could not be read: the Microsoft sign-in has expired"]
+        assert not result.complete
+
+    def test_a_tenant_root_site_is_a_warning(self):
+        result = walk(FakeGraph(), site=HOST)
+
+        assert not result.complete
+        assert result.warnings == [
+            "Site pages could not be read: the site URL must be https and include a site path"]
+
+
+class TestSettings:
+    @pytest.mark.parametrize("start", [
+        "http://tenant.sharepoint.com/sites/x/SitePages/A.aspx", "https://example.com/sites/x/SitePages/A.aspx",
+        "https://user@tenant.sharepoint.com/sites/x", "https://tenant.sharepoint.com:8443/sites/x",
+        "//example.com/sites/x", "sites/x/SitePages", "https://[broken", ["/sites/x"],
+    ])
+    def test_a_start_off_the_site_host_is_refused(self, start):
+        with pytest.raises(ToolException) as refused:
+            site_pages.read_settings(SITE, start=start)
+
+        assert refused.value.status_code == 400 and refused.value.body == {"error": str(refused.value)}
+        assert "example.com" not in str(refused.value)
+
+    @pytest.mark.parametrize("limit", [0, -1, 2001, True, "5", 1.5])
+    def test_a_limit_outside_its_range_is_refused(self, limit):
+        with pytest.raises(ToolException) as refused:
+            site_pages.read_settings(SITE, limit=limit)
+
+        assert refused.value.status_code == 400
+
+    @pytest.mark.parametrize("start, limit, expected", [
+        (None, None, (None, 500)), ("  ", 1, (None, 1)), ("/", 2000, ("/", 2000)),
+        (f"{SITE}/SitePages/Caf%C3%A9.aspx?web=1", 500, ("/sites/x/SitePages/Café.aspx", 500)),
+    ])
+    def test_a_usable_start_becomes_a_server_relative_path(self, start, limit, expected):
+        settings = site_pages.read_settings(SITE, start=start, limit=limit)
+
+        assert (settings.start_path, settings.limit) == expected
+
+    def test_linked_from_lists_at_most_twenty_pages_in_a_stable_order(self):
+        urls = [f"{SITE}/SitePages/{n:02}.aspx" for n in range(25)]
+
+        joined = site_pages.join_linked_from(reversed(urls))
+
+        assert joined.split("; ") == urls[:20]
+        assert urlsplit(joined.split("; ")[0]).hostname == "tenant.sharepoint.com"
