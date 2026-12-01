@@ -165,7 +165,7 @@ class TestOptionOn:
         assert documents[4].metadata["Path"] == "/drives/d/root:/Docs/extra.txt"
         stats = toolkit.get_indexing_stats()
         assert stats.site_pages_read == {"/sites/x/SitePages/Home.aspx", "/sites/x/SitePages/Travel.aspx"}
-        assert len(stats.documents_from_site_pages) == 2
+        assert stats.documents_from_site_pages == {"/sites/x/Lib/linked.txt", "/sites/x/Other/extra.txt"}
         assert stats.source_warnings == []
 
     def test_a_document_the_navigation_links_has_that_section(self, menu):
@@ -276,20 +276,25 @@ class TestOptionOn:
 
         assert not toolkit._index_run.loader_attested
 
-    @pytest.mark.parametrize("names", [("Leave.docx", "Travel.docx"), ("Règles.docx", "Règles.docx")],
-                             ids=["two-names", "one-name-in-two-folders"])
-    def test_office_files_that_share_a_viewer_path_are_each_counted(self, names):
+    @pytest.mark.parametrize("files, labels", [
+        ((("/drives/d/root:", "Leave.docx"), ("/drives/d/root:", "Travel.docx")),
+         {"/Leave.docx (f2)", "/Travel.docx (f3)"}),
+        ((("/drives/d/root:/HR", "Règles.docx"), ("/drives/d/root:/IT", "Règles.docx")),
+         {"/HR/Règles.docx (f2)", "/IT/Règles.docx (f3)"}),
+        ((("/drives/d1/root:/Docs", "Règles.docx"), ("/drives/d2/root:/Docs", "Règles.docx")),
+         {"/Docs/Règles.docx (f2)", "/Docs/Règles.docx (f3)"}),
+    ], ids=["two-names", "one-name-in-two-folders", "one-name-in-two-libraries"])
+    def test_office_files_that_share_a_viewer_path_are_each_counted(self, files, labels):
         backend = PagesBackend()
-        for url, item_id, name in zip((LISTED, EXTRA), ("f2", "f3"), names):
+        for url, item_id, (parent, name) in zip((LISTED, EXTRA), ("f2", "f3"), files):
             viewer = f"{SITE}/_layouts/15/Doc.aspx?sourcedoc=%7B{item_id}%7D&action=default"
             backend.linked[url] = drive_item(item_id, name, viewer)
-            backend.linked[url]["parentReference"]["path"] = f"/drives/d/root:/{item_id}"
+            backend.linked[url]["parentReference"]["path"] = parent
         toolkit = toolkit_for(backend)
 
         load(toolkit, limit_files=0)
 
-        assert toolkit.get_indexing_stats().documents_from_site_pages == {
-            f"/drives/d/root:/f2/{names[0]}", f"/drives/d/root:/f3/{names[1]}"}
+        assert toolkit.get_indexing_stats().documents_from_site_pages == labels
 
     @pytest.mark.parametrize("backend, settings", [
         (PagesBackend, {"include_onenote": True}),

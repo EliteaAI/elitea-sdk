@@ -1522,8 +1522,12 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         metadata.update(site_fields)
         if document:
             stats = self.get_indexing_stats() or self._init_indexing_stats()
-            # The drive path: the links of Office files share one viewer path, which would count them as one
-            stats.documents_from_site_pages.add(metadata['Path'])
+            name = report_label(metadata)
+            # Office files share one viewer path, which would count them as one. Two libraries can hold
+            # the same folder and name, so the item id tells such files apart
+            if '/_layouts/' in name:
+                name = f"{metadata['Path'].split('/root:', 1)[-1]} ({metadata['id']})"
+            stats.documents_from_site_pages.add(name)
 
     def _site_page_documents(self, kwargs: dict[str, Any], site_read: _SiteRead, library,
                              listed_ids: set) -> Generator[Document, None, None]:
