@@ -153,9 +153,11 @@ class TestUnreadableNavigation:
         get.assert_not_called()
         get_token.assert_not_called()
 
-    def test_no_token_asks_for_nothing_and_warns(self):
+    def test_no_token_asks_for_nothing_and_names_the_sign_ins_that_cannot_read_it(self):
         navigation, get, _ = read(token=None)
 
+        assert ("A sign-in that stores no refresh token (a delegated Entra sign-in, or Auto refresh token off) "
+                "cannot read the navigation") in navigation.warning
         assert "AllSites.Read" in navigation.warning and navigation.warning.endswith("sections are set to Other")
         get.assert_not_called()
 

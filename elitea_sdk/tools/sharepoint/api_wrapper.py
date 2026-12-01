@@ -1288,6 +1288,9 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             if kept < limit_files:
                 full_listing = (gaps, len(all_files), list_limit)
         elif site_read is not None:
+            # No file is listed, yet the linked files still need the library fields and the categories filter
+            library = self._library_join_context(
+                kwargs.get('library_lists'), kwargs.get('metadata_fields'), kwargs.get('categories'))
             # The walk reports its own page limit and gaps, so the file listing guards have nothing to stop
             pages = len(site_read.walk.pages)
             full_listing = ([], pages, pages + 1)
@@ -1519,13 +1522,15 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         metadata.update(site_fields)
         if document:
             stats = self.get_indexing_stats() or self._init_indexing_stats()
-            stats.documents_from_site_pages.add(report_label(metadata))
+            # The drive path: the links of Office files share one viewer path, which would count them as one
+            stats.documents_from_site_pages.add(metadata['Path'])
 
     def _site_page_documents(self, kwargs: dict[str, Any], site_read: _SiteRead, library,
                              listed_ids: set) -> Generator[Document, None, None]:
         """The pages the walk read, then the linked files the file loop did not look at.
 
-        The linked files pass the extension filters by the rules of the file listing.
+        The linked files pass the extension filters by the rules of the file listing, then the library
+        join and its categories filter when the run has library lists.
         """
         stats = self.get_indexing_stats() or self._init_indexing_stats()
         for page in site_read.walk.pages:

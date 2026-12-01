@@ -138,8 +138,10 @@ def _fetch_nodes(site_url: str, get_token: Callable[[], Optional[str]]) -> List[
         raise _Unreadable("the site URL must be https, without user information or a port")
     token = get_token()
     if not token:
-        raise _Unreadable("Microsoft gave no SharePoint token. Sign in again, and check that the app "
-                          "registration has the delegated SharePoint permission AllSites.Read with consent")
+        raise _Unreadable("Microsoft gave no SharePoint token. A sign-in that stores no refresh token (a delegated "
+                          "Entra sign-in, or Auto refresh token off) cannot read the navigation. Otherwise sign in "
+                          "again, and check that the app registration has the delegated SharePoint permission "
+                          "AllSites.Read with consent")
     url = f"{site_url.rstrip('/')}/_api/navigation/MenuState"
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json;odata=nometadata"}
     resp = send_with_retry(lambda: requests.get(

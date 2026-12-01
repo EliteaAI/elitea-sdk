@@ -112,6 +112,12 @@ def load_with_library(toolkit, **kwargs):
     return load(toolkit, library_lists=["Lib"], **kwargs)
 
 
+def toolkit_that_reads_the_lists():
+    toolkit = toolkit_for(PagesBackend())
+    toolkit._library_join_context = SharepointApiWrapper._library_join_context.__get__(toolkit)
+    return toolkit
+
+
 class TestOptionOff:
     def test_the_loader_gives_the_listed_files_and_asks_for_nothing_else(self, menu):
         backend = PagesBackend()
@@ -247,6 +253,43 @@ class TestOptionOn:
 
         assert sorted(sections(documents)) == ["f2", "f3", "p1", "p2"]
         assert backend.calls == [] and toolkit._index_run.loader_attested
+
+    def test_without_library_files_the_linked_files_pass_the_categories_filter(self):
+        index = LibraryIndex()
+        index.add(LibraryEntry("Lib", "1", None, "linked.txt", {"category": "Legal"}))
+        index.add(LibraryEntry("Lib", "2", None, "extra.txt", {"category": "HR"}))
+        toolkit = toolkit_that_reads_the_lists()
+
+        with patch("elitea_sdk.tools.sharepoint.api_wrapper.build_index", return_value=index):
+            documents = load(toolkit, limit_files=0, library_lists=["Lib"], categories=["HR"])
+
+        assert sorted(sections(documents)) == ["f3", "p1", "p2"]
+        [kept] = [d.metadata for d in documents if d.metadata["id"] == "f3"]
+        assert (kept["category"], kept["metadata_status"]) == ("HR", "ok")
+        assert "/sites/x/Lib/linked.txt" in toolkit.get_indexing_stats().documents_skipped_filtered
+
+    def test_without_library_files_a_categories_filter_still_needs_a_library_list(self):
+        toolkit = toolkit_that_reads_the_lists()
+
+        with pytest.raises(ToolException, match="needs at least one library list"):
+            load(toolkit, limit_files=0, categories=["HR"])
+
+        assert not toolkit._index_run.loader_attested
+
+    @pytest.mark.parametrize("names", [("Leave.docx", "Travel.docx"), ("Règles.docx", "Règles.docx")],
+                             ids=["two-names", "one-name-in-two-folders"])
+    def test_office_files_that_share_a_viewer_path_are_each_counted(self, names):
+        backend = PagesBackend()
+        for url, item_id, name in zip((LISTED, EXTRA), ("f2", "f3"), names):
+            viewer = f"{SITE}/_layouts/15/Doc.aspx?sourcedoc=%7B{item_id}%7D&action=default"
+            backend.linked[url] = drive_item(item_id, name, viewer)
+            backend.linked[url]["parentReference"]["path"] = f"/drives/d/root:/{item_id}"
+        toolkit = toolkit_for(backend)
+
+        load(toolkit, limit_files=0)
+
+        assert toolkit.get_indexing_stats().documents_from_site_pages == {
+            f"/drives/d/root:/f2/{names[0]}", f"/drives/d/root:/f3/{names[1]}"}
 
     @pytest.mark.parametrize("backend, settings", [
         (PagesBackend, {"include_onenote": True}),
