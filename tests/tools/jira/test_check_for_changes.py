@@ -915,18 +915,26 @@ class TestRemovalIsConfirmed:
         assert report["status"] == status
         assert report["items"] == {"added": [], "changed": changed, "removed": []}
 
+    @pytest.mark.parametrize("clean_index", [False, True], ids=["full", "clean-index"])
     @pytest.mark.parametrize("failure", ["http", "no-end-proof"])
-    def test_a_run_removes_no_issue_when_jira_does_not_confirm(self, world, caplog, failure):
+    def test_a_run_removes_no_issue_when_jira_does_not_confirm(self, world, caplog, failure, clean_index):
         toolkit, jira, store = world
         index(toolkit)
         del jira.issues["102"]
         jira.confirm_failure = failure
 
-        index(toolkit)
+        result = index(toolkit, clean_index=clean_index)
 
-        assert attested(toolkit)
+        assert not attested(toolkit)
         assert store.ids() == {"101", "102", "103"}
+        assert "Kept 1 previously indexed issue the source did not return in this run" in str(result)
         assert "removes no issue: Jira did not confirm which issues left the query" in caplog.text
+
+        jira.confirm_failure = None
+        retried = index(toolkit)
+
+        assert store.ids() == {"101", "103"}
+        assert "Kept " not in str(retried)
 
     @pytest.mark.parametrize("failure", ["http", "no-end-proof"])
     def test_the_check_names_no_removed_issue_when_jira_does_not_confirm(self, world, failure):

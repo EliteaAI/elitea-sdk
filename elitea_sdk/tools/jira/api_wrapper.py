@@ -2368,7 +2368,8 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
         the comment and attachment rows of those issues. The count is the number of issues.
 
         An attested run first asks Jira which unseen issues still match, and keeps their rows.
-        It removes nothing when Jira does not confirm them.
+        When Jira does not confirm them, the run is no longer attested: it removes none of the
+        candidate rows, and the run result warns about the kept issues.
         """
         run = getattr(self, '_index_run', None)
         dependents_by_parent = self._dependents_by_parent(indexed_data)
@@ -2380,8 +2381,9 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
             matching = self._issues_still_matching((run.run_scope or {}).get('jql'), issue_ids - alive)
             if matching is None:
                 logger.warning("Jira index run removes no issue: Jira did not confirm which issues left the query")
-                return [], 0
-            alive.update(item.key for item in matching)
+                run.loader_attested = False
+            else:
+                alive.update(item.key for item in matching)
         kept = set(alive)
         if run is not None:
             # An older index stores a comment under its bare id, which can equal an issue id; one
