@@ -105,6 +105,12 @@ class EliteAConfluenceLoader(ConfluenceLoader):
     def _cql_quote(value) -> str:
         return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"') + '"'
 
+    @staticmethod
+    def _split_order_by(cql: str) -> tuple:
+        """`cql` as (condition, order by clause). The clause is empty when `cql` has none."""
+        match = re.search(r'\s+order\s+by\s+.*$', cql, flags=re.IGNORECASE | re.DOTALL)
+        return (cql[:match.start()], cql[match.start():]) if match else (cql, '')
+
     @classmethod
     def _space_scoped_cql(cls, space_key: str, cql: Optional[str], label: Optional[str],
                           page_ids: Optional[List[str]]) -> str:
@@ -113,12 +119,7 @@ class EliteAConfluenceLoader(ConfluenceLoader):
         Upstream runs each filter as an independent query (a union); label and page id lookups cannot be
         limited to a space, so the union is expressed as one OR-ed CQL query intersected with the space.
         """
-        order_by = ''
-        if cql:
-            match = re.search(r'\s+order\s+by\s+.*$', cql, flags=re.IGNORECASE | re.DOTALL)
-            if match:
-                order_by = cql[match.start():]
-                cql = cql[:match.start()]
+        cql, order_by = cls._split_order_by(cql or '')
         conditions = []
         if cql and cql.strip():
             conditions.append(f'({cql.strip()})')
@@ -151,6 +152,36 @@ class EliteAConfluenceLoader(ConfluenceLoader):
             if _error_status(error) != 404:
                 raise
             return []
+
+    def filters_cover(self, page: dict) -> bool:
+        """False only when `page`, or a search for it, shows that no saved filter covers it now.
+
+        The space and the labels are read from the page, because a search can lag behind the source. A CQL
+        filter can only be asked by a search, here limited to the page. A search does not return a page
+        that is not current, so it shows nothing about one. A failed call or a missing field raises.
+        """
+        if self.space_key:  # set only when the space is the one filter
+            return page['space']['key'].casefold() == str(self.space_key).casefold()
+        page_id = str(page['id'])
+        # An index run moves a saved id that answered 404 out of `page_ids`; it is still a saved filter
+        if page_id in map(str, [*(self.page_ids or ()), *self.skipped_page_ids]):
+            return True
+        if self.label:
+            labels = page['metadata']['labels']
+            if any(label['name'].casefold() == str(self.label).casefold() for label in labels['results']):
+                return True
+            if labels.get('_links', {}).get('next'):
+                return True  # the answer holds only some labels of the page
+        if not self.cql:
+            return False
+        if page.get('status') != 'current':
+            return True
+        condition = self._split_order_by(self.cql)[0]
+        answer = self.with_retries(self.confluence.get)('rest/api/content/search', params={
+            'cql': f'id={self._cql_quote(page_id)} AND ({condition})', 'limit': 1,
+            'includeArchivedSpaces': bool(self.include_archived_content)})
+        # Only an empty list shows that the search found no page. A missing or null `results` does not.
+        return answer['results'] != []
 
     def _lazy_load(self, **kwargs) -> Iterator[Document]:
         """The upstream load, without the saved page ids that Confluence answers with 404.

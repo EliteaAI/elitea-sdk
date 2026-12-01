@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 from atlassian.errors import ApiError
 from langchain_core.tools import ToolException
-from requests import HTTPError, Response
+from requests import HTTPError, Response, Timeout
 
 from elitea_sdk.runtime.langchain.interfaces import llm_processor
 from elitea_sdk.runtime.tools.vectorstore_base import VectorStoreWrapperBase
@@ -49,6 +49,8 @@ class FakeConfluence:
         self.labelled = list(self.pages)
         self.found_by_cql = list(self.pages)
         self.missed_by_search, self.expands_restrictions, self.server_limit = set(), True, 100
+        self.unlisted = set()  # pages that the space, label and CQL listings leave out
+        self.more_labels = set()  # pages whose labels the read by id returns only in part
         self.attachments, self.errors, self.calls, self.cursors = {}, {}, [], {}
 
     def _record(self, method, subject=None, **arguments):
@@ -63,22 +65,34 @@ class FakeConfluence:
             del view["body"]
         if not self.expands_restrictions:
             del view["restrictions"]
+        if "space" in expand.split(","):
+            view.setdefault("space", {"key": "S"})
+        if "metadata.labels" in expand:
+            labels = [{"name": "l"}] if page_id in self.labelled else []
+            links = {"next": "more"} if page_id in self.more_labels else {}
+            view["metadata"] = {"labels": {"results": labels, "_links": links}}
         return view
 
     def get_all_pages_from_space(self, space, start=0, limit=50, status=None, expand=None):
         self._record("space", status=status, expand=expand)
-        return [self._view(i, expand) for i in list(self.pages)[start:start + min(limit, self.server_limit)]]
+        listed = [i for i in self.pages if i not in self.unlisted]
+        return [self._view(i, expand) for i in listed[start:start + min(limit, self.server_limit)]]
 
     def get_all_pages_by_label(self, label, start=0, limit=50):
         self._record("label", label=label)
-        return [{"id": i} for i in self.labelled[start:start + limit]]
+        return [{"id": i} for i in [i for i in self.labelled if i not in self.unlisted][start:start + limit]]
 
     def get(self, url, params=None):
         params, start = self.cursors[url] if params is None else (params, 0)
         self._record("search", **params)
         cql = params["cql"]
+        asked = re.match(r'id="(\w+)" AND ', cql)
+        if asked:  # the search that asks whether a CQL filter still covers one page
+            self._record("confirm", asked[1])
+            return {"results": [{"id": asked[1]}] if asked[1] in self.found_by_cql else [], "_links": {}}
         ids = re.findall(r'"(\w+)"', cql) if cql.startswith("id in") else self.found_by_cql
-        ids = [i for i in ids if i in self.pages and not (cql.startswith("id in") and i in self.missed_by_search)]
+        left_out = self.missed_by_search if cql.startswith("id in") else self.unlisted
+        ids = [i for i in ids if i in self.pages and i not in left_out]
         end = start + min(params["limit"], self.server_limit)
         links = {}
         if end < len(ids):
@@ -305,7 +319,7 @@ def test_page_the_search_misses_is_read_by_id(monkeypatch):
     assert called == ["label", "label", "search", "page"]
 
 
-def test_saved_page_ids_are_each_read_once_and_never_searched(monkeypatch):
+def test_saved_page_ids_are_read_by_id_and_never_searched(monkeypatch):
     client = FakeConfluence(page(1), page(2))
     # A search can still return a page that is gone, and can miss a page that is there
     client.missed_by_search = {"1", "2"}
@@ -315,7 +329,8 @@ def test_saved_page_ids_are_each_read_once_and_never_searched(monkeypatch):
 
     assert counts(report) == ("needs_clean_reindex", 0, 0, 1, 1)
     called = [method for method, _ in client.calls]
-    assert called == ["page", "page"]
+    # One read for each saved id, then one more for the indexed page that the listing lacks
+    assert called == ["page", "page", "page"]
 
 
 @pytest.mark.parametrize("config", [{"label": "l"}, {"label": "l", "page_ids": ["9"]}],
@@ -708,34 +723,41 @@ def rows_with_attachments():
         "moved": row("moved", parent="2"),
         # The page row is gone already, and so is the page
         "att7": row("att7", parent="7"),
-        # There, but out of the listing
+        # The listing misses it, and a search for it still finds it
         "3": row("3", dependents=["att3"]),
         "att3": row("att3", parent="3"),
         # Out of the listing, and the read by id fails
         "4": row("4", dependents=["att4"]),
         "att4": row("att4", parent="4"),
-        # No page row, but the page is there
+        # The page is there and the filter no longer matches it
+        "5": row("5", dependents=["att5"]),
+        "att5": row("att5", parent="5"),
+        # No page row, but the filter still matches the page
         "att8": row("att8", parent="8"),
     }
 
 
 def narrowed_source(status=429):
-    """Pages 1, 3, 4 and 8 exist, the listing returns page 1 alone, and the read of page 4 fails."""
-    client = FakeConfluence(page(1), page(3), page(4), page(8))
-    client.found_by_cql = ["1"]
+    """Pages 1, 3, 4, 5 and 8 exist and the listing returns page 1 alone.
+
+    The filter no longer matches page 5, and the read of page 4 fails.
+    """
+    client = FakeConfluence(page(1), page(3), page(4), page(5), page(8))
+    client.found_by_cql = ["1", "3", "8"]
+    client.unlisted = {"3", "8"}
     client.errors[("page", "4")] = http_error(status)
     return client
 
 
 @pytest.mark.parametrize("status", [401, 403, 429, 500])
-def test_staged_run_removes_only_pages_that_answer_404_and_their_attachments(monkeypatch, status):
+def test_staged_run_removes_only_pages_confirmed_as_left_and_their_attachments(monkeypatch, status):
     wrapper, adapter = index_wrapper(monkeypatch, narrowed_source(status), rows=rows_with_attachments())
 
     result = wrapper.index_data(index_name="idx", cql="type=page")
 
     assert result["status"] == "ok"
     removed = sorted(adapter.deleted)
-    assert removed == ["row-2", "row-att2", "row-att7"]
+    assert removed == ["row-2", "row-5", "row-att2", "row-att5", "row-att7"]
 
 
 @pytest.mark.parametrize("clean_index", [False, True], ids=["incremental", "clean"])
@@ -758,7 +780,7 @@ def test_run_that_hits_the_page_cap_removes_nothing_and_reads_no_unlisted_page(m
     result = wrapper.index_data(index_name="idx", cql="type=page", max_pages=1)
 
     assert adapter.deleted == []
-    assert any(warning.startswith("Kept 3 previously indexed") for warning in result["report"]["warnings"])
+    assert any(warning.startswith("Kept 4 previously indexed") for warning in result["report"]["warnings"])
     reads = [method for method, _ in client.calls].count("page")
     assert reads == 0
 
@@ -823,3 +845,198 @@ def test_later_run_does_not_repeat_the_skipped_ids_of_an_earlier_run(monkeypatch
     report = json.loads(adapter.meta["metadata"]["report"])
     assert skip_warnings(report) == []
     assert "answered 404" not in json.dumps(report)
+
+
+RESTRICTED = {"restrictions": restrictions(users=["u"])}
+ARCHIVED_ON = {"include_archived_content": True}
+BY_CQL, BY_LABEL = {"cql": "type=page"}, {"label": "l"}
+UNCHECKED_WARNING = ("Some indexed pages are not in the listing and are not confirmed as gone, "
+                     "so they are not counted as removed.")
+
+
+def second_page(unlisted=True, **fields):
+    """Page 2 gets `fields`; the listings leave it out unless `unlisted` is off."""
+    def change(client):
+        client.pages["2"].update(fields)
+        if unlisted:
+            client.unlisted.add("2")
+
+    return change
+
+
+def changes(*steps):
+    def change(client):
+        for step in steps:
+            step(client)
+
+    return change
+
+
+def unlabel(client):
+    client.labelled.remove("2")
+
+
+def leave_cql(client):
+    client.found_by_cql.remove("2")
+
+
+def not_expanded(client):
+    client.expands_restrictions = False
+
+
+def fail(method, error):
+    return lambda client: client.errors.update({(method, "2"): error})
+
+
+def check_then_run(monkeypatch, client, config, clean_index):
+    """The report of a check, and the rows a staged index run of the same source then removes."""
+    rows = {key: row(key) for key in ("1", "2")}
+    report = run_check(monkeypatch, client, config, rows)
+    wrapper, adapter = index_wrapper(monkeypatch, client, rows=rows)
+    assert wrapper.index_data(index_name="idx", clean_index=clean_index, **config)["status"] == "ok"
+    return report, adapter.deleted
+
+
+@pytest.mark.parametrize("clean_index", [False, True], ids=["normal-run", "clean-index"])
+@pytest.mark.parametrize("config, change", [
+    (SPACE, lambda client: client.pages.pop("2")),
+    (SPACE, second_page(space={"key": "T"})),
+    (BY_LABEL, unlabel),
+    (BY_CQL, leave_cql),
+    ({**SPACE, "cql": "type=page"}, leave_cql),
+    ({**BY_LABEL, "page_ids": ["1"]}, unlabel),
+    ({**BY_CQL, "page_ids": ["1"]}, leave_cql),
+    (SPACE, second_page(**RESTRICTED)),
+    (SPACE, changes(second_page(**RESTRICTED), not_expanded)),
+    ({**SPACE, **ARCHIVED_ON}, second_page(status="archived", **RESTRICTED)),
+    (SPACE, second_page(status="archived")),
+    (SPACE, second_page(status="trashed")),
+    ({**SPACE, "include_restricted_content": True}, second_page(status="archived")),
+    (SPACE, changes(second_page(space={"key": "T"}), not_expanded, fail("restrictions", http_error(429)))),
+], ids=["deleted", "left-space", "left-label", "left-cql", "left-space-cql",
+        "left-label-not-a-saved-id", "left-cql-not-a-saved-id", "restricted", "restricted-not-expanded",
+        "restricted-archived-allowed",
+        "archived", "trashed", "archived-restricted-allowed", "left-space-restriction-unknown"])
+def test_page_confirmed_as_left_is_removed_by_the_check_and_the_run(monkeypatch, config, change, clean_index):
+    client = FakeConfluence(page(1), page(2))
+    change(client)
+
+    report, removed = check_then_run(monkeypatch, client, config, clean_index)
+
+    assert counts(report) == ("needs_clean_reindex", 0, 0, 1, 1)
+    assert removed == ["row-2"]
+
+
+@pytest.mark.parametrize("clean_index", [False, True], ids=["normal-run", "clean-index"])
+@pytest.mark.parametrize("config, change", [
+    (SPACE, second_page()),
+    ({"space_key": "s"}, second_page()),
+    (BY_LABEL, second_page()),
+    ({"label": "L"}, second_page()),
+    (BY_LABEL, changes(second_page(), unlabel, lambda client: client.more_labels.add("2"))),
+    (BY_CQL, second_page()),
+    ({**SPACE, "include_restricted_content": True}, second_page(**RESTRICTED)),
+    ({**SPACE, **ARCHIVED_ON}, second_page(status="archived")),
+    ({**SPACE, **ARCHIVED_ON}, second_page(status="trashed")),
+    ({**BY_CQL, **ARCHIVED_ON}, changes(second_page(status="archived"), leave_cql)),
+    (SPACE, second_page(space={})),
+    (BY_CQL, changes(second_page(), lambda client: confirm_answers(client, {}))),
+    (BY_CQL, changes(second_page(), lambda client: confirm_answers(client, {"results": None}))),
+], ids=["space", "space-key-case", "label", "label-case", "label-list-in-part", "cql",
+        "restricted-allowed", "archived-allowed", "trashed-allowed", "archived-cql-allowed",
+        "space-not-in-answer", "search-answer-without-results", "search-answer-with-null-results"])
+def test_unlisted_page_that_is_not_confirmed_as_left_is_kept(monkeypatch, config, change, clean_index):
+    client = FakeConfluence(page(1), page(2))
+    change(client)
+
+    report, removed = check_then_run(monkeypatch, client, config, clean_index)
+
+    assert counts(report) == ("up_to_date", 0, 0, 0, 1)
+    assert report["warnings"][0] == UNCHECKED_WARNING
+    assert removed == []
+
+
+def confirm_answers(client, body):
+    """Make the search that is limited to one page answer `body`."""
+    answer = client.get
+
+    def get(url, params=None):
+        found = answer(url, params)
+        return body if params and params["cql"].startswith('id="') else found
+
+    client.get = get
+
+
+@pytest.mark.parametrize("clean_index", [False, True], ids=["normal-run", "clean-index"])
+@pytest.mark.parametrize("error", [http_error(401), http_error(403), http_error(429), http_error(500), Timeout()],
+                         ids=["401", "403", "429", "500", "timeout"])
+@pytest.mark.parametrize("config, call, prepare", [
+    (SPACE, "page", second_page()),
+    # Each of the next two answers would show that the page left, if the failed call were read as one
+    (BY_CQL, "confirm", leave_cql),
+    (SPACE, "restrictions", changes(second_page(**RESTRICTED), not_expanded)),
+], ids=["read", "cql-search", "restriction-check"])
+def test_page_whose_confirming_call_fails_is_kept(monkeypatch, config, call, prepare, error, clean_index):
+    client = FakeConfluence(page(1), page(2))
+    prepare(client)
+    fail(call, error)(client)
+
+    report, removed = check_then_run(monkeypatch, client, config, clean_index)
+
+    assert counts(report) == ("up_to_date", 0, 0, 0, 1)
+    assert report["warnings"][0] == UNCHECKED_WARNING
+    assert removed == []
+    assert call in [method for method, _ in client.calls]
+
+
+def test_confirming_search_is_limited_to_the_page_and_drops_the_order_clause(monkeypatch):
+    client = FakeConfluence(page(1), page(2))
+    leave_cql(client)
+
+    run_check(monkeypatch, client, {**SPACE, "cql": "type=page order by created"}, {"2": row("2")})
+
+    asked = [arguments for method, arguments in client.calls if method == "search"][-1]
+    assert asked == {"cql": 'id="2" AND (space="S" AND ((type=page)))', "limit": 1, "includeArchivedSpaces": False}
+
+
+def test_saved_page_id_covers_its_own_page_without_a_search():
+    client = FakeConfluence(page(2), page(3))
+    loader = make_wrapper(client)._index_loader({"page_ids": ["2"]})
+
+    assert loader.filters_cover(page(2)) is True
+    assert loader.filters_cover(page(3)) is False
+    assert client.calls == []
+
+
+def test_staged_run_keeps_a_saved_page_that_answers_404_once_and_then_exists(monkeypatch):
+    client = FakeConfluence(page(1), page(2))
+    read = client.get_page_by_id
+    answered = []
+
+    def missing_once(page_id, expand=None):
+        if page_id == "2" and not answered:
+            answered.append(page_id)
+            raise ApiError("no content", reason=http_error(404))
+        return read(page_id, expand=expand)
+
+    client.get_page_by_id = missing_once
+    wrapper, adapter = index_wrapper(monkeypatch, client, rows={"1": row("1"), "2": row("2")})
+
+    wrapper.index_data(index_name="idx", page_ids=["1", "2"])
+
+    assert answered == ["2"]
+    assert adapter.deleted == []
+
+
+@pytest.mark.parametrize("config, change", [
+    ({**SPACE, "max_pages": 1}, lambda client: None),
+    (SPACE, lambda client: client.unlisted.update(client.pages)),
+], ids=["page-cap", "empty-listing"])
+def test_check_with_an_untrusted_listing_reads_no_unlisted_page(monkeypatch, config, change):
+    client = FakeConfluence(page(1), page(2))
+    change(client)
+
+    report = run_check(monkeypatch, client, config, {"1": row("1"), "2": row("2")})
+
+    assert report["status"] == "incomplete" and report["counts"]["removed"] == 0
+    assert "page" not in [method for method, _ in client.calls]

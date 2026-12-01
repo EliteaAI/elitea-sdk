@@ -8,6 +8,7 @@ import tempfile
 import time
 import traceback
 import unicodedata
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from io import BytesIO
 from json import JSONDecodeError
@@ -60,6 +61,9 @@ LISTING_PAGE_SIZE = 100
 # Page calls that run at the same time: attachments and restrictions in the change check, and the
 # reads of unlisted pages in an index run
 LISTING_WORKERS = 4
+# The loader and the listed page ids of the running change check. A ContextVar, so that checks that
+# run in parallel on one toolkit do not read each other's listing.
+_CHECK_LISTING: ContextVar = ContextVar('confluence_check_listing', default=None)
 
 ATTACHMENT_DOWNLOAD_ATTEMPTS = 3
 ATTACHMENT_DOWNLOAD_INITIAL_BACKOFF = 0.5
@@ -1402,13 +1406,36 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
             return False
         return not run.meta_existed or run.run_scope == run.last_run_scope
 
+    def _page_has_left(self, loader, page_id: str) -> bool:
+        """True when Confluence confirms that a run with the filters of `loader` no longer covers the page.
+
+        A 404 on a read by id confirms it. So does an answer that shows the page archived or trashed while
+        archived content is off, restricted while restricted content is off, or outside the saved filters.
+        A failed call confirms nothing: the method raises, or another answer decides.
+        """
+        from .loader import LISTING_EXPAND
+
+        expand = f'{LISTING_EXPAND},space' + (',metadata.labels' if loader.label else '')
+        found = loader.read_unless_gone(page_id, expand)
+        if not found:
+            return True
+        page = found[0]
+        if not loader.include_archived_content and page.get('status') in ('archived', 'trashed'):
+            return True
+        if not loader.include_restricted_content:
+            # The restriction check also fails a page that is not current, so only its readers are asked about
+            public, unchecked = self._readable_pages(loader, [{**page, 'status': 'current'}])
+            if not (public or unchecked):
+                return True
+        return not loader.filters_cover(page)
+
     def _collect_orphan_candidates(self, indexed_data: Dict[str, Dict[str, Any]], seen_keys: set) -> tuple:
         """The rows to remove for the unlisted pages, and the count of those pages that had a page row.
 
-        A page can drop out of a listing and still exist, so only a page that answers a read by id with
-        404 is removed, together with its attachment rows. A page with attachment rows and no page row is
-        read the same way. A run that did not read its whole listing removes nothing: the base result
-        then only feeds the warning about kept pages.
+        A page can drop out of a listing and still be covered, so only a page that `_page_has_left`
+        confirms is removed, together with its attachment rows. A page with attachment rows and no page
+        row is asked about the same way. A run that did not read its whole listing removes nothing: the
+        base result then only feeds the warning about kept pages.
         """
         if not self._index_run.loader_attested:
             return super()._collect_orphan_candidates(indexed_data, seen_keys)
@@ -1418,8 +1445,7 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
                     if key not in seen_keys and self._is_base_row(key, entry, dependent_keys)]
         unlisted += [key for key in attachments if key not in indexed_data and key not in seen_keys]
         loader = self._run_loader[1]
-        answers = self._in_listing_workers(
-            lambda page_id: not loader.read_unless_gone(page_id, 'version'), unlisted)
+        answers = self._in_listing_workers(lambda page_id: self._page_has_left(loader, page_id), unlisted)
         gone = {page_id for page_id, answer in zip(unlisted, answers) if answer}
         pages = [key for key in indexed_data if key in gone]
         # A moved attachment keeps its id, so one that a remaining page lists is not removed
@@ -1488,10 +1514,31 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
             key=str(page['id']), name=str(page.get('title') or 'Untitled'), path='',
             marker=_page_marker((page.get('version') or {}).get('when'), attachment_ids.get(str(page['id']), ())),
         ) for page in pages]
+        # An empty or partial listing already reports no removed page, so no unlisted page is asked about
+        _CHECK_LISTING.set((loader, {item.key for item in items}) if items and not gaps else None)
         return index_change_check.SourceListing(
             items=items, complete=not gaps, gaps=gaps, id_family='confluence content id', attest_blockers=blockers,
+            unchecked_note="Some indexed pages are not in the listing and are not confirmed as gone, "
+                           "so they are not counted as removed.",
             # Only these pages have their stored attachment ids compared, so both sides hold the same parts
             digests=dict.fromkeys(attachment_ids))
+
+    def _is_unchecked_row(self, entry: Dict[str, Any]) -> bool:
+        """True for a page that the listing lacks and that is not confirmed to have left the filters.
+
+        An index run keeps such a page, so the change check does not count it as removed.
+        """
+        loader, listed = _CHECK_LISTING.get() or (None, None)
+        if loader is None:
+            return False
+        page_id = str(entry['metadata']['id'])
+        if page_id in listed:
+            return False
+        try:
+            return not self._page_has_left(loader, page_id)
+        except Exception:
+            logger.warning("Some Confluence page calls failed")
+            return True
 
     @staticmethod
     def _in_listing_workers(call: Callable, items: list) -> list:
