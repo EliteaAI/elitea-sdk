@@ -1549,7 +1549,7 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
             # Only these pages have their stored attachment ids compared, so both sides hold the same parts
             digests=dict.fromkeys(attachment_ids))
 
-    def _is_unchecked_row(self, entry: Dict[str, Any]) -> bool:
+    def _is_unchecked_row(self, entry: Dict[str, Any], index_configuration: Optional[Dict[str, Any]] = None) -> bool:
         """True for a page that the listing lacks and that is not confirmed to have left the filters.
 
         An index run keeps such a page, so the change check does not count it as removed. A page that

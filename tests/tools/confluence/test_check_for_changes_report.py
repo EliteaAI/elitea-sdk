@@ -119,3 +119,13 @@ def test_several_deleted_pages_are_all_counted_removed(monkeypatch):
 
     assert counts(report) == ("needs_clean_reindex", 0, 0, 2, 1)
     assert sorted(report["items"]["removed"]) == ["Page 2", "Page 3"]
+
+
+def test_unchecked_row_check_takes_the_index_configuration_of_the_base_class():
+    from elitea_sdk.tools.confluence.api_wrapper import ConfluenceAPIWrapper
+
+    wrapper = ConfluenceAPIWrapper.model_construct()
+
+    row = {"metadata": {"id": "1"}}
+
+    assert wrapper._is_unchecked_row(row, {"space": "T"}) == wrapper._is_unchecked_row(row)
