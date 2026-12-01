@@ -11,6 +11,7 @@ Authentication precedence (evaluated in order):
 import logging
 import os
 import re
+from dataclasses import dataclass
 from typing import Callable, Dict, Optional, Generator, List, Any
 
 from langchain_core.documents import Document
@@ -21,6 +22,17 @@ from .base_wrapper import BaseSharepointWrapper
 from .graph_wrapper import SharepointGraphWrapper
 from .rest_wrapper import SharepointRestWrapper
 from .models import OnenotePageItems
+from .site_navigation import SiteNavigation, read_navigation
+from .site_pages import (
+    DEFAULT_PAGE_LIMIT,
+    MAX_PAGE_LIMIT,
+    SITE_PAGE_LINK_SOURCE,
+    SITE_PAGE_SOURCE,
+    SitePagesResult,
+    join_linked_from,
+    read_settings,
+    walk_site_pages,
+)
 from .library_metadata import (
     CATEGORY_MAPPING_HINT, LIBRARY_LISTING_LIMIT, STATUS_AMBIGUOUS, STATUS_OK, JoinCounts, LibraryIndex,
     LibraryMetadataError, LibrarySettings, apply_library_metadata, build_index, category_values,
@@ -43,6 +55,21 @@ logger = logging.getLogger(__name__)
 INDEX_SCOPE_KEYS = ('path', 'form_name', 'include_extensions', 'skip_extensions',
                     'library_lists', 'metadata_fields', 'categories', 'limit_files', 'include_onenote')
 DEFAULT_LIMIT_FILES = 10000
+
+
+@dataclass
+class _SiteRead:
+    """What a run with site pages read before its first file."""
+
+    navigation: SiteNavigation
+    walk: SitePagesResult
+    # sections of the documents the navigation links to, by drive item id
+    document_sections: Dict[str, tuple]
+
+
+def _section_metadata(section: tuple, linked_from) -> Dict[str, str]:
+    return {'section_path': section[0], 'section': section[1], 'linked_from': join_linked_from(linked_from)}
+
 
 # ------------------------------------------------------------------ #
 #  Read-safety: block executable / binary files (read_document only)  #
@@ -508,7 +535,13 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
     toolkit_id: Optional[int] = None
     toolkit_name: Optional[str] = None
     elitea: Any = None
+    # Credential setting: the SharePoint token it asks for needs consent of its own
+    read_site_navigation: Optional[bool] = None
     _backend: BaseSharepointWrapper = PrivateAttr()
+    # What the loader read for the current run with site pages: the HTML of each page by its id, and
+    # whether the navigation could not be read. The flag stays None when the run reads no pages.
+    _site_pages_html: Dict[str, str] = PrivateAttr(default_factory=dict)
+    _navigation_unreadable: Optional[bool] = PrivateAttr(default=None)
 
     @model_validator(mode='after')
     def build_backend(self):
@@ -1181,6 +1214,19 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                     '"pages":["page-id-1","page-id-2"]}]}]}'
                 ),
                 default=None)),
+            "include_site_pages": (Optional[bool], Field(
+                description="Also index the site pages and the documents they link to. Every indexed item "
+                            "gets the metadata section_path, section and linked_from. Needs delegated "
+                            "Microsoft Graph access.",
+                default=False)),
+            "site_pages_start": (Optional[str], Field(
+                description="Used with include_site_pages. A page URL or server-relative .aspx path indexes "
+                            "that page and the pages it leads to. A folder path indexes the pages under it. "
+                            "Leave empty for all pages.",
+                default=None)),
+            "site_pages_limit": (Optional[int], Field(
+                description="Used with include_site_pages. The largest number of pages one run reads.",
+                default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT)),
         }
 
     def _chunk_source_location(self, metadata: Dict[str, Any]) -> Optional[str]:
@@ -1211,6 +1257,14 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
 
         limit_files = kwargs.get('limit_files', 10000)
 
+        # Read before the first file is yielded: the files carry the sections and linking pages
+        self._site_pages_html, self._navigation_unreadable = {}, None
+        site_read = self._read_site_pages(kwargs) if kwargs.get('include_site_pages') else None
+
+        library = None
+        listed_ids = set()
+        # (gaps, listed, list_limit) when the file listing ended before the file limit
+        full_listing = None
         if limit_files > 0:
             all_files, library, list_limit, gaps = self._list_files_for_index(kwargs, track_skipped=True)
 
@@ -1222,11 +1276,21 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 if library is not None and not self._apply_library_metadata(metadata, *library):
                     continue
                 kept += 1
+                if site_read is not None:
+                    self._add_section(metadata, site_read)
                 yield Document(page_content="", metadata=metadata)
             if library is not None:
                 logging.info("[SP-library] join: %s", library[2].as_dict())
-            if kept < limit_files and self._run_may_remove_orphans(kwargs, gaps, len(all_files), list_limit):
-                self._attest_loader_completion()
+            listed_ids = {str(file.get('id')) for file in all_files}
+            if kept < limit_files:
+                full_listing = (gaps, len(all_files), list_limit)
+
+        if site_read is not None:
+            yield from self._site_page_documents(kwargs, site_read, library, listed_ids)
+
+        pages_complete = site_read is None or site_read.walk.complete
+        if full_listing and self._run_may_remove_orphans(kwargs, *full_listing, pages_complete=pages_complete):
+            self._attest_loader_completion()
 
         # ── OneNote pages ─────────────────────────────────────────────
         if kwargs.get('include_onenote'):
@@ -1290,12 +1354,21 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             # `0 in (..., False)` is true, so a plain membership test would turn limit_files 0 into None.
             unset = value is None or value is False or (isinstance(value, (str, list, dict)) and not value)
             scope[key] = None if unset else value
+        configuration = index_configuration or {}
+        # Added only with the option on, so the stored scope of every other index stays comparable
+        if configuration.get('include_site_pages'):
+            start = configuration.get('site_pages_start')
+            limit = configuration.get('site_pages_limit')
+            scope['include_site_pages'] = True
+            scope['site_pages_start'] = (start.strip() or None) if isinstance(start, str) else start
+            scope['site_pages_limit'] = DEFAULT_PAGE_LIMIT if limit is None else limit
         return scope
 
-    def _run_may_remove_orphans(self, kwargs: dict[str, Any], gaps: list[str], listed: int, list_limit: int) -> bool:
-        """True when this run's listing proves which files are gone, so the clean-up may remove rows."""
+    def _run_may_remove_orphans(self, kwargs: dict[str, Any], gaps: list[str], listed: int, list_limit: int,
+                                pages_complete: bool = True) -> bool:
+        """True when this run proves which items are gone, so the clean-up may remove rows."""
         run = getattr(self, '_index_run', None)
-        if run is None or gaps or kwargs.get('include_onenote') or listed >= list_limit:
+        if run is None or gaps or kwargs.get('include_onenote') or listed >= list_limit or not pages_complete:
             return False
         if listed == 0 and self._has_previous_index_run():
             # An empty listing of an index that held files can come from a renamed or removed
@@ -1319,7 +1392,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             marker=self._stored_marker(metadata, listing.digests.get(key)))
 
     def _is_unchecked_row(self, entry) -> bool:
-        return (entry.get('metadata') or {}).get('source_type') == 'onenote'
+        return (entry.get('metadata') or {}).get('source_type') in (
+            'onenote', SITE_PAGE_SOURCE, SITE_PAGE_LINK_SOURCE)
 
     def _list_source_items(self, index_configuration):
         self._sync_backend_context()
@@ -1347,15 +1421,80 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         blockers = list(gaps)
         if kwargs.get('include_onenote'):
             blockers.append("OneNote pages are included in the index and are not checked")
+        unchecked = "OneNote pages"
+        reason = ("OneNote pages are not checked, so changes there are not reported."
+                  if kwargs.get('include_onenote') else
+                  "OneNote pages are in the index but OneNote is now off, so the next complete "
+                  "full run can delete them.")
+        if kwargs.get('include_site_pages'):
+            blockers.append("Site pages are included in the index and are not checked")
+            unchecked = "OneNote pages and site pages" if kwargs.get('include_onenote') else "Site pages"
+            reason = f"{unchecked} are not checked, so changes there are not reported."
         return index_change_check.SourceListing(
             items=items, complete=not gaps, gaps=gaps, id_family=type(self._backend).__name__,
             attest_blockers=blockers, digests=digests,
-            unchecked_note="OneNote pages are not checked",
-            unchecked_reason=(
-                "OneNote pages are not checked, so changes there are not reported."
-                if kwargs.get('include_onenote') else
-                "OneNote pages are in the index but OneNote is now off, so the next complete "
-                "full run can delete them."))
+            unchecked_note=f"{unchecked} are not checked", unchecked_reason=reason)
+
+    # ------------------------------------------------------------------ #
+    #  Site pages                                                          #
+    # ------------------------------------------------------------------ #
+
+    def _read_site_pages(self, kwargs: dict[str, Any]) -> Optional[_SiteRead]:
+        """The navigation and the page walk of this run, or None when the sign-in cannot read pages."""
+        stats = self.get_indexing_stats() or self._init_indexing_stats()
+        backend = self._backend
+        if not isinstance(backend, SharepointGraphWrapper):
+            stats.add_source_warning("Include site pages needs delegated Microsoft Graph access")
+            return None
+        settings = read_settings(self.site_url, kwargs.get('site_pages_start'), kwargs.get('site_pages_limit'))
+        self._log_tool_event(message="Reading the site pages", tool_name="loader")
+        navigation = read_navigation(self.site_url, bool(self.read_site_navigation), backend.get_sharepoint_token)
+        walk = walk_site_pages(backend.library_list_client, self.site_url, backend.find_linked_file, settings)
+        sections, unchecked = navigation.document_sections(backend.find_linked_file)
+        if unchecked:
+            walk.gap(f"{unchecked} navigation link(s) could not be checked: Microsoft Graph did not answer")
+        for warning in (navigation.warning, *walk.warnings):
+            if warning:
+                stats.add_source_warning(warning)
+        self._navigation_unreadable = not navigation.readable
+        self._site_pages_html = {page.page_id: page.html for page in walk.pages}
+        return _SiteRead(navigation, walk, sections)
+
+    def _add_section(self, metadata: dict[str, Any], site_read: _SiteRead) -> None:
+        """Give a file its section and linking pages; the section of a navigation link to the file wins."""
+        item_id = metadata.get('id')
+        document = site_read.walk.documents.get(item_id)
+        pages = list(document.linked_from) if document else []
+        section = site_read.document_sections.get(item_id) or site_read.navigation.first_section(pages)
+        metadata.update(_section_metadata(section, pages))
+        if document:
+            stats = self.get_indexing_stats() or self._init_indexing_stats()
+            stats.documents_from_site_pages.add(report_label(metadata))
+
+    def _site_page_documents(self, kwargs: dict[str, Any], site_read: _SiteRead, library,
+                             listed_ids: set) -> Generator[Document, None, None]:
+        """The pages the walk read, then the linked files the file listing does not hold."""
+        stats = self.get_indexing_stats() or self._init_indexing_stats()
+        for page in site_read.walk.pages:
+            stats.site_pages_read.add(page.path)
+            metadata = {
+                'source_type': SITE_PAGE_SOURCE, 'id': page.page_id, 'title': page.title,
+                'Name': page.path.rsplit('/', 1)[-1], 'Path': page.path, 'Link': page.url,
+                'updated_on': page.modified,
+                **_section_metadata(site_read.navigation.first_section([page.url]), page.linked_from)}
+            yield Document(page_content="", metadata=metadata)
+        for item_id, document in site_read.walk.documents.items():
+            if item_id in listed_ids:
+                continue
+            metadata = {**self._file_metadata(document.listing), 'source_type': SITE_PAGE_LINK_SOURCE}
+            if not self._onenote_attachment_passes_filters(
+                    metadata['Name'], kwargs.get('include_extensions') or [], kwargs.get('skip_extensions') or []):
+                self._track_skipped_document(metadata['Name'], reason="filtered")
+                continue
+            if library is not None and not self._apply_library_metadata(metadata, *library):
+                continue
+            self._add_section(metadata, site_read)
+            yield Document(page_content="", metadata=metadata)
 
     # ------------------------------------------------------------------ #
     #  OneNote helpers                                                     #
@@ -1603,6 +1742,19 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                     self._track_download_failure(document)
                 yield document
 
+            # ── Site page ─────────────────────────────────────────────
+            elif document.metadata.get("source_type") == SITE_PAGE_SOURCE:
+                page_id = document.metadata.get("id", "")
+                try:
+                    content = self._site_pages_html[page_id].encode("utf-8")
+                except (KeyError, UnicodeError) as e:
+                    logging.error("Failed while reading a site page: %s", type(e).__name__)
+                    self._track_download_failure(document)
+                else:
+                    document.metadata[IndexerKeywords.CONTENT_IN_BYTES.value] = content
+                    document.metadata[IndexerKeywords.CONTENT_FILE_NAME.value] = f"{page_id}.html"
+                yield document
+
             # ── SharePoint file ───────────────────────────────────────
             else:
                 file_path = document.metadata.get('Path') or document.metadata.get('file_path')
@@ -1643,7 +1795,26 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             return False
         return True
 
+    def _site_metadata_diverged(self, document: Document, idx_data) -> bool:
+        """True when a run with site pages must store an unchanged item again for its site metadata."""
+        current = document.metadata
+        if self._navigation_unreadable is None or 'section_path' not in current:
+            return False
+        stored = idx_data.get('metadata') or {}
+        # A file that moved into or out of the file listing needs its new source type, or the change
+        # check keeps reporting it
+        if ((stored.get('source_type') == SITE_PAGE_LINK_SOURCE)
+                != (current.get('source_type') == SITE_PAGE_LINK_SOURCE)):
+            return True
+        keys = ['linked_from']
+        # An unreadable navigation must not replace the sections an earlier run stored
+        if not self._navigation_unreadable or 'section_path' not in stored:
+            keys += ['section_path', 'section']
+        return any(str(stored.get(key) or '') != current.get(key) for key in keys)
+
     def _dependents_diverged(self, document: Document, idx_data) -> bool:
+        if self._site_metadata_diverged(document, idx_data):
+            return True
         # OneNote pages mix two dep types in dependent_docs: attachments
         # (attach_*, emitted from _process_document) and inline images
         # (img_page_id_idx, emitted from _extend_data). Images are derived from

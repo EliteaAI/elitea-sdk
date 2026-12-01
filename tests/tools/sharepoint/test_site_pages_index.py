@@ -1,0 +1,359 @@
+"""An index run of a SharePoint toolkit, with and without its site pages."""
+import json
+from unittest.mock import MagicMock, patch
+
+import pytest
+from langchain_core.tools import ToolException
+from pydantic import ValidationError, create_model
+
+from elitea_sdk.runtime.tools.vectorstore_base import VectorStoreWrapperBase
+from elitea_sdk.runtime.utils.utils import IndexerKeywords
+from elitea_sdk.tools.base_indexer_toolkit import IndexingStats, _IndexRunState
+from elitea_sdk.tools.sharepoint.api_wrapper import SharepointApiWrapper
+from elitea_sdk.tools.sharepoint.graph_wrapper import SharepointGraphWrapper
+from tests.tools.sharepoint.helpers import SITE, Backend, listed_file, toolkit_with
+from tests.tools.test_clean_index_after_change_check import INDEX_NAME, FakeVectorStore, StagedAdapter
+
+HOME = f"{SITE}/SitePages/Home.aspx"
+TRAVEL = f"{SITE}/SitePages/Travel.aspx"
+LISTED = f"{SITE}/Lib/linked.txt"
+EXTRA = f"{SITE}/Other/extra.txt"
+MENU = {"Nodes": [{"Title": "Policies", "SimpleUrl": "", "Nodes": [
+    {"Title": "Travel — Reise", "SimpleUrl": "/sites/x/SitePages/Travel.aspx", "Nodes": []}]}]}
+TRAVEL_SECTION = ("Policies / Travel — Reise", "Travel — Reise")
+OTHER = ("Other", "Other")
+
+
+def drive_item(item_id, name, url):
+    return {"id": item_id, "name": name, "webUrl": url, "createdDateTime": "c",
+            "lastModifiedDateTime": "2026-01-01", "file": {},
+            "parentReference": {"path": "/drives/d/root:/Docs"}}
+
+
+class PagesBackend(Backend, SharepointGraphWrapper):
+    """The delegated Graph backend with its network calls replaced."""
+
+    def __init__(self):
+        super().__init__([listed_file("a.txt", file_id="f1"), listed_file("linked.txt", file_id="f2")])
+        self.pages = {"Home.aspx": ("p1", [LISTED, EXTRA, TRAVEL]), "Travel.aspx": ("p2", [EXTRA])}
+        self.linked = {LISTED: drive_item("f2", "linked.txt", LISTED),
+                       EXTRA: drive_item("f3", "extra.txt", EXTRA)}
+        self.page_requests = []
+        self.token_requests = 0
+
+    def library_list_client(self):
+        return self
+
+    def site_id(self):
+        return "site-1"
+
+    def get_json(self, url, params=None):
+        self.page_requests.append(url)
+        if url.endswith("/pages/microsoft.graph.sitePage"):
+            return {"value": [{"id": page_id, "name": name, "title": name[:-5], "webUrl": f"{SITE}/SitePages/{name}",
+                               "lastModifiedDateTime": "2026-01-01"} for name, (page_id, _) in self.pages.items()]}
+        links = next(links for page_id, links in self.pages.values() if f"/pages/{page_id}/" in url)
+        html = "<p>Grüße</p>" + "".join(f'<a href="{link}">link</a>' for link in links)
+        return {"canvasLayout": {"horizontalSections": [{"columns": [{"webparts": [{"innerHtml": html}]}]}]}}
+
+    def find_linked_file(self, url):
+        return self.linked.get(url)
+
+    def get_sharepoint_token(self):
+        self.token_requests += 1
+        return "sp-token"
+
+    def load_file_content_in_bytes(self, path):
+        self.content_reads.append(path)
+        return f"content of {path}".encode()
+
+
+def toolkit_for(backend, navigation=True):
+    toolkit = toolkit_with(backend)
+    toolkit.read_site_navigation = navigation
+    toolkit._indexing_stats = IndexingStats()
+    toolkit._index_run = _IndexRunState(run_id="r", clean_index=False)
+    return toolkit
+
+
+@pytest.fixture(autouse=True)
+def menu():
+    answer = MagicMock(status_code=200, headers={})
+    answer.iter_content.side_effect = lambda **kwargs: iter([json.dumps(MENU).encode()])
+    with patch("requests.get", return_value=answer) as get:
+        yield get
+
+
+def load(toolkit, **kwargs):
+    kwargs.setdefault("include_site_pages", True)
+    return list(toolkit._base_loader(**kwargs))
+
+
+def sections(documents):
+    return {d.metadata["id"]: (d.metadata["section_path"], d.metadata["section"]) for d in documents}
+
+
+class TestOptionOff:
+    def test_the_loader_gives_the_listed_files_and_asks_for_nothing_else(self, menu):
+        backend = PagesBackend()
+        toolkit = toolkit_for(backend)
+
+        documents = list(toolkit._base_loader(path="Lib", site_pages_start="/sites/x", site_pages_limit=1))
+
+        assert [d.metadata for d in documents] == [
+            {"Name": name, "Path": f"/sites/x/Lib/{name}", "Created": "c", "updated_on": "2026-01-01",
+             "Link": f"{SITE}/Lib/{name}", "id": file_id}
+            for name, file_id in (("a.txt", "f1"), ("linked.txt", "f2"))]
+        assert backend.calls == [{"folder": "Lib", "limit": 10000, "form": None, "include": None, "skip": None}]
+        assert backend.page_requests == [] and backend.token_requests == 0
+        menu.assert_not_called()
+        assert toolkit._index_run.loader_attested
+        assert toolkit.get_indexing_stats().source_warnings == []
+
+    def test_the_page_settings_change_the_scope_only_with_the_option_on(self):
+        toolkit = toolkit_for(PagesBackend())
+        settings = {"site_pages_start": " /sites/x/SitePages ", "site_pages_limit": 7}
+
+        assert toolkit._run_scope_keys({**settings, "include_site_pages": False}) == toolkit._run_scope_keys({})
+        on = toolkit._run_scope_keys({**settings, "include_site_pages": True})
+        assert {key: on[key] for key in on if key not in toolkit._run_scope_keys({})} == {
+            "include_site_pages": True, "site_pages_start": "/sites/x/SitePages", "site_pages_limit": 7}
+        assert toolkit._run_scope_keys({"include_site_pages": True}) == toolkit._run_scope_keys(
+            {"include_site_pages": True, "site_pages_start": "  ", "site_pages_limit": 500})
+
+
+class TestOptionOn:
+    def test_files_pages_and_linked_files_come_once_each_with_their_section(self):
+        toolkit = toolkit_for(PagesBackend())
+
+        documents = load(toolkit)
+
+        assert [(d.metadata["id"], d.metadata.get("source_type")) for d in documents] == [
+            ("f1", None), ("f2", None), ("p1", "site_page"), ("p2", "site_page"), ("f3", "site_page_link")]
+        assert sections(documents) == {
+            "f1": OTHER, "f2": OTHER, "p1": OTHER, "p2": TRAVEL_SECTION, "f3": TRAVEL_SECTION}
+        assert {d.metadata["id"]: d.metadata["linked_from"] for d in documents} == {
+            "f1": "", "f2": HOME, "p1": "", "p2": HOME, "f3": f"{HOME}; {TRAVEL}"}
+        assert documents[3].metadata == {
+            "source_type": "site_page", "id": "p2", "title": "Travel", "Name": "Travel.aspx",
+            "Path": "/sites/x/SitePages/Travel.aspx", "Link": TRAVEL, "updated_on": "2026-01-01",
+            "section_path": TRAVEL_SECTION[0], "section": TRAVEL_SECTION[1], "linked_from": HOME}
+        assert documents[4].metadata["Path"] == "/drives/d/root:/Docs/extra.txt"
+        stats = toolkit.get_indexing_stats()
+        assert stats.site_pages_read == {"/sites/x/SitePages/Home.aspx", "/sites/x/SitePages/Travel.aspx"}
+        assert len(stats.documents_from_site_pages) == 2
+        assert stats.source_warnings == []
+
+    def test_a_document_the_navigation_links_has_that_section(self, menu):
+        menu_with_file = {"Nodes": [{"Title": "Forms", "SimpleUrl": f"{SITE}/Lib/a.txt"}]}
+        menu.return_value.iter_content.side_effect = lambda **kwargs: iter([json.dumps(menu_with_file).encode()])
+        backend = PagesBackend()
+        backend.linked[f"{SITE}/Lib/a.txt"] = drive_item("f1", "a.txt", f"{SITE}/Lib/a.txt")
+
+        assert sections(load(toolkit_for(backend)))["f1"] == ("Forms", "Forms")
+
+    def test_a_navigation_link_that_cannot_be_checked_warns_and_removes_nothing(self, menu):
+        menu_with_file = {"Nodes": [{"Title": "Forms", "SimpleUrl": f"{SITE}/Lib/broken.txt"}]}
+        menu.return_value.iter_content.side_effect = lambda **kwargs: iter([json.dumps(menu_with_file).encode()])
+        backend = PagesBackend()
+        backend.find_linked_file = MagicMock(side_effect=lambda url: backend.linked[url])
+        toolkit = toolkit_for(backend)
+
+        load(toolkit)
+
+        assert any("navigation" in w and "could not be checked" in w
+                   for w in toolkit.get_indexing_stats().source_warnings)
+        assert not toolkit._index_run.loader_attested
+
+    def test_the_extension_filters_apply_to_linked_files(self):
+        toolkit = toolkit_for(PagesBackend())
+
+        documents = load(toolkit, skip_extensions=["extra.*"])
+
+        assert "f3" not in sections(documents)
+        assert "extra.txt" in toolkit.get_indexing_stats().documents_skipped_filtered
+
+    def test_without_library_files_the_pages_and_their_files_are_loaded(self):
+        backend = PagesBackend()
+        toolkit = toolkit_for(backend)
+
+        documents = load(toolkit, limit_files=0)
+
+        assert sorted(sections(documents)) == ["f2", "f3", "p1", "p2"]
+        assert backend.calls == [] and not toolkit._index_run.loader_attested
+
+    def test_an_unreadable_navigation_warns_and_puts_every_item_in_the_fallback_section(self):
+        toolkit = toolkit_for(PagesBackend(), navigation=False)
+
+        documents = load(toolkit)
+
+        assert set(sections(documents).values()) == {OTHER} and len(documents) == 5
+        [warning] = toolkit.get_indexing_stats().source_warnings
+        assert "Read site navigation" in warning
+        assert toolkit._index_run.loader_attested
+
+    def test_an_unusable_start_stops_the_run_before_any_listing(self):
+        backend = PagesBackend()
+
+        with pytest.raises(ToolException) as refused:
+            load(toolkit_for(backend), site_pages_start="https://example.com/a.aspx")
+
+        assert refused.value.status_code == 400 and refused.value.body["error"]
+        assert backend.calls == [] and backend.page_requests == []
+
+    def test_a_page_gives_its_html_as_content(self):
+        toolkit = toolkit_for(PagesBackend())
+        page = load(toolkit)[2]
+
+        [extended] = list(toolkit._extend_data(iter([page])))
+
+        content = extended.metadata[IndexerKeywords.CONTENT_IN_BYTES.value].decode()
+        assert content.startswith("<h1>Home</h1>") and "Grüße" in content
+        assert extended.metadata[IndexerKeywords.CONTENT_FILE_NAME.value] == "p1.html"
+        assert (extended.metadata["title"], extended.metadata["Link"]) == ("Home", HOME)
+        assert toolkit._backend.content_reads == []
+
+    def test_a_page_without_content_is_a_failed_item(self):
+        toolkit = toolkit_for(PagesBackend())
+        page = load(toolkit)[2]
+        page.metadata["id"] = "gone"
+
+        [extended] = list(toolkit._extend_data(iter([page])))
+
+        assert IndexerKeywords.CONTENT_IN_BYTES.value not in extended.metadata
+        assert "gone" in toolkit._index_run.explicitly_failed_keys
+
+    def test_a_linked_file_is_read_by_its_drive_path(self):
+        toolkit = toolkit_for(PagesBackend())
+        linked = load(toolkit)[4]
+
+        list(toolkit._extend_data(iter([linked])))
+
+        assert toolkit._backend.content_reads == ["/drives/d/root:/Docs/extra.txt"]
+
+    @pytest.mark.parametrize("limit, attested", [(2, True), (1, False)])
+    def test_only_a_complete_walk_lets_the_run_remove_rows(self, limit, attested):
+        toolkit = toolkit_for(PagesBackend())
+
+        load(toolkit, site_pages_limit=limit)
+
+        assert toolkit._index_run.loader_attested is attested
+
+    def test_the_change_check_leaves_site_rows_out_and_reads_no_page(self, menu):
+        backend = PagesBackend()
+        toolkit = toolkit_for(backend)
+
+        listing = toolkit._list_source_items({"include_site_pages": True})
+
+        assert "Site pages are included in the index and are not checked" in listing.attest_blockers
+        assert listing.complete and listing.unchecked_note == "Site pages are not checked"
+        assert "Site pages" in listing.unchecked_reason
+        assert all(toolkit._is_unchecked_row({"metadata": {"source_type": kind}})
+                   for kind in ("site_page", "site_page_link", "onenote"))
+        assert not toolkit._is_unchecked_row({"metadata": {}})
+        assert backend.page_requests == [] and backend.token_requests == 0
+        menu.assert_not_called()
+
+    def test_a_backend_without_delegated_graph_access_warns_and_indexes_the_files(self, menu):
+        toolkit = toolkit_for(Backend([listed_file()]))
+
+        documents = load(toolkit)
+
+        assert [d.metadata["id"] for d in documents] == ["f1"] and "section_path" not in documents[0].metadata
+        assert toolkit.get_indexing_stats().source_warnings == [
+            "Include site pages needs delegated Microsoft Graph access"]
+        assert toolkit._index_run.loader_attested
+        menu.assert_not_called()
+
+
+class TestUnchangedItems:
+    @staticmethod
+    def unchanged(toolkit, document, **stored):
+        row = {**document.metadata, **stored}
+        return toolkit.compare_fn(document, {"metadata": {k: v for k, v in row.items() if v is not None}})
+
+    @pytest.mark.parametrize("stored, unchanged", [
+        ({}, True),
+        ({"section_path": "Old"}, False),
+        ({"section": "Old"}, False),
+        ({"linked_from": TRAVEL}, False),
+        ({"section_path": None, "section": None, "linked_from": None}, False),
+        ({"source_type": "site_page_link"}, False),
+    ])
+    def test_a_moved_file_is_indexed_again(self, stored, unchanged):
+        toolkit = toolkit_for(PagesBackend())
+        document = load(toolkit)[1]
+
+        assert self.unchanged(toolkit, document, **stored) is unchanged
+
+    @pytest.mark.parametrize("stored, unchanged", [
+        ({"section_path": "Old", "section": "Old"}, True),
+        ({"linked_from": TRAVEL}, False),
+        ({"section_path": None, "section": None}, False),
+    ])
+    def test_an_unreadable_navigation_keeps_the_stored_sections(self, stored, unchanged):
+        toolkit = toolkit_for(PagesBackend(), navigation=False)
+        document = load(toolkit)[1]
+
+        assert self.unchanged(toolkit, document, **stored) is unchanged
+
+    def test_with_the_option_off_stored_sections_are_not_compared(self):
+        toolkit = toolkit_for(PagesBackend())
+        load(toolkit)
+        document = load(toolkit, include_site_pages=False)[1]
+
+        assert self.unchanged(toolkit, document, section_path="Old", linked_from=HOME)
+
+
+class TestSettings:
+    def test_the_index_tool_offers_the_settings_with_their_bounds(self):
+        params = toolkit_for(PagesBackend())._index_tool_params()
+        names = ("include_site_pages", "site_pages_start", "site_pages_limit")
+        model = create_model("Params", **{name: params[name] for name in names})
+
+        assert model().model_dump() == {
+            "include_site_pages": False, "site_pages_start": None, "site_pages_limit": 500}
+        for limit in (0, 2001):
+            with pytest.raises(ValidationError):
+                model(site_pages_limit=limit)
+
+    @pytest.mark.parametrize("settings, expected", [({}, None), ({"read_site_navigation": True}, True)])
+    def test_the_credential_setting_reaches_the_toolkit(self, settings, expected):
+        toolkit = SharepointApiWrapper(site_url=SITE, token="t", scopes=["Sites.Read.All"], llm=None, **settings)
+
+        assert toolkit.read_site_navigation is expected
+
+
+class TestIndexRun:
+    @pytest.fixture
+    def world(self, monkeypatch):
+        backend = PagesBackend()
+        toolkit = toolkit_with(backend)
+        toolkit.read_site_navigation = True
+        store = FakeVectorStore()
+        for name, value in (("vectorstore", store), ("vector_adapter", StagedAdapter()), ("toolkit_id", None),
+                            ("max_docs_per_add", 100), ("embeddings", None), ("llm", None)):
+            object.__setattr__(toolkit, name, value)
+        monkeypatch.setattr(VectorStoreWrapperBase, "_ensure_vectorstore_initialized", lambda self: None)
+        monkeypatch.setattr(VectorStoreWrapperBase, "get_indexed_count",
+                            lambda self, name: len(self.vectorstore.data_rows()))
+        for name in ("_is_scheduled_run", "_log_tool_event", "_emit_index_event"):
+            monkeypatch.setattr(SharepointApiWrapper, name, lambda self, *a, **kw: False)
+        return toolkit, backend, store
+
+    def test_a_second_run_removes_a_page_that_is_gone_and_stores_a_new_section(self, world, menu):
+        toolkit, backend, store = world
+
+        def run():
+            toolkit.index_data(index_name=INDEX_NAME, include_site_pages=True)
+            return {row["metadata"]["id"]: row["metadata"] for row in store.data_rows()}
+
+        first = run()
+        assert sorted(first) == ["f1", "f2", "f3", "p1", "p2"]
+        assert (first["f3"]["section_path"], first["f3"]["source_type"]) == (TRAVEL_SECTION[0], "site_page_link")
+
+        backend.pages = {"Home.aspx": ("p1", [LISTED, EXTRA])}
+        second = run()
+
+        assert sorted(second) == ["f1", "f2", "f3", "p1"]
+        assert (second["f3"]["section_path"], second["f3"]["linked_from"]) == ("Other", HOME)
