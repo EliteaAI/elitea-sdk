@@ -42,6 +42,7 @@ setup:
         sharepoint_configuration:
           private: false
           elitea_title: ${SHAREPOINT_SECRET_NAME:sharepoint-teams}
+        site_url: ${SHAREPOINT_TENANT_URL:https://5clkvm.sharepoint.com}
         site_path: ${SHAREPOINT_TEAMS_SITE_PATH:teams/epam_3}
       toolkit_name: ${SHAREPOINT_TEAMS_TOOLKIT_NAME:sharepoint-teams-testing}
     save_to_env:

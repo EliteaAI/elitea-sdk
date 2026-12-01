@@ -44,6 +44,7 @@ setup:
         sharepoint_configuration:
           private: false
           elitea_title: ${SHAREPOINT_SECRET_NAME:sharepoint}
+        site_url: ${SHAREPOINT_SITE_URL:https://5clkvm.sharepoint.com/sites/ALITA}
         pgvector_configuration:
           private: false
           elitea_title: ${PGVECTOR_SECRET_NAME:elitea-pgvector}

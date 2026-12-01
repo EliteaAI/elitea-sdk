@@ -142,7 +142,7 @@ nodes:
                 {
                     "inline": {
                         "description": "Step 2: Enter credentials",
-                        "testData": "Username = testuser, Password = testpass123",
+                        "testData": "Login name testuser with the demo account",
                         "expectedResult": "Credentials are accepted"
                     }
                 }
