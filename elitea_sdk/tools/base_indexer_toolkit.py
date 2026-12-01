@@ -56,6 +56,7 @@ REPORT_VERSION = 1
 REPORT_ITEMS_SAMPLE_SIZE = 5
 REPORT_ERRORS_SAMPLE_SIZE = 5
 REPORT_ERROR_MAX_LENGTH = 500
+SOURCE_WARNINGS_LIMIT = 10
 ERROR_DOC_NAMES_SAMPLE_SIZE = 3
 ERROR_DOC_NAMES_MAX_LENGTH = REPORT_ERROR_MAX_LENGTH // 2
 
@@ -168,6 +169,18 @@ class IndexingStats:
     # documents were indexed, so these never enter total_skipped.
     documents_without_metadata: Set[str] = field(default_factory=set)
     documents_metadata_ambiguous: Set[str] = field(default_factory=set)
+
+    # What a source read besides the listed items (SharePoint site pages), and what it could not
+    # read. Informational like the two sets above: neither set enters total_skipped.
+    site_pages_read: Set[str] = field(default_factory=set)
+    documents_from_site_pages: Set[str] = field(default_factory=set)
+    source_warnings: List[str] = field(default_factory=list)
+
+    def add_source_warning(self, message: str) -> None:
+        """Keep one line for the report; repeats and lines over the cap are dropped."""
+        if (message and message not in self.source_warnings
+                and len(self.source_warnings) < SOURCE_WARNINGS_LIMIT):
+            self.source_warnings.append(message)
 
     # Dependent/child items that failed within successful parent documents
     # These are tracked separately since the parent document was still indexed
@@ -462,8 +475,8 @@ class IndexingStats:
                 )
             )
 
-        # Indexed, but without the source's own metadata: context for the indexed count,
-        # never counted again.
+        # Notes on the indexed items (missing source metadata, what site pages added):
+        # context for the indexed count, never counted again.
         for reason, label, attribute in _METADATA_NOTE_SPECS:
             items = sorted(getattr(self, attribute))
             if items:
@@ -509,6 +522,9 @@ class IndexingStats:
         }
         if source_info:
             report[SOURCE_INFO_KEY] = source_info
+        # a copy: the run appends its own notes to the report's list
+        if self.source_warnings:
+            report["warnings"] = list(self.source_warnings)
         return report
 
 
@@ -533,6 +549,8 @@ _METADATA_NOTE_SPECS: Tuple[Tuple[str, str, str], ...] = (
     ("no_metadata", "Indexed with no metadata", "documents_without_metadata"),
     ("ambiguous_metadata", "Indexed without metadata: several list items match the file name",
      "documents_metadata_ambiguous"),
+    ("site_pages_read", "Site pages read", "site_pages_read"),
+    ("found_through_site_pages", "Documents found through site pages", "documents_from_site_pages"),
 )
 
 _DEPENDENT_GROUP_SPECS: Tuple[Tuple[ReportKind, str, str, str, Optional[Tuple[str, str]]], ...] = (
