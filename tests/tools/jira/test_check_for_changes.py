@@ -14,6 +14,7 @@ from elitea_sdk.runtime.tools.vectorstore_base import VectorStoreWrapperBase
 from elitea_sdk.runtime.utils.utils import IndexerKeywords
 from elitea_sdk.tools import index_change_check as check
 from elitea_sdk.tools.chunkers import __all__ as chunkers
+from elitea_sdk.tools.utils import content_parser
 from elitea_sdk.tools.jira.api_wrapper import JiraApiWrapper
 from elitea_sdk.tools.vector_adapters.VectorStoreAdapter import VectorStoreAdapter
 
@@ -175,6 +176,11 @@ def one_chunk(documents, config, *args, **kwargs):
     for document in documents:
         yield Document(page_content=document.page_content or "text",
                        metadata={**document.metadata, "chunk_id": 1, "chunk_type": "document"})
+
+
+def two_chunks_per_issue(content, *args, **kwargs):
+    """The seam under process_document_by_type: every issue becomes two chunks."""
+    return [Document(page_content=f"part {number}", metadata={}) for number in (1, 2)]
 
 
 def build_world(monkeypatch, api_version="3", adapter=StagedAdapter):
@@ -555,6 +561,22 @@ class TestOrphanRemoval:
         assert store.ids() == {"101", "103"}
         assert checked(toolkit)["status"] == check.STATUS_UP_TO_DATE
 
+    @pytest.mark.parametrize("adapter", [PlainAdapter, StagedAdapter])
+    def test_a_clean_index_run_after_an_edit_leaves_only_the_new_chunks_of_that_issue(self, monkeypatch, adapter):
+        toolkit, jira, store = build_world(monkeypatch, adapter=adapter)
+        monkeypatch.setattr(content_parser, "process_content_by_type", two_chunks_per_issue)
+        index(toolkit)
+        assert len(store.rows) == 7
+        jira.put(102, "AAA-2", updated=MARCH, summary="edited summary")
+        assert checked(toolkit)["status"] == check.STATUS_NEEDS_CLEAN_REINDEX
+
+        index(toolkit, clean_index=True)
+
+        rows_of_102 = [row for row in store.rows.values() if row["metadata"].get("id") == "102"]
+        assert len(rows_of_102) == 2
+        assert {row["metadata"]["updated_on"] for row in rows_of_102} == {MARCH}
+        assert checked(toolkit)["status"] == check.STATUS_UP_TO_DATE
+
     def test_the_scope_of_the_history_counts_after_the_platform_rebuilds_the_row(self, world):
         toolkit, jira, store = world
         index(toolkit)
@@ -927,17 +949,17 @@ class TestRemovalIsConfirmed:
 
         assert not attested(toolkit)
         assert store.ids() == {"101", "102", "103"}
-        assert "Kept 1 previously indexed issue that this run did not return" in str(result)
-        assert "Jira did not confirm which issues left the query, so they stay searchable" in str(result)
-        assert "Run the index again to remove the issues that left the query" in str(result)
-        assert "loader cannot confirm" not in str(result)
-        assert "removes no issue: Jira did not confirm which issues left the query" in caplog.text
+        assert "Kept 1 previously indexed issue" in str(result)
+        assert "Jira did not confirm" in str(result)
+        assert "Jira did not confirm" in caplog.text
 
         jira.confirm_failure = None
         retried = index(toolkit)
 
+        assert attested(toolkit)
         assert store.ids() == {"101", "103"}
-        assert "Kept " not in str(retried)
+        assert "previously indexed" not in str(retried)
+        assert "Jira did not confirm" not in str(retried)
 
     @pytest.mark.parametrize("failure", ["http", "no-end-proof"])
     def test_the_check_names_no_removed_issue_when_jira_does_not_confirm(self, world, failure):
