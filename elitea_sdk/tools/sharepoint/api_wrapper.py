@@ -1428,13 +1428,11 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             reason = f"{note}, so changes there are not reported."
             if not kwargs.get('include_onenote'):
                 reason += " OneNote pages left in the index can be deleted by the next complete full run."
-        elif kwargs.get('include_onenote'):
-            note = "OneNote pages are not checked"
-            reason = f"{note}, so changes there are not reported."
         else:
-            # The saved settings do not tell which of the two sources left the unchecked rows
-            note = "OneNote pages or site pages are not checked"
-            reason = ("OneNote pages or site pages are in the index but are now off, so the next complete "
+            note = "OneNote pages are not checked"
+            reason = (f"{note}, so changes there are not reported."
+                      if kwargs.get('include_onenote') else
+                      "OneNote pages are in the index but OneNote is now off, so the next complete "
                       "full run can delete them.")
         return index_change_check.SourceListing(
             items=items, complete=not gaps, gaps=gaps, id_family=type(self._backend).__name__,

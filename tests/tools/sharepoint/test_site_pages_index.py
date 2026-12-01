@@ -256,16 +256,20 @@ class TestOptionOn:
         menu.assert_not_called()
 
     @pytest.mark.parametrize("settings, note, reason", [
-        ({}, "OneNote pages or site pages are not checked", "are now off"),
-        ({"include_onenote": True}, "OneNote pages are not checked", "changes there are not reported"),
-        ({"include_site_pages": True}, "Site pages are not checked", "OneNote pages left in the index"),
+        ({}, "OneNote pages are not checked",
+         "OneNote pages are in the index but OneNote is now off, so the next complete full run can delete them."),
+        ({"include_onenote": True}, "OneNote pages are not checked",
+         "OneNote pages are not checked, so changes there are not reported."),
+        ({"include_site_pages": True}, "Site pages are not checked",
+         "Site pages are not checked, so changes there are not reported. OneNote pages left in the index "
+         "can be deleted by the next complete full run."),
         ({"include_site_pages": True, "include_onenote": True}, "OneNote pages and site pages are not checked",
-         "changes there are not reported"),
+         "OneNote pages and site pages are not checked, so changes there are not reported."),
     ])
     def test_the_change_check_names_the_sources_it_leaves_out(self, settings, note, reason):
-        listing = toolkit_for(PagesBackend())._list_source_items(settings)
+        listing = toolkit_for(PagesBackend(), navigation=None)._list_source_items(settings)
 
-        assert listing.unchecked_note == note and reason in listing.unchecked_reason
+        assert (listing.unchecked_note, listing.unchecked_reason) == (note, reason)
 
     def test_a_backend_without_delegated_graph_access_warns_and_indexes_the_files(self, menu):
         toolkit = toolkit_for(Backend([listed_file()]))
