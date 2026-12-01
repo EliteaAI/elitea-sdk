@@ -2301,7 +2301,8 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
             if parent in seen_keys:
                 continue
             for key in dependents:
-                # A comment id can equal an issue id; one entry then holds the rows of both.
+                # An older index stores a comment under its bare id, which can equal an issue id;
+                # one entry then holds the rows of both.
                 if key not in seen_keys:
                     orphan_ids.extend(str(row_id) for row_id in indexed_data[key]['all_chunks'])
         return orphan_ids, orphan_issue_count
@@ -2417,10 +2418,11 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
 
     def _dependents_diverged(self, document: Document, idx_data) -> bool:
         # Jira mixes two dep types in dependent_docs: attachments (attach_*) and
-        # comments (raw id). Comments track the parent issue's updated timestamp
-        # (a new comment bumps issue.fields.updated), so parent updated_on already
-        # covers them. Attachments do not bump updated_on on every Jira instance,
-        # so diff those specifically against the attach_* subset of the stored set.
+        # comments (comment_*, or the bare id in an older index). Comments track the
+        # parent issue's updated timestamp (a new comment bumps issue.fields.updated),
+        # so parent updated_on already covers them. Attachments do not bump updated_on
+        # on every Jira instance, so diff those specifically against the attach_*
+        # subset of the stored set.
         # Reads the pre-populated `_attachments_data` (set in _process_issue_for_indexing
         # from the JQL batch that already requested the 'attachment' field) — no extra
         # REST call.
@@ -2498,7 +2500,9 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                                    metadata={
                                        IndexerKeywords.CONTENT_IN_BYTES.value: comment.get('processed_content').encode('utf-8'),
                                        IndexerKeywords.CONTENT_FILE_NAME.value: "comment.md",
-                                       'id': comment.get('id'),
+                                       # Stored rows share one id space, and Jira can give a comment
+                                       # the same number as an issue.
+                                       'id': f"comment_{comment.get('id')}",
                                        'issue_key': issue_key,
                                        'source': f"{self.base_url.rstrip('/')}/browse/{issue_key}",
                                        'created': comment.get('created'),

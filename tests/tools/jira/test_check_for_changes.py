@@ -486,6 +486,24 @@ def with_dependents(monkeypatch, adapter=StagedAdapter):
     return toolkit, jira, store
 
 
+def with_comment_numbered_like_an_issue(monkeypatch, adapter=StagedAdapter):
+    """AAA-2 holds the only comment, and its Jira comment id is the issue id of AAA-3."""
+    toolkit, jira, store = build_world(monkeypatch, adapter=adapter)
+    monkeypatch.setattr(JiraApiWrapper, "get_processed_comments_list_with_image_description",
+                        lambda self, client, key, **kw: [{"id": "103", "processed_content": "a comment"}]
+                        if key == "AAA-2" else [])
+    return toolkit, jira, store
+
+
+def strip_comment_id_prefix(store):
+    """An index in which a comment row is stored under the bare comment id."""
+    for row in store.rows.values():
+        metadata = row["metadata"]
+        for name in ("id", IndexerKeywords.DEPENDENT_DOCS.value):
+            if name in metadata:
+                metadata[name] = metadata[name].replace("comment_", "")
+
+
 def stored_entry(row_ids, parent=-1):
     return {"metadata": {}, "all_chunks": row_ids, IndexerKeywords.PARENT.value: parent,
             IndexerKeywords.DEPENDENT_DOCS.value: []}
@@ -669,7 +687,7 @@ class TestOrphanRemoval:
 
         index(toolkit, include_comments=True, include_attachments=True, clean_index=clean_index)
 
-        assert store.ids() == before - {"102", "attach_9102", "c-AAA-2"}
+        assert store.ids() == before - {"102", "attach_9102", "comment_c-AAA-2"}
         assert checked(toolkit)["status"] == check.STATUS_UP_TO_DATE
 
     @pytest.mark.parametrize("clean_index", [False, True], ids=["full", "clean-index"])
@@ -693,20 +711,47 @@ class TestOrphanRemoval:
 
         index(toolkit)
 
-        assert store.ids() == before - {"102", "attach_9102", "c-AAA-2"}
+        assert store.ids() == before - {"102", "attach_9102", "comment_c-AAA-2"}
 
-    def test_a_comment_key_that_is_also_a_live_issue_id_keeps_the_live_issue(self, monkeypatch):
-        toolkit, jira, store = build_world(monkeypatch)
-        monkeypatch.setattr(JiraApiWrapper, "get_processed_comments_list_with_image_description",
-                            lambda self, client, key, **kw: [{"id": "103", "processed_content": "a comment"}]
-                            if key == "AAA-2" else [])
+    def test_a_comment_numbered_like_an_issue_does_not_hide_that_issue_from_the_check(self, monkeypatch):
+        toolkit, jira, _ = with_comment_numbered_like_an_issue(monkeypatch)
         index(toolkit, include_comments=True)
-        del jira.issues["102"]
+        unchanged = checked(toolkit)
+        jira.put(103, "AAA-3", updated=MARCH)
+
+        edited = checked(toolkit)
+
+        assert unchanged["status"] == check.STATUS_UP_TO_DATE
+        assert unchanged["counts"]["unchanged"] == 3
+        assert edited["counts"]["changed"] == 1
+        assert edited["counts"]["added"] == 0
+
+    @pytest.mark.parametrize("left, remaining", [("102", {"101", "103"}),
+                                                 ("103", {"101", "102", "comment_103"})],
+                             ids=["the-commented-issue-leaves", "the-issue-with-that-number-leaves"])
+    def test_a_comment_numbered_like_an_issue_goes_only_with_its_own_issue(self, monkeypatch, left, remaining):
+        toolkit, jira, store = with_comment_numbered_like_an_issue(monkeypatch)
+        index(toolkit, include_comments=True)
+        del jira.issues[left]
+        report = checked(toolkit)
 
         index(toolkit, include_comments=True)
 
+        assert report["counts"]["removed"] == 1
+        assert report["counts"]["added"] == 0
         assert attested(toolkit)
-        assert any(row["metadata"].get("issue_key") == "AAA-3" for row in store.rows.values())
+        assert store.ids() == remaining
+
+    @pytest.mark.parametrize("adapter", [PlainAdapter, StagedAdapter])
+    def test_one_clean_index_run_replaces_comment_rows_that_have_a_bare_id(self, monkeypatch, adapter):
+        toolkit, _, store = with_comment_numbered_like_an_issue(monkeypatch, adapter)
+        index(toolkit, include_comments=True)
+        strip_comment_id_prefix(store)
+
+        index(toolkit, include_comments=True, clean_index=True)
+
+        assert store.ids() == {"101", "102", "103", "comment_103"}
+        assert checked(toolkit)["status"] == check.STATUS_UP_TO_DATE
 
     def test_every_chunk_of_a_dependent_goes_with_its_issue_and_the_count_stays_in_issues(self):
         toolkit = JiraApiWrapper.model_construct()
@@ -718,9 +763,11 @@ class TestOrphanRemoval:
             "attach_9": stored_entry(["gone-attachment"], parent="102"),
             "c-3": stored_entry(["left-behind"], parent="999"),
             "c-4": stored_entry(["no-parent-id"], parent=None),
+            # A bare comment id equal to a live issue id: the entry holds the rows of both.
+            "103": stored_entry(["comment-of-gone-issue", "live-issue"], parent="102"),
         }
 
-        row_ids, issues = toolkit._collect_orphan_candidates(indexed, seen_keys={"101"})
+        row_ids, issues = toolkit._collect_orphan_candidates(indexed, seen_keys={"101", "103"})
 
         assert sorted(row_ids) == ["gone", "gone-attachment", "gone-comment-1", "gone-comment-2", "left-behind"]
         assert issues == 1
