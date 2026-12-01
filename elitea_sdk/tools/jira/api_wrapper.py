@@ -2311,7 +2311,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
         Base loader for Jira issues, used to load issues as documents.
         Uses the existing Jira client instance to fetch and process issues.
         After the last issue it reports completion when `_run_may_remove_orphans` allows it.
-        It logs a listing gap or a failed issue, and the run result names each failed issue.
+        It logs a listing gap or a failed issue. The run result counts failed issues and names a sample.
         """
         client = self._get_client()
 
