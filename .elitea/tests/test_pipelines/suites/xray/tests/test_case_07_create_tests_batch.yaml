@@ -75,7 +75,7 @@ nodes:
               }},
               {{
                 action: "Enter valid credentials",
-                data: "user: test@example.com, pass: ******",
+                data: "user: test-user, pass: ******",
                 result: "Credentials are accepted"
               }},
               {{
