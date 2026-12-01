@@ -3,10 +3,12 @@ from io import BytesIO
 import logging
 import re
 import requests
+import time
 import traceback
+from datetime import datetime, timezone
 from json import JSONDecodeError
 from traceback import format_exc
-from typing import List, Optional, Any, Dict, Generator, Literal
+from typing import List, Optional, Any, Callable, Dict, Generator, Literal
 import os
 
 from atlassian import Jira
@@ -15,6 +17,7 @@ from langchain_core.tools import ToolException
 from pydantic import Field, PrivateAttr, model_validator, create_model, SecretStr
 from requests.exceptions import HTTPError
 
+from .. import index_change_check
 from ..exceptions import ToolkitConfigurationError
 from ..llm.img_utils import ImageDescriptionCache
 from ...runtime.langchain.document_loaders.utils import perform_llm_prediction_for_image_bytes
@@ -29,6 +32,67 @@ from ..utils.tool_groups import tool_group, with_tool_groups
 from ..utils.source_info import encode_ref, join_location, web_base, web_host, web_url
 
 logger = logging.getLogger(__name__)
+
+# The index run, the listing of the change check and the run scope share these values,
+# so a check reads the same issues as the run it is compared with.
+_ALL_ISSUES_JQL = 'created >= "1970-01-01" ORDER BY updated DESC'
+_DEFAULT_MAX_TOTAL_ISSUES = 1000
+# Seconds to wait before each repeat of a result page that Jira refused for the request rate.
+_RATE_LIMIT_WAITS = (2, 4, 8)
+
+
+def _max_total_issues(configuration: Dict[str, Any]) -> Optional[int]:
+    """The issue cap of an index configuration: the default when missing, no cap when saved as null."""
+    return configuration.get('max_total_issues', _DEFAULT_MAX_TOTAL_ISSUES)
+
+
+def _issue_marker(updated: Any) -> str:
+    """The change marker of an issue: its update time in UTC, or the value as text when it is not a time.
+
+    Two answers can write one instant with different offsets, so comparing the text alone
+    would report an issue that did not change.
+    """
+    value = str(updated or "")
+    try:
+        try:
+            moment = datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%f%z")
+        except ValueError:
+            moment = datetime.fromisoformat(value)
+        return moment.astimezone(timezone.utc).isoformat()
+    except (ValueError, OverflowError):
+        return value
+
+
+def _listed_issue(issue: Dict[str, Any]) -> index_change_check.ListedItem:
+    """One issue of a search answer. No path on either side, so the report names it by its key."""
+    return index_change_check.ListedItem(
+        key=str(issue['id']), name=str(issue.get('key') or ''), path='',
+        marker=_issue_marker((issue.get('fields') or {}).get('updated')))
+
+
+def _without_order(jql: str) -> str:
+    """The query without its ORDER BY part, which cannot stand inside parentheses."""
+    # Quoted text is matched first, so the words inside a value stay.
+    for match in re.finditer(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|(\border\s+by\b)', jql, re.IGNORECASE):
+        if match.group(1):
+            return jql[:match.start()].strip()
+    return jql.strip()
+
+
+def _get_result_page(client: Jira, url: str, params: Dict[str, Any]) -> Any:
+    """One JQL result page, asked for again after a 429 answer.
+
+    The client already waits and repeats when the answer names a Retry-After time. These
+    repeats cover an answer without that header. The last 429 reaches the caller.
+    """
+    for wait in _RATE_LIMIT_WAITS:
+        try:
+            return client.get(url, params=params)
+        except HTTPError as e:
+            if getattr(e.response, "status_code", None) != 429:
+                raise
+            time.sleep(wait)
+    return client.get(url, params=params)
 
 
 class JiraClient(Jira):
@@ -2194,10 +2258,175 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
         issue_key = metadata.get('issue_key')
         return web_url(web_base(self.base_url), "browse", encode_ref(issue_key)) if issue_key else None
 
+    # A full run that read every issue of its query may remove the issues that left it.
+    loader_attests_completion = True
+
+    def _indexed_item(self, key: str, entry: Dict[str, Any],
+                      listing: index_change_check.SourceListing) -> index_change_check.ListedItem:
+        metadata = entry.get('metadata') or {}
+        # No path on either side, so the report names an issue by its key.
+        return index_change_check.ListedItem(
+            key=key, name=str(metadata.get('issue_key') or ''), path='', marker=self._stored_marker(metadata))
+
+    def _stored_marker(self, metadata: Dict[str, Any]) -> str:
+        return _issue_marker(metadata.get('updated_on'))
+
+    def _run_scope_keys(self, index_configuration: Dict[str, Any]) -> Dict[str, Any]:
+        return {'jql': str(index_configuration.get('jql') or '').strip() or None,
+                'max_total_issues': _max_total_issues(index_configuration)}
+
+    def _is_base_row(self, doc_key: str, entry: Dict[str, Any], dependent_keys: set) -> bool:
+        """True for a row that stands for a source item. An entry that shows an issue row does,
+        also when an older index lists its number as the bare comment id of another issue.
+        """
+        if (entry.get('metadata') or {}).get('type') == 'jira_issue':
+            dependent_keys = set()
+        return super()._is_base_row(doc_key, entry, dependent_keys)
+
+    def _issues_still_matching(self, jql: Optional[str],
+                               issue_ids: set) -> Optional[List[index_change_check.ListedItem]]:
+        """The issues among `issue_ids` that match the saved query now, or None when Jira does not
+        confirm it. A walk over the result pages can skip an issue that is edited during the walk
+        and still reach the last page, so a missing issue alone is no proof that it left the query.
+        """
+        ids = sorted(issue_id for issue_id in issue_ids if issue_id.isdecimal())
+        if not ids:
+            return []
+        client = self._get_client()
+        saved = _without_order(jql or _ALL_ISSUES_JQL)
+        # Server and Data Center can reject a query that names a deleted id while validation is on.
+        validate_query = None if self.api_version == '3' else 'false'
+        found: List[index_change_check.ListedItem] = []
+        gaps: List[str] = []
+        try:
+            # 100 ids fit one result page.
+            for start in range(0, len(ids), 100):
+                query = f"id in ({','.join(ids[start:start + 100])})"
+                if saved:
+                    query += f" AND ({saved})"
+                for batch in self._jql_get_tickets(client, query, fields='updated', validate_query=validate_query,
+                                                   on_listing_gap=gaps.append):
+                    found.extend(_listed_issue(issue) for issue in batch)
+        except (requests.RequestException, ValueError, KeyError):
+            return None
+        return None if gaps else found
+
+    def _add_scope_blocker(self, listing: index_change_check.SourceListing, configuration: Dict[str, Any],
+                           metadata: Dict[str, Any]):
+        """Add the scope blocker, then confirm the indexed issues that a complete listing lacks.
+
+        This is the one step of the check that gets both the listing and the index name before
+        the two are compared. An issue that still matches joins the listing. Without an answer
+        the listing is incomplete, so the report names no removed issue.
+        """
+        super()._add_scope_blocker(listing, configuration, metadata)
+        if not listing.complete:
+            return
+        indexed_data = self._get_indexed_data(metadata.get('collection'))
+        dependent_keys = self._dependent_keys(indexed_data)
+        listed = {item.key for item in listing.items}
+        unlisted = {key for key, entry in indexed_data.items()
+                    if key not in listed and self._is_base_row(key, entry, dependent_keys)}
+        matching = self._issues_still_matching(configuration.get('jql'), unlisted)
+        if matching is None:
+            listing.complete = False
+            listing.gaps.append("Jira did not confirm which unlisted issues left the query")
+        else:
+            listing.items.extend(matching)
+
+    def _list_source_items(self, index_configuration: Dict[str, Any]) -> index_change_check.SourceListing:
+        """The issues of the saved JQL query, read with their update time only."""
+        client = self._get_client()
+        items: List[index_change_check.ListedItem] = []
+        gaps: List[str] = []
+        try:
+            for batch in self._jql_get_tickets(
+                    client, index_configuration.get('jql') or _ALL_ISSUES_JQL, fields='updated',
+                    limit=_max_total_issues(index_configuration), on_listing_gap=gaps.append):
+                items.extend(_listed_issue(issue) for issue in batch)
+        except (requests.RequestException, ValueError, KeyError) as e:
+            if getattr(getattr(e, 'response', None), 'status_code', None) != 429:
+                raise ToolException(f"Unable to list Jira issues: {e}") from e
+            # The issues read so far stay in the report, which then says it is incomplete.
+            gaps.append(f"Jira answered 429 (rate limit) after {len(_RATE_LIMIT_WAITS)} retries")
+        return index_change_check.SourceListing(
+            items=items, complete=not gaps, gaps=gaps, id_family="jira issue id", attest_blockers=list(gaps))
+
+    def _run_may_remove_orphans(self, gaps: List[str], listed: int, failed: int) -> bool:
+        """True when this run read every issue of its query, so the clean-up may remove the other issues."""
+        run = getattr(self, '_index_run', None)
+        if run is None or gaps or failed:
+            return False
+        if listed == 0 and self._has_previous_index_run():
+            # An empty result can come from a lost permission, so the run keeps the rows.
+            return False
+        return not run.meta_existed or run.run_scope == run.last_run_scope
+
+    def _collect_orphan_candidates(self, indexed_data: Dict[str, Dict[str, Any]],
+                                   seen_keys: set) -> tuple:
+        """The rows an attested run removes for the issues that left its query: the issue rows, and
+        the comment and attachment rows of those issues. The count is the number of issues.
+
+        An attested run first asks Jira which unseen issues still match, and keeps their rows.
+        When Jira does not confirm them, the run is no longer attested: it removes none of the
+        candidate rows, and the run result warns about the kept issues.
+        """
+        run = getattr(self, '_index_run', None)
+        dependents_by_parent = self._dependents_by_parent(indexed_data)
+        alive = set(seen_keys)
+        if run is not None and run.loader_attested:
+            dependent_keys = self._dependent_keys(indexed_data)
+            issue_ids = {key for key, entry in indexed_data.items()
+                         if self._is_base_row(key, entry, dependent_keys)} | set(dependents_by_parent)
+            matching = self._issues_still_matching((run.run_scope or {}).get('jql'), issue_ids - alive)
+            if matching is None:
+                logger.warning("Jira index run removes no issue: Jira did not confirm which issues left the query")
+                run.loader_attested = False
+            else:
+                alive.update(item.key for item in matching)
+        kept = set(alive)
+        if run is not None:
+            # An older index stores a comment under its bare id, which can equal an issue id; one
+            # entry then holds both rows. A Clean index writes the comment again only for an issue
+            # it read, so the entry stays while another issue that lists it is alive.
+            for holder in (alive - seen_keys if run.clean_index else alive):
+                dependents = (indexed_data.get(holder) or {}).get(IndexerKeywords.DEPENDENT_DOCS.value) or []
+                kept.update(str(dependent) for dependent in dependents)
+        orphan_ids, orphan_issue_count = super()._collect_orphan_candidates(indexed_data, kept)
+        # The base list leaves out rows with a parent, so they would stay searchable after
+        # their issue is gone, and the change check does not look at them.
+        for parent, dependents in dependents_by_parent.items():
+            if parent in alive:
+                continue
+            for key in dependents:
+                if key not in kept:
+                    orphan_ids.extend(str(row_id) for row_id in indexed_data[key]['all_chunks'])
+        return orphan_ids, orphan_issue_count
+
+    def _append_retained_orphan_warning(self, report: Dict[str, Any]):
+        """Warn about the kept issues in Jira terms.
+
+        The Jira loader does attest completion, so the base text ("the loader cannot confirm
+        source deletions") would be wrong here. The run keeps rows when Jira did not confirm
+        which issues left the query, and a later run can remove them.
+        """
+        run = getattr(self, '_index_run', None)
+        if run is None or not run.orphan_candidate_ids or run.loader_attested:
+            return
+        count = run.orphan_candidate_doc_count
+        noun = self.index_item_labels[0] if count == 1 else self.index_item_labels[1]
+        report.setdefault("warnings", []).append(
+            f"Kept {count} previously indexed {noun} that this run did not return: "
+            "Jira did not confirm which issues left the query, so they stay searchable. "
+            "Run the index again to remove the issues that left the query."
+        )
+
     def _base_loader(self, **kwargs) -> Generator[Document, None, None]:
         """
         Base loader for Jira issues, used to load issues as documents.
         Uses the existing Jira client instance to fetch and process issues.
+        After the last issue it reports completion when `_run_may_remove_orphans` allows it.
+        It logs a listing gap or a failed issue. The run result counts failed issues and names a sample.
         """
         client = self._get_client()
 
@@ -2207,7 +2436,10 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                                   url=web_base(self.base_url))
         fields_to_extract = kwargs.get('fields_to_extract')
         fields_to_index = kwargs.get('fields_to_index')
-        max_total_issues = kwargs.get('max_total_issues', 1000)
+        max_total_issues = _max_total_issues(kwargs)
+        gaps: List[str] = []
+        listed = 0
+        failed = 0
 
         # set values for skipped attachment extension
         self._skipped_attachment_extensions = kwargs.get('skip_attachment_extensions', [])
@@ -2230,7 +2462,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
 
             # Use provided JQL query or default to all issues
             if not jql:
-                jql_query = "created >= \"1970-01-01\" ORDER BY updated DESC"  # Default to get all issues ordered by update time
+                jql_query = _ALL_ISSUES_JQL
             else:
                 jql_query = jql
 
@@ -2242,11 +2474,13 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                 client,
                 jql_query,
                 fields=final_fields,
-                limit=max_total_issues
+                limit=max_total_issues,
+                on_listing_gap=gaps.append
             )
 
             # Process each batch of issues
             for issues_batch in issue_generator:
+                listed += len(issues_batch)
                 for issue in issues_batch:
                     try:
                         issue_doc = self._process_issue_for_indexing(
@@ -2255,7 +2489,11 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                         )
                         if issue_doc:
                             yield issue_doc
+                        else:
+                            failed += 1
+                            self._track_skipped_document(issue.get('key', 'unknown'), reason="error")
                     except Exception as e:
+                        failed += 1
                         issue_key = issue.get('key', 'unknown')
                         logger.error(f"Failed to process issue {issue_key}: {str(e)}")
                         self._track_skipped_document(issue_key, reason="error")
@@ -2263,6 +2501,14 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
         except Exception as e:
             logger.error(f"Error loading Jira issues: {str(e)}")
             raise ToolException(f"Unable to load Jira issues: {str(e)}")
+
+        # A gap text can hold a configured value, so the log lines are fixed.
+        if gaps:
+            logger.warning("Jira index run cannot remove unseen issues: the listing is incomplete")
+        if failed:
+            logger.warning("Jira index run cannot remove unseen issues: some issues failed to process")
+        if self._run_may_remove_orphans(gaps, listed, failed):
+            self._attest_loader_completion()
 
     def _extend_data(self, documents: Generator[Document, None, None]):
         image_pattern = r'!([^!|]+)(?:\|[^!]*)?!'
@@ -2286,10 +2532,11 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
 
     def _dependents_diverged(self, document: Document, idx_data) -> bool:
         # Jira mixes two dep types in dependent_docs: attachments (attach_*) and
-        # comments (raw id). Comments track the parent issue's updated timestamp
-        # (a new comment bumps issue.fields.updated), so parent updated_on already
-        # covers them. Attachments do not bump updated_on on every Jira instance,
-        # so diff those specifically against the attach_* subset of the stored set.
+        # comments (comment_*, or the bare id in an older index). Comments track the
+        # parent issue's updated timestamp (a new comment bumps issue.fields.updated),
+        # so parent updated_on already covers them. Attachments do not bump updated_on
+        # on every Jira instance, so diff those specifically against the attach_*
+        # subset of the stored set.
         # Reads the pre-populated `_attachments_data` (set in _process_issue_for_indexing
         # from the JQL batch that already requested the 'attachment' field) — no extra
         # REST call.
@@ -2367,7 +2614,9 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                                    metadata={
                                        IndexerKeywords.CONTENT_IN_BYTES.value: comment.get('processed_content').encode('utf-8'),
                                        IndexerKeywords.CONTENT_FILE_NAME.value: "comment.md",
-                                       'id': comment.get('id'),
+                                       # Stored rows share one id space, and Jira can give a comment
+                                       # the same number as an issue.
+                                       'id': f"comment_{comment.get('id')}",
                                        'issue_key': issue_key,
                                        'source': f"{self.base_url.rstrip('/')}/browse/{issue_key}",
                                        'created': comment.get('created'),
@@ -2376,7 +2625,8 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                                        'type': 'comment',
                                    })
 
-    def _jql_get_tickets(self, client: Jira, jql, fields="*all", start=0, limit=None, expand=None, validate_query=None):
+    def _jql_get_tickets(self, client: Jira, jql, fields="*all", start=0, limit=None, expand=None, validate_query=None,
+                         on_listing_gap: Optional[Callable[[str], None]] = None):
         """
         Generator that yields batches of Jira issues based on JQL query.
 
@@ -2384,6 +2634,10 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
         until either `limit` issues have been yielded or no more issues are available.
         Uses `nextPageToken` pagination for the v3 `search/jql` endpoint and `startAt`
         pagination for the legacy v2 `search` endpoint.
+
+        `on_listing_gap` is called once, after the last batch, with the reason when the pages
+        do not prove that they hold every issue of the query. It is not called when a request
+        raises.
         """
         from atlassian.errors import ApiError
 
@@ -2411,6 +2665,11 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
         fetched = 0
         next_page_token: Optional[str] = None
         current_start = int(start)
+        response: Any = None
+        issue_ids = set()
+        totals = set()
+        repeated = False
+        cut = False
 
         while True:
             if use_token_pagination:
@@ -2422,13 +2681,17 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                 params["startAt"] = current_start
 
             try:
-                response = client.get(url, params=params)
+                response = _get_result_page(client, url, params)
                 if not response:
                     break
             except ApiError as e:
                 error_message = f"Jira API error: {str(e)}"
                 raise ValueError(f"Failed to fetch issues from Jira: {error_message}")
 
+            if not isinstance(response, dict):
+                raise ValueError("Failed to fetch issues from Jira: the answer is not a JSON object")
+            if not use_token_pagination:
+                totals.add(response.get("total"))
             issues = response.get("issues") or []
             if not issues:
                 break
@@ -2436,6 +2699,12 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
             # Honor the total `limit` even if Jira returned more on the final page
             if limit is not None and fetched + len(issues) > limit:
                 issues = issues[: limit - fetched]
+                cut = True
+
+            for issue_id in (issue.get("id") for issue in issues):
+                if issue_id is not None:
+                    repeated = repeated or issue_id in issue_ids
+                    issue_ids.add(issue_id)
 
             yield issues
             fetched += len(issues)
@@ -2452,6 +2721,34 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                 # No more pages: server returned fewer than the page we asked for
                 if len(issues) < page_size:
                     break
+
+        if on_listing_gap is None:
+            return
+        reason = self._listing_gap(response, use_token_pagination, repeated, totals, len(issue_ids))
+        # A result that reaches the limit is whole only when the same answer proves the end.
+        if limit is not None and fetched >= limit and (cut or reason):
+            reason = f"the limit of {limit} issues (max_total_issues) was reached"
+        if reason:
+            on_listing_gap(reason)
+
+    @staticmethod
+    def _listing_gap(last_answer: Any, use_token_pagination: bool, repeated: bool, totals: set,
+                     distinct: int) -> Optional[str]:
+        """Why the result pages do not prove that they hold every issue, or None when they do."""
+        if not last_answer:
+            return "Jira gave no answer for a result page"
+        if repeated:
+            return "Jira returned the same issue on two result pages"
+        if use_token_pagination:
+            return None if last_answer.get("isLast") is True else "the Jira search stopped without a last-page mark"
+        if None in totals:
+            return "a Jira answer does not give the total number of issues"
+        if len(totals) > 1:
+            return "the total number of issues changed while the pages were read"
+        total = next(iter(totals))
+        # lean: an issue that leaves a read page while another joins a later page keeps the total,
+        # so one skipped issue goes unseen; upgrade this end check if that shows in practice.
+        return None if distinct == total else f"Jira returned {distinct} of {total} issues"
 
     def _process_issue_for_indexing(self, issue: dict, fields_to_index=None) -> Document:
         """
@@ -2530,7 +2827,8 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
             'process_images': (Optional[bool], Field(
                 description="Whether to use a vision LLM to describe images referenced in issue descriptions and comments. Requires an LLM that supports vision. Default is False — image markup stays as-is in indexed text. Enable only when image descriptions are essential and the per-image LLM cost is acceptable.",
                 default=False)),
-            'max_total_issues': (Optional[int], Field(description="Maximum number of issues to index", default=1000)),
+            'max_total_issues': (Optional[int], Field(description="Maximum number of issues to index",
+                                                      default=_DEFAULT_MAX_TOTAL_ISSUES)),
             'skip_attachment_extensions': (Optional[List[str]], Field(
                 description='List of file extensions to skip when processing attachments: i.e. [".png", ".jpg"]',
                 default=[])),

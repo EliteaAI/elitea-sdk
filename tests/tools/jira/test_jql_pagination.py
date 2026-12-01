@@ -8,9 +8,15 @@ Regression coverage for the bug where indexing capped at 100 issues regardless o
   3. The v3 `/search/jql` endpoint requires `nextPageToken` pagination, not `startAt`.
 """
 import copy
+import json
+import time
 from unittest.mock import Mock
 
 import pytest
+import requests
+from atlassian import Jira
+from atlassian.errors import ApiError
+from requests.exceptions import HTTPError
 
 from elitea_sdk.tools.jira.api_wrapper import JiraApiWrapper
 
@@ -39,16 +45,22 @@ class _FakeClient:
         raise NotImplementedError
 
 
+def _page(first: int, end: int, **marks) -> dict:
+    return {"issues": [{"id": str(i), "key": f"PROJ-{i}"} for i in range(first, end)], **marks}
+
+
 class _FakeV2Client(_FakeClient):
-    def __init__(self, total_issues: int):
+    def __init__(self, total_issues: int, with_total: bool = False):
         super().__init__("https://jira.example/rest/api/2/search")
         self._total = total_issues
+        self._with_total = with_total
 
     def _respond(self, params: dict):
         start = int(params.get("startAt", 0))
         page_size = int(params.get("maxResults", PAGE_SIZE))
         end = min(start + page_size, self._total)
-        return {"issues": [{"key": f"PROJ-{i}"} for i in range(start, end)]}
+        marks = {"total": self._total} if self._with_total else {}
+        return _page(start, end, **marks)
 
 
 class _FakeV3Client(_FakeClient):
@@ -62,10 +74,7 @@ class _FakeV3Client(_FakeClient):
         start = int(token) if token else 0
         end = min(start + page_size, self._total)
         is_last = end >= self._total
-        response = {
-            "issues": [{"key": f"PROJ-{i}"} for i in range(start, end)],
-            "isLast": is_last,
-        }
+        response = _page(start, end, isLast=is_last)
         if not is_last:
             response["nextPageToken"] = str(end)
         return response
@@ -252,3 +261,173 @@ class TestJqlPaginationV3:
         issues = [issue for batch in batches for issue in batch]
 
         assert len(issues) == 150
+
+
+class _ScriptedClient(_FakeClient):
+    """Answers each call with the next scripted answer; an exception is raised instead."""
+
+    def __init__(self, *answers):
+        super().__init__("https://jira.example/search")
+        self._answers = list(answers)
+
+    def _respond(self, params: dict):
+        answer = self._answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def _search(api_version: str, client, limit: int = 1000):
+    """The gaps the paging reports and the issues it yields."""
+    gaps: list[str] = []
+    batches = _make_wrapper(api_version)._jql_get_tickets(
+        client, jql="project = X", limit=limit, on_listing_gap=gaps.append)
+    return gaps, [issue for batch in batches for issue in batch]
+
+
+class TestJqlListingGaps:
+    """The paging says when it cannot prove that it returned every matching issue."""
+
+    @pytest.mark.parametrize("api_version, answers", [
+        ("3", [_page(0, 3, isLast=True)]),
+        ("3", [_page(0, 100, nextPageToken="a"), _page(100, 100, isLast=True)]),
+        ("3", [_page(0, 0, isLast=True)]),
+        ("2", [_page(0, 3, total=3)]),
+        ("2", [_page(0, 100, total=100), _page(100, 100, total=100)]),
+        ("2", [_page(0, 0, total=0)]),
+    ], ids=["v3-last", "v3-empty-last-page", "v3-no-result", "v2-short-page", "v2-full-last-page", "v2-no-result"])
+    def test_a_search_with_a_clear_end_reports_no_gap(self, api_version, answers):
+        gaps, _ = _search(api_version, _ScriptedClient(*answers))
+
+        assert gaps == []
+
+    @pytest.mark.parametrize("api_version, answers, reason", [
+        ("3", [_page(0, 3)], "without a last-page mark"),
+        ("3", [_page(0, 3, isLast="false")], "without a last-page mark"),
+        ("3", [_page(0, 100, nextPageToken="a"), _page(100, 100, nextPageToken="b")], "without a last-page mark"),
+        ("3", [None], "no answer"),
+        ("3", [{}], "no answer"),
+        ("3", [_page(0, 2, nextPageToken="a"), _page(1, 3, isLast=True)], "same issue on two result pages"),
+        ("2", [_page(0, 100, total=150), None], "no answer"),
+        ("2", [_page(0, 100, total=150), _page(100, 100, total=150)], "100 of 150"),
+        ("2", [_page(0, 40, total=150)], "40 of 150"),
+        ("2", [_page(0, 3)], "does not give the total"),
+        ("2", [_page(0, 100, total=100), _page(99, 100, total=100)], "same issue on two result pages"),
+        ("2", [_page(0, 100, total=150), _page(100, 149, total=149)], "total number of issues changed"),
+    ], ids=["v3-no-mark", "v3-text-mark", "v3-empty-page", "v3-none", "v3-empty-dict", "v3-repeat", "v2-none",
+            "v2-empty-page", "v2-short-page", "v2-no-total", "v2-repeat", "v2-total-changed"])
+    def test_a_search_without_a_clear_end_reports_one_gap(self, api_version, answers, reason):
+        gaps, _ = _search(api_version, _ScriptedClient(*answers))
+
+        assert len(gaps) == 1
+        assert reason in gaps[0]
+
+    def test_an_issue_that_leaves_a_read_page_while_paging_is_a_gap(self):
+        # Issue 5 leaves after page one, so issue 100 moves onto the page that was already read.
+        client = _ScriptedClient(_page(0, 100, total=250), _page(101, 201, total=249), _page(201, 250, total=249))
+
+        gaps, issues = _search("2", client)
+
+        assert len(issues) == 249
+        assert len(gaps) == 1
+
+    @pytest.mark.parametrize("api_version, answer", [
+        ("3", _page(0, 3, nextPageToken="x")),
+        ("3", _page(0, 4, isLast=True)),
+        ("2", _page(0, 3, total=5)),
+    ], ids=["v3-more-pages", "v3-cut-last-page", "v2-more-issues"])
+    def test_a_search_that_reaches_the_limit_reports_one_gap_with_its_value(self, api_version, answer):
+        gaps, issues = _search(api_version, _ScriptedClient(answer), limit=3)
+
+        assert len(issues) == 3
+        assert gaps == ["the limit of 3 issues (max_total_issues) was reached"]
+
+    @pytest.mark.parametrize("api_version, answer", [
+        ("3", _page(0, 3, isLast=True)),
+        ("2", _page(0, 3, total=3)),
+    ], ids=["v3", "v2"])
+    def test_a_result_equal_to_the_limit_with_a_clear_end_reports_no_gap(self, api_version, answer):
+        gaps, issues = _search(api_version, _ScriptedClient(answer), limit=3)
+
+        assert len(issues) == 3
+        assert gaps == []
+
+    def test_more_than_one_page_with_totals_reports_no_gap(self):
+        gaps, issues = _search("2", _FakeV2Client(total_issues=250, with_total=True))
+
+        assert len(issues) == 250
+        assert gaps == []
+
+    @pytest.mark.parametrize("answer", ["<html>sign in</html>", [{"id": "1"}]], ids=["text", "list"])
+    def test_an_answer_that_is_not_a_json_object_is_an_error(self, answer):
+        with pytest.raises(ValueError, match="not a JSON object"):
+            _search("3", _ScriptedClient(answer))
+
+    def test_an_api_error_is_still_a_value_error(self):
+        with pytest.raises(ValueError, match="Jira API error: refused"):
+            _search("3", _ScriptedClient(ApiError("refused")))
+
+
+def _http_error(status: int) -> HTTPError:
+    return HTTPError(f"HTTP {status}", response=Mock(status_code=status))
+
+
+@pytest.fixture
+def waits(monkeypatch):
+    seconds: list = []
+    monkeypatch.setattr(time, "sleep", seconds.append)
+    return seconds
+
+
+class TestJqlRateLimit:
+
+    def test_a_429_without_retry_after_waits_longer_each_time_and_pages_on(self, waits):
+        client = _ScriptedClient(_page(0, 100, nextPageToken="a"), _http_error(429), _http_error(429),
+                                 _http_error(429), _page(100, 103, isLast=True))
+
+        gaps, issues = _search("3", client)
+
+        assert waits == [2, 4, 8]
+        assert len(issues) == 103
+        assert gaps == []
+        assert [call.get("nextPageToken") for call in client.calls] == [None, "a", "a", "a", "a"]
+
+    def test_a_fourth_429_raises_the_http_error(self, waits):
+        last = _http_error(429)
+        client = _ScriptedClient(_http_error(429), _http_error(429), _http_error(429), last)
+
+        with pytest.raises(HTTPError) as raised:
+            _search("3", client)
+
+        assert raised.value is last
+        assert waits == [2, 4, 8]
+        assert client.call_count == 4
+
+    @pytest.mark.parametrize("error", [_http_error(401), _http_error(503), HTTPError("no response")],
+                             ids=["401", "503", "no-response"])
+    def test_another_http_error_raises_without_a_wait(self, waits, error):
+        client = _ScriptedClient(error)
+
+        with pytest.raises(HTTPError):
+            _search("3", client)
+
+        assert waits == []
+        assert client.call_count == 1
+
+    def test_a_429_with_retry_after_waits_the_header_seconds(self, waits, monkeypatch):
+        def answer(status: int, body: dict, headers: dict) -> requests.Response:
+            response = requests.Response()
+            response.status_code = status
+            response.headers.update(headers)
+            response._content = json.dumps(body).encode("utf-8")
+            return response
+
+        answers = [answer(429, {}, {"Retry-After": "5"}), answer(200, _page(0, 1, isLast=True), {})]
+        session = requests.Session()
+        monkeypatch.setattr(session, "request", lambda **kwargs: answers.pop(0))
+
+        gaps, issues = _search("3", Jira(url="https://jira.example", session=session))
+
+        assert waits == [5]
+        assert len(issues) == 1
+        assert gaps == []
