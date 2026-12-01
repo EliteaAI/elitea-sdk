@@ -109,14 +109,14 @@ def read_settings(site_url: str, start: Any = None, limit: Any = None) -> SitePa
     if text.startswith("/") and not text.startswith("//"):
         path = unquote(text.split("?", 1)[0])
     else:
-        parts = _https_parts(text)
+        parts = https_parts(text)
         if parts is None or parts.hostname != urlsplit(site_url).hostname:
             raise SitePagesSettingError(refusal)
         path = unquote(parts.path)
     return SitePagesSettings(limit=limit, start=text, start_path="/" + path.strip("/"))
 
 
-def _https_parts(url: str):
+def https_parts(url: str):
     """The parts of an https URL with no user info and the default port, else None."""
     try:
         parts = urlsplit(url)
@@ -128,7 +128,7 @@ def _https_parts(url: str):
     return parts
 
 
-def _tenant_hosts(host: str) -> set:
+def tenant_hosts_of(host: str) -> set:
     """The SharePoint and OneDrive hosts of the tenant the site belongs to."""
     label, _, domain = host.partition(".")
     if not domain.startswith("sharepoint."):
@@ -193,7 +193,7 @@ class _Walk:
         parts = urlsplit(site_url)
         self.site_url = site_url.rstrip("/")
         self.host = parts.hostname or ""
-        self.tenant_hosts = _tenant_hosts(self.host)
+        self.tenant_hosts = tenant_hosts_of(self.host)
         self.page_prefix = (unquote(parts.path).rstrip("/") + "/sitepages/").casefold()
         self.find_item = find_item
         self.settings = settings
@@ -239,7 +239,7 @@ class _Walk:
         if not page_id or not web_url:
             return None
         url = urljoin(f"{self.site_url}/", web_url)
-        parts = _https_parts(url)
+        parts = https_parts(url)
         if parts is None or parts.hostname != self.host:
             return None
         path = unquote(parts.path)
@@ -295,7 +295,7 @@ class _Walk:
                 url = urljoin(page.url, href.strip()).split("#", 1)[0] if href.strip() else ""
             except ValueError:
                 url = ""
-            if url and _https_parts(url) is not None and url != page.url:
+            if url and https_parts(url) is not None and url != page.url:
                 links[url] = None
         ordered = list(links)
         self.over_page_cap.update((page.url, url) for url in ordered[MAX_LINKS_PER_PAGE:])
