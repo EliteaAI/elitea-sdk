@@ -1395,6 +1395,27 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         return (entry.get('metadata') or {}).get('source_type') in (
             'onenote', SITE_PAGE_SOURCE, SITE_PAGE_LINK_SOURCE)
 
+    def _describe_unchecked_rows(self, listing, index_configuration, rows) -> None:
+        kinds = {(row.get('metadata') or {}).get('source_type') for row in rows}
+        onenote_on = index_configuration.get('include_onenote')
+        if index_configuration.get('include_site_pages'):
+            if not onenote_on and 'onenote' not in kinds:
+                listing.unchecked_reason = f"{listing.unchecked_note}, so changes there are not reported."
+            return
+        if not kinds & {SITE_PAGE_SOURCE, SITE_PAGE_LINK_SOURCE}:
+            return
+        left = "OneNote pages and site pages" if onenote_on or 'onenote' in kinds else "Site pages"
+        listing.unchecked_note = f"{left} are not checked"
+        if onenote_on:
+            # A run with OneNote on removes no rows, so no removal is announced
+            listing.unchecked_reason = (
+                f"{listing.unchecked_note}, so changes there are not reported. Site pages are left in the "
+                "index although Include site pages is off.")
+        else:
+            listing.unchecked_reason = (
+                f"{left} are in the index but are now off, so they are not checked and the next complete "
+                "full run can delete them.")
+
     def _list_source_items(self, index_configuration):
         self._sync_backend_context()
         kwargs = dict(index_configuration)

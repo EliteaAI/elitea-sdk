@@ -3132,6 +3132,10 @@ class BaseIndexerToolkit(VectorStoreWrapperBase):
         """True for a base row that the source listing does not cover; the check leaves it out."""
         return False
 
+    def _describe_unchecked_rows(self, listing: index_change_check.SourceListing,
+                                 index_configuration: dict[str, Any], rows: list[dict[str, Any]]) -> None:
+        """Fit the listing's unchecked texts to the rows the check left out; the listing alone cannot see them."""
+
     def _run_scope_keys(self, index_configuration: dict[str, Any]) -> dict[str, Any] | None:
         """The keys of an index configuration that decide which source items a run covers.
 
@@ -3178,12 +3182,12 @@ class BaseIndexerToolkit(VectorStoreWrapperBase):
         indexed_data = self._get_indexed_data(index_name)
         dependent_keys = self._dependent_keys(indexed_data)
         indexed: dict[str, index_change_check.ListedItem] = {}
-        excluded_rows = 0
+        excluded_rows: list[dict[str, Any]] = []
         for key, entry in indexed_data.items():
             if not self._is_base_row(key, entry, dependent_keys):
                 continue
             if self._is_unchecked_row(entry):
-                excluded_rows += 1
+                excluded_rows.append(entry)
                 continue
             indexed[key] = self._indexed_item(key, entry, listing)
         unindexed = self._stored_unindexed_items(index_meta.get("metadata") or {})
@@ -3192,8 +3196,9 @@ class BaseIndexerToolkit(VectorStoreWrapperBase):
             comparison.warnings.append(
                 "the last index run stopped before it finished; the check read the last published rows")
         unindexed_recorded = unindexed is not None
+        self._describe_unchecked_rows(listing, configuration, excluded_rows)
         return index_change_check.build_report(
-            index_name, comparison, listing, unindexed_recorded, excluded_rows
+            index_name, comparison, listing, unindexed_recorded, len(excluded_rows)
         )
 
     def _index_run_looks_stopped(self, metadata: dict[str, Any]) -> bool:

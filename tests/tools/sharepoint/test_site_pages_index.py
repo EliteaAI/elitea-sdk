@@ -389,6 +389,20 @@ class TestIndexRun:
 
         assert [w for w in reports[-1]["warnings"] if w.startswith("Site navigation is not read")]
 
+    def test_the_change_check_names_site_pages_left_after_the_option_is_turned_off(self, world, monkeypatch):
+        toolkit = world[0]
+        toolkit.index_data(index_name=INDEX_NAME, include_site_pages=True)
+        # The platform rewrites the saved settings; an SDK run alone keeps those of the first run
+        monkeypatch.setattr(SharepointApiWrapper, "_stored_index_configuration",
+                            staticmethod(lambda metadata: {"include_site_pages": False}))
+
+        report = toolkit.check_for_changes(INDEX_NAME)
+
+        assert ("Site pages are in the index but are now off, so they are not checked and the next complete "
+                "full run can delete them.") in report["reason"]
+        assert "Site pages are not checked" in report["warnings"]
+        assert "OneNote" not in json.dumps(report)
+
     def test_a_second_run_removes_a_page_that_is_gone_and_stores_a_new_section(self, world, menu):
         toolkit, backend, store = world
 
