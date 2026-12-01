@@ -2363,11 +2363,12 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
         dot segments or a backslash in one of those paths is no file.
         """
         link, site = urlparse(url), urlparse(self.site_url)
+        target: Optional[SharepointFileUrl] = None
         try:
             target = parse_sharepoint_file_url(url)
         except ToolException:
-            target = None
-        paths = (unquote(link.path), *(target.server_relative_paths if target else ()))
+            pass  # a link of an unknown shape can still be a path a drive of this site holds
+        paths =(unquote(link.path), *(target.server_relative_paths if target else ()))
         # The HTTP client collapses dot segments, which moves the read to another Graph resource
         if any("\\" in path or {".", ".."} & set(path.split("/")) for path in paths):
             return None
