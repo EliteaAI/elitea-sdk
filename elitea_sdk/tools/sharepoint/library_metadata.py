@@ -77,6 +77,8 @@ STATUS_NO_METADATA = "no metadata"
 STATUS_AMBIGUOUS = "ambiguous"
 
 # Keys the toolkit owns in document metadata; a list field never overwrites them.
+# The site page keys (section_path, section, linked_from) stay out: reserving them would rename list
+# fields in runs without site pages. A run with site pages moves a list value to its `list_` name.
 RESERVED_KEYS = frozenset({
     "id", "updated_on", "created_on", "name", "path", "created", "modified", "link", "source",
     "metadata_status", "metadata_match", "library_list", "library_item_id", "library_digest", "web_url", "file_name",

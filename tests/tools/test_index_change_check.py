@@ -406,7 +406,7 @@ class TestCheckTool:
         indexed_toolkit.stored_rows = {"a": row("a"), "note": row("note", source_type="onenote")}
         monkeypatch.setattr(
             _Indexed, "_is_unchecked_row",
-            lambda self, entry: entry["metadata"].get("source_type") == "onenote",
+            lambda self, entry, configuration=None: entry["metadata"].get("source_type") == "onenote",
         )
 
         report = indexed_toolkit.check_for_changes("idx")

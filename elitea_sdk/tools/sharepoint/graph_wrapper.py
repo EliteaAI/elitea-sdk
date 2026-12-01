@@ -185,45 +185,54 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
 
         Returns True if successful and self._token was updated, False otherwise.
         """
-        if not self._refresh_token or not self._oauth_token_endpoint:
+        scope = ' '.join(self._scopes) if self._scopes else 'https://graph.microsoft.com/.default'
+        token = self._redeem_refresh_token(scope)
+        if token is None:
             return False
+        self._token = token
+        logging.info("SharePoint: access token refreshed successfully via refresh_token")
+        return True
+
+    def get_sharepoint_token(self) -> Optional[str]:
+        """A token for the SharePoint REST API of the site's own host, asking only for ``AllSites.Read``.
+
+        None when there is no stored refresh token or Entra refuses the request. The Graph token and
+        the granted scopes stay as they are.
+        """
+        host = urlparse(self.site_url).hostname
+        return self._redeem_refresh_token(f"https://{host}/AllSites.Read") if host else None
+
+    def _redeem_refresh_token(self, scope: str) -> Optional[str]:
+        """An access token of ``scope`` for the stored refresh token, or None. Keeps a rotated refresh token."""
+        if not self._refresh_token or not self._oauth_token_endpoint:
+            return None
         # Never send the refresh token and client secret to a non-Entra host
         if not is_entra_url(self._oauth_token_endpoint):
             logging.warning("%s: token refresh skipped, token endpoint is not an Entra host", type(self).__name__)
-            return False
+            return None
         try:
             data = {
                 'grant_type': 'refresh_token',
                 'refresh_token': self._refresh_token,
-                'scope': ' '.join(self._scopes) if self._scopes else 'https://graph.microsoft.com/.default',
+                'scope': scope,
             }
             if self._client_id:
                 data['client_id'] = self._client_id
             if self._client_secret:
                 data['client_secret'] = self._client_secret
-            resp = requests.post(self._oauth_token_endpoint, data=data, timeout=10)
+            # A followed redirect would send the same secrets to a host that was never checked
+            resp = requests.post(self._oauth_token_endpoint, data=data, timeout=10, allow_redirects=False)
             if resp.status_code == 200:
                 token_data = resp.json()
-                self._token = token_data['access_token']
+                token = token_data['access_token']
                 if token_data.get('refresh_token'):
                     self._refresh_token = token_data['refresh_token']
-                logging.info("SharePoint: access token refreshed successfully via refresh_token")
-                return True
-            try:
-                err = resp.json()
-                err_code = err.get("error", "unknown")
-                err_desc = err.get("error_description", "")
-                # Truncate description to avoid logging full Azure AD trace metadata
-                # which may contain user identifiers (UPN, object ID, tenant ID).
-                err_desc_safe = err_desc[:200] if err_desc else ""
-            except Exception:
-                err_code = str(resp.status_code)
-                err_desc_safe = ""
+                return token
             logging.warning("SharePoint: token refresh failed with HTTP status %s", resp.status_code)
-            return False
+            return None
         except Exception as e:
             logging.warning("SharePoint: token refresh error: %s", type(e).__name__)  # never the request (secret, token)
-            return False
+            return None
 
     def _get(self, url: str, params: dict | None = None, retry_throttled: bool = False) -> dict:
         # Only listings retry a throttled answer: a retry of other reads would slow a failing call for nothing.
@@ -331,7 +340,7 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
             [d.get('name', '?') for d in self.__drives_cache])
         return self.__drives_cache
 
-    def _resolve_drive_and_folder(self, folder_path: str) -> List[Tuple[str, str]]:
+    def _resolve_drive_and_folder(self, folder_path: str, probe: bool = True) -> List[Tuple[str, str]]:
         """Resolve a server-relative *folder_path* to a list of ``(drive_id, drive_relative_folder)`` pairs.
 
         The method enumerates all document-library drives on the site and
@@ -362,6 +371,9 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
         Falls back to the default drive (keeping the full cleaned path) when
         no drive matches and no probe succeeds, so existing callers that already
         pass a drive-relative path continue to work.
+
+        With ``probe`` False only the library matches are returned: a path under no
+        library gives an empty list, with no probe request and no default drive.
         """
         # Derive the site-relative path portion of the site URL
         # e.g. "https://tenant.sharepoint.com/sites/MySite" → "sites/MySite"
@@ -405,6 +417,9 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
                 folder_path, len(matched),
             )
             return matched
+
+        if not probe:
+            return []
 
         # Fallback: no drive's library name matched the first path segment.
         # This happens when folder_clean is a bare subfolder name (e.g. "test")
@@ -2338,22 +2353,86 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
             item, f"{item_url}/content", is_capture_image, start_line, end_line,
             tool_name="read_file_from_url")
 
-    def _locate_drive_item(self, target: SharepointFileUrl) -> Tuple[str, dict]:
+    def find_linked_file(self, url: str) -> Optional[dict]:
+        """The driveItem of the file an https link points at, or None when the link is no file the sign-in
+        can read. Raises when Graph does not answer, because the file may exist then.
+
+        A path of this site, taken from the link or from its viewer parameters, is read from its drive,
+        which needs no ``/shares`` permission. A sharing link goes to ``/shares``. Every other link, and
+        a path the drives do not hold, is located as :meth:`read_file_from_url` locates it. A link with
+        dot segments or a backslash in one of those paths is no file.
+        """
+        link, site = urlparse(url), urlparse(self.site_url)
+        target: Optional[SharepointFileUrl] = None
+        try:
+            target = parse_sharepoint_file_url(url)
+        except ToolException:
+            pass  # a link of an unknown shape can still be a path a drive of this site holds
+        paths =(unquote(link.path), *(target.server_relative_paths if target else ()))
+        # The HTTP client collapses dot segments, which moves the read to another Graph resource
+        if any("\\" in path or {".", ".."} & set(path.split("/")) for path in paths):
+            return None
+        if link.hostname == site.hostname:
+            prefix = unquote(site.path).casefold() + "/"
+            for path in dict.fromkeys(path.rstrip("/") for path in paths):
+                if not path.casefold().startswith(prefix):
+                    continue
+                # quote() here, because the resolver decodes its argument and these paths are decoded
+                for drive_id, relative in self._resolve_drive_and_folder(quote(path), probe=False):
+                    if not relative:
+                        continue
+                    item = self._get_linked_item(
+                        f"{_GRAPH_BASE}/drives/{drive_id}/root:/{quote(relative, safe='/')}")
+                    if item is not None:
+                        return item if "file" in item else None
+        if target is None:
+            return None
+        if target.is_sharing_link:
+            item = self._get_linked_item(f"{_GRAPH_BASE}/shares/{self._encode_share_id(url)}/driveItem")
+        else:
+            try:
+                _, item = self._locate_drive_item(target, get=self._get_linked_item)
+            except McpAuthorizationRequired:
+                raise
+            except ToolException:
+                return None
+            except requests.HTTPError as exc:
+                # The drive list is read outside _get_linked_item, so its refusal arrives as an error
+                if getattr(exc.response, "status_code", None) in (403, 404):
+                    return None
+                raise
+        return item if item and "file" in item else None
+
+    def _get_linked_item(self, url: str, forbidden_means_missing: bool = True) -> Optional[dict]:
+        """Like :meth:`_get_json_or_none` for a link a page holds: a refused read is always a missing
+        file, a throttled one is retried, and no other failure becomes a ``ToolException``."""
+        resp = send_with_retry(lambda: self._get_raw(
+            url, headers={"Accept": "application/json"}, timeout=60, allow_redirects=False))
+        if resp.status_code in (400, 403, 404):
+            return None
+        if resp.status_code != 200:
+            raise requests.HTTPError(f"HTTP {resp.status_code}", response=resp)
+        item = resp.json()
+        return item if isinstance(item, dict) else None
+
+    def _locate_drive_item(self, target: SharepointFileUrl,
+                           get: Optional[Callable[..., Optional[dict]]] = None) -> Tuple[str, dict]:
+        get = get or self._get_json_or_none
         if target.server_relative_paths:
             for path in target.server_relative_paths:
                 file_url = f"https://{target.host}{quote(path)}"
                 item_url = f"{_GRAPH_BASE}/shares/{self._encode_share_id(file_url)}/driveItem"
-                item = self._get_json_or_none(item_url, forbidden_means_missing=True)
+                item = get(item_url, forbidden_means_missing=True)
                 if item is not None:
                     return item_url, item
         else:
-            site = self._get_json_or_none(
+            site = get(
                 f"{_GRAPH_BASE}/sites/{target.host}:{quote(target.site_path)}"
                 if target.site_path else f"{_GRAPH_BASE}/sites/{target.host}")
             if site is not None:
                 for drive_url in self._candidate_drive_urls(site['id']):
                     item_url = f"{drive_url}/items/{target.unique_id}"
-                    item = self._get_json_or_none(item_url)
+                    item = get(item_url)
                     if item is not None:
                         return item_url, item
         raise ToolException(

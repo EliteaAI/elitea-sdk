@@ -117,6 +117,14 @@ class SharepointConfiguration(BaseModel):
                     "When enabled, the OAuth authorization request will include offline_access, "
                     "allowing the system to silently renew the access token without user interaction."
     )
+    # Not a value of scopes: it is a permission of the SharePoint API, which no Graph token request may name
+    read_site_navigation: Optional[bool] = Field(
+        default=False,
+        title="Read site navigation (SharePoint permission AllSites.Read)",
+        description="Used when an index includes site pages: the site navigation sets the sections. The app "
+                    "registration needs the delegated SharePoint permission AllSites.Read with consent, "
+                    "and the sign-in needs a refresh token."
+    )
     # Set by the Login button on the toolkit page; lets scheduled runs work without a browser login
     refresh_token: Optional[SecretStr] = Field(
         default=None, description="Refresh token of the signed-in user (set by Login)",

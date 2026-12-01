@@ -174,6 +174,66 @@ class TestStatsMapping:
         assert "more" not in group(make_report(stats), ReportKind.SKIPPED, "filtered")
 
 
+class TestSourceNotes:
+    def test_site_page_notes_are_indexed_groups_that_do_not_change_the_counts(self):
+        stats = build_stats(
+            site_pages_read={"Home.aspx", "Règles.aspx"},
+            documents_from_site_pages={"policy.pdf"},
+        )
+
+        report = make_report(stats, indexed_count=3)
+
+        pages = group(report, ReportKind.INDEXED, "site_pages_read")
+        documents = group(report, ReportKind.INDEXED, "found_through_site_pages")
+        assert (pages["label"], pages["count"], pages["counted"]) == ("Site pages read", 2, False)
+        assert (documents["label"], documents["count"], documents["counted"]) == (
+            "Documents found through site pages", 1, False)
+        assert category(report, ReportKind.INDEXED)["count"] == 3
+        assert report["totals"]["total"] == 3
+
+    def test_source_warnings_reach_the_report_and_its_text(self):
+        stats = IndexingStats()
+        stats.add_source_warning("2 pages were not read")
+
+        report = make_report(stats)
+
+        assert report["warnings"] == ["2 pages were not read"]
+        assert "2 pages were not read" in render_report_text(report)
+
+    def test_a_run_without_source_notes_adds_no_group_and_no_warnings_key(self):
+        report = make_report(IndexingStats())
+
+        assert "warnings" not in report
+        assert category(report, ReportKind.INDEXED)["groups"] == []
+
+    def test_a_repeated_or_empty_warning_is_kept_once_and_the_list_is_capped(self):
+        stats = IndexingStats()
+        stats.add_source_warning("")
+        for number in range(25):
+            stats.add_source_warning(f"warning {number}")
+            stats.add_source_warning(f"warning {number}")
+
+        assert stats.source_warnings == [f"warning {number}" for number in range(10)]
+
+    def test_a_warning_added_to_the_report_does_not_reach_the_stats(self):
+        stats = IndexingStats()
+        stats.add_source_warning("from the source")
+
+        report = make_report(stats)
+        report["warnings"].append("added by the run")
+
+        assert stats.source_warnings == ["from the source"]
+
+    def test_a_stopped_run_keeps_the_source_warnings(self):
+        stats = IndexingStats()
+        stats.add_source_warning("The start page was not found")
+
+        report = build_error_report(
+            "cancelled", item_labels=PAGE_LABELS, dependent_labels=ATTACHMENT_LABELS, stats=stats)
+
+        assert report["warnings"] == ["The start page was not found"]
+
+
 class TestCountingInvariant:
     """Where a category has groups, its count is the sum of the counted ones — the rule
     a consumer would otherwise have to infer from `dependent` plus a hardcoded reason.

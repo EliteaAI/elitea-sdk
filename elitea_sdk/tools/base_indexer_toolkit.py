@@ -56,6 +56,7 @@ REPORT_VERSION = 1
 REPORT_ITEMS_SAMPLE_SIZE = 5
 REPORT_ERRORS_SAMPLE_SIZE = 5
 REPORT_ERROR_MAX_LENGTH = 500
+SOURCE_WARNINGS_LIMIT = 10
 ERROR_DOC_NAMES_SAMPLE_SIZE = 3
 ERROR_DOC_NAMES_MAX_LENGTH = REPORT_ERROR_MAX_LENGTH // 2
 
@@ -168,6 +169,18 @@ class IndexingStats:
     # documents were indexed, so these never enter total_skipped.
     documents_without_metadata: Set[str] = field(default_factory=set)
     documents_metadata_ambiguous: Set[str] = field(default_factory=set)
+
+    # What a source read besides the listed items (SharePoint site pages), and what it could not
+    # read. Informational like the two sets above: neither set enters total_skipped.
+    site_pages_read: Set[str] = field(default_factory=set)
+    documents_from_site_pages: Set[str] = field(default_factory=set)
+    source_warnings: List[str] = field(default_factory=list)
+
+    def add_source_warning(self, message: str) -> None:
+        """Keep one line for the report; repeats and lines over the cap are dropped."""
+        if (message and message not in self.source_warnings
+                and len(self.source_warnings) < SOURCE_WARNINGS_LIMIT):
+            self.source_warnings.append(message)
 
     # Dependent/child items that failed within successful parent documents
     # These are tracked separately since the parent document was still indexed
@@ -462,8 +475,8 @@ class IndexingStats:
                 )
             )
 
-        # Indexed, but without the source's own metadata: context for the indexed count,
-        # never counted again.
+        # Notes on the indexed items (missing source metadata, what site pages added):
+        # context for the indexed count, never counted again.
         for reason, label, attribute in _METADATA_NOTE_SPECS:
             items = sorted(getattr(self, attribute))
             if items:
@@ -509,6 +522,9 @@ class IndexingStats:
         }
         if source_info:
             report[SOURCE_INFO_KEY] = source_info
+        # a copy: the run appends its own notes to the report's list
+        if self.source_warnings:
+            report["warnings"] = list(self.source_warnings)
         return report
 
 
@@ -533,6 +549,8 @@ _METADATA_NOTE_SPECS: Tuple[Tuple[str, str, str], ...] = (
     ("no_metadata", "Indexed with no metadata", "documents_without_metadata"),
     ("ambiguous_metadata", "Indexed without metadata: several list items match the file name",
      "documents_metadata_ambiguous"),
+    ("site_pages_read", "Site pages read", "site_pages_read"),
+    ("found_through_site_pages", "Documents found through site pages", "documents_from_site_pages"),
 )
 
 _DEPENDENT_GROUP_SPECS: Tuple[Tuple[ReportKind, str, str, str, Optional[Tuple[str, str]]], ...] = (
@@ -3110,9 +3128,17 @@ class BaseIndexerToolkit(VectorStoreWrapperBase):
         """The change marker of a base document the loader yielded."""
         return self._stored_marker(document.metadata)
 
-    def _is_unchecked_row(self, entry: dict[str, Any]) -> bool:
-        """True for a base row that the source listing does not cover; the check leaves it out."""
+    def _is_unchecked_row(self, entry: dict[str, Any], index_configuration: dict[str, Any] | None = None) -> bool:
+        """True for a base row that the source listing does not cover; the check leaves it out.
+
+        ``index_configuration`` is the saved configuration of the index, for a toolkit whose settings
+        decide which rows its listing covers.
+        """
         return False
+
+    def _describe_unchecked_rows(self, listing: index_change_check.SourceListing,
+                                 index_configuration: dict[str, Any], rows: list[dict[str, Any]]) -> None:
+        """Fit the listing's unchecked texts to the rows the check left out; the listing alone cannot see them."""
 
     def _run_scope_keys(self, index_configuration: dict[str, Any]) -> dict[str, Any] | None:
         """The keys of an index configuration that decide which source items a run covers.
@@ -3160,12 +3186,12 @@ class BaseIndexerToolkit(VectorStoreWrapperBase):
         indexed_data = self._get_indexed_data(index_name)
         dependent_keys = self._dependent_keys(indexed_data)
         indexed: dict[str, index_change_check.ListedItem] = {}
-        excluded_rows = 0
+        excluded_rows: list[dict[str, Any]] = []
         for key, entry in indexed_data.items():
             if not self._is_base_row(key, entry, dependent_keys):
                 continue
-            if self._is_unchecked_row(entry):
-                excluded_rows += 1
+            if self._is_unchecked_row(entry, configuration):
+                excluded_rows.append(entry)
                 continue
             indexed[key] = self._indexed_item(key, entry, listing)
         unindexed = self._stored_unindexed_items(index_meta.get("metadata") or {})
@@ -3174,8 +3200,9 @@ class BaseIndexerToolkit(VectorStoreWrapperBase):
             comparison.warnings.append(
                 "the last index run stopped before it finished; the check read the last published rows")
         unindexed_recorded = unindexed is not None
+        self._describe_unchecked_rows(listing, configuration, excluded_rows)
         return index_change_check.build_report(
-            index_name, comparison, listing, unindexed_recorded, excluded_rows
+            index_name, comparison, listing, unindexed_recorded, len(excluded_rows)
         )
 
     def _index_run_looks_stopped(self, metadata: dict[str, Any]) -> bool:
