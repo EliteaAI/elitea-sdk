@@ -2396,6 +2396,11 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
                 raise
             except ToolException:
                 return None
+            except requests.HTTPError as exc:
+                # The drive list is read outside _get_linked_item, so its refusal arrives as an error
+                if getattr(exc.response, "status_code", None) in (403, 404):
+                    return None
+                raise
         return item if item and "file" in item else None
 
     def _get_linked_item(self, url: str, forbidden_means_missing: bool = True) -> Optional[dict]:

@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 from unittest.mock import patch
 
 import pytest
+import requests
 from langchain_core.tools import ToolException
 
 from elitea_sdk.tools.sharepoint import site_pages
@@ -33,7 +34,7 @@ class Answer:
 
     def raise_for_status(self):
         if not self.ok:
-            raise RuntimeError(f"HTTP {self.status_code}")
+            raise requests.HTTPError(f"HTTP {self.status_code}", response=self)
 
     def close(self):
         pass
@@ -191,6 +192,27 @@ class TestLinkedDocuments:
 
         assert not result.complete
         assert result.warnings == ["1 link could not be checked: Microsoft Graph did not answer"]
+
+    @pytest.mark.parametrize("status, complete, warning", [
+        (403, True, "1 link could not be resolved to a file or a page"),
+        (404, True, "1 link could not be resolved to a file or a page"),
+        (401, False, "1 link could not be checked: Microsoft Graph did not answer"),
+        (429, False, "1 link could not be checked: Microsoft Graph did not answer"),
+        (500, False, "1 link could not be checked: Microsoft Graph did not answer"),
+    ])
+    def test_only_a_refused_or_missing_drive_list_of_a_linked_site_is_a_missing_file(
+            self, status, complete, warning):
+        graph = FakeGraph()
+        graph.page("Home", text_part(
+            f"{HOST}/sites/other/_layouts/15/Doc.aspx?sourcedoc=%7B0f8fad5b-d9cb-469f-a165-70867728950e%7D"))
+        graph.routes[f"{GRAPH}/sites/tenant.sharepoint.com:/sites/other"] = {"id": "other-id"}
+        graph.routes[f"{GRAPH}/sites/other-id/drives"] = Answer(status)
+
+        result = walk(graph)
+
+        assert f"{GRAPH}/sites/other-id/drives" in graph.urls
+        assert result.documents == {} and result.complete is complete
+        assert result.warnings == [warning]
 
     @pytest.mark.parametrize("href", [
         "/sites/x/Shared%20Documents/%2E%2E/%2E%2E/%2E%2E/me/drive/items/ITEM",
