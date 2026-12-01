@@ -138,7 +138,10 @@ class TestIndexDataRecordsRunFacts:
 def test_a_toolkit_with_its_own_index_scope_helper_still_gets_the_base_scope_hook():
     from elitea_sdk.tools.confluence.api_wrapper import ConfluenceAPIWrapper
 
-    assert ConfluenceAPIWrapper.model_construct()._run_scope_keys({"space": "A"}) is None
+    wrapper = ConfluenceAPIWrapper.model_construct(base_url="https://example.test/wiki")
+
+    assert wrapper._index_scope("A", {}) == "example.test / space A"
+    assert wrapper._run_scope_keys({"space": "A"})["max_pages"] == 1000
 
 
 class TestSkippedItemsCap:

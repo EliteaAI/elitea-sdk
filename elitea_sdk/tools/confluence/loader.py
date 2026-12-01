@@ -12,6 +12,7 @@ from langchain_community.document_loaders import ConfluenceLoader
 from langchain_community.document_loaders.confluence import ContentFormat
 from langchain_core.messages import HumanMessage
 from pdf2image import convert_from_bytes
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 # from reportlab.graphics import renderPM
 # from svglib.svglib import svg2rlg
 
@@ -20,8 +21,27 @@ from ...runtime.langchain.tools.utils import encode_image_for_llm
 
 Image.MAX_IMAGE_PIXELS = 300_000_000
 
+# What a listing reads about a page: its version and who may read it, never its body
+LISTING_EXPAND = 'version,restrictions.read.restrictions.user,restrictions.read.restrictions.group'
+
+
+def error_response(error: BaseException):
+    """The HTTP response behind a client error, or None. Some atlassian errors keep it in `reason`."""
+    for source in (error, getattr(error, 'reason', None)):
+        response = getattr(source, 'response', None)
+        if response is not None:  # a 4xx requests.Response is falsy, so it is not truth-tested
+            return response
+    return None
+
+
+def _error_status(error: BaseException) -> Optional[int]:
+    return getattr(error_response(error), 'status_code', None)
+
 
 class EliteAConfluenceLoader(ConfluenceLoader):
+
+    # Set when a listing gathered max_pages: the source may hold more pages than were read
+    reached_page_cap = False
 
     def __init__(self, confluence_client, llm, bins_with_llm=False, **kwargs):
         self.bins_with_llm = bins_with_llm
@@ -104,6 +124,79 @@ class EliteAConfluenceLoader(ConfluenceLoader):
         if page_ids:
             conditions.append(f'(id in ({",".join(cls._cql_quote(page_id) for page_id in page_ids)}))')
         return f'space={cls._cql_quote(space_key)} AND ({" OR ".join(conditions)}){order_by}'
+
+    def paginate_request(self, retrieval_method, **kwargs):
+        max_pages = kwargs['max_pages']  # read first: the base method removes it
+        items = super().paginate_request(retrieval_method, **kwargs)
+        if len(items) >= max_pages:
+            self.reached_page_cap = True
+        return items
+
+    def with_retries(self, call, **options):
+        """`call` under the retry policy of the page listing."""
+        return retry(reraise=True, stop=stop_after_attempt(self.number_of_retries),
+                     wait=wait_exponential(multiplier=1, min=self.min_retry_seconds, max=self.max_retry_seconds),
+                     **options)(call)
+
+    def list_pages(self, page_size: int):
+        """The pages of the saved filters without their bodies, as (pages, failed filters, page cap reached).
+
+        Each filter is listed by the call the index run makes for it. A refused call (401 or 403) raises.
+        Any other failure drops the pages of that filter, so the caller can report an incomplete listing.
+        """
+        sizes = {'limit': page_size, 'max_pages': self.max_pages}
+        pages, page_ids, failed = [], list(self.page_ids or []), []
+
+        def read(name, call, into=pages):
+            try:
+                into.extend(call())
+            except Exception as error:
+                if _error_status(error) in (401, 403):
+                    raise
+                logger.warning("A Confluence page listing call failed")
+                failed.append(name)
+
+        if self.space_key:
+            read('space', lambda: self.paginate_request(
+                self.confluence.get_all_pages_from_space, space=self.space_key, expand=LISTING_EXPAND,
+                status='any' if self.include_archived_content else 'current', **sizes))
+        if self.cql:
+            read('CQL', lambda: self.paginate_request(
+                self._search_content_by_cql, cql=self.cql, expand=LISTING_EXPAND,
+                include_archived_spaces=self.include_archived_content, **sizes))
+        if self.label:
+            read('label', lambda: [page['id'] for page in self.paginate_request(
+                self.confluence.get_all_pages_by_label, label=self.label, **sizes)], into=page_ids)
+        if page_ids:
+            read('page id', lambda: self._look_up_pages(list(dict.fromkeys(map(str, page_ids))), page_size))
+        unique = {str(page['id']): page for page in pages}
+        return list(unique.values()), failed, self.reached_page_cap
+
+    def _look_up_pages(self, page_ids: List[str], page_size: int) -> List[dict]:
+        """The pages of `page_ids` that still exist. No page cap applies: the index run reads every id."""
+        search = self.with_retries(self._search_content_by_cql)
+        pages = []
+        for start in range(0, len(page_ids), page_size):
+            cql = f'id in ({",".join(map(self._cql_quote, page_ids[start:start + page_size]))})'
+            next_url = ''
+            # paginate_request picks cursor or offset paging from self.cql, so the next links are followed here
+            while True:
+                found, next_url = search(cql=cql, include_archived_spaces=True, next_url=next_url,
+                                         limit=page_size, expand=LISTING_EXPAND)
+                pages.extend(found)
+                if not (found and next_url):
+                    break
+        read_page = self.with_retries(self.confluence.get_page_by_id, retry=retry_if_exception(
+            lambda error: isinstance(error, Exception) and _error_status(error) != 404))
+        found_ids = {str(page['id']) for page in pages}
+        # A search can lag behind the source, so only a 404 on the page itself shows that it is gone
+        for page_id in (page_id for page_id in page_ids if page_id not in found_ids):
+            try:
+                pages.append(read_page(page_id=page_id, expand=LISTING_EXPAND))
+            except Exception as error:
+                if _error_status(error) != 404:
+                    raise
+        return pages
 
     def __perform_llm_prediction_for_image(self, image: Image) -> str:
         byte_array, image_format = encode_image_for_llm(image)
