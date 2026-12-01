@@ -61,8 +61,8 @@ LISTING_PAGE_SIZE = 100
 # Page calls that run at the same time: attachments and restrictions in the change check, and the
 # reads of unlisted pages in an index run
 LISTING_WORKERS = 4
-# The loader and the listed page ids of the running change check. A ContextVar, so that checks that
-# run in parallel on one toolkit do not read each other's listing.
+# The loader, the listed page ids and the listing gaps of the running change check. A ContextVar, so
+# that checks that run in parallel on one toolkit do not read each other's listing.
 _CHECK_LISTING: ContextVar = ContextVar('confluence_check_listing', default=None)
 
 ATTACHMENT_DOWNLOAD_ATTEMPTS = 3
@@ -1406,35 +1406,42 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
             return False
         return not run.meta_existed or run.run_scope == run.last_run_scope
 
-    def _page_has_left(self, loader, page_id: str) -> bool:
+    def _page_has_left(self, loader, page_id: str) -> Optional[bool]:
         """True when Confluence confirms that a run with the filters of `loader` no longer covers the page.
 
         A 404 on a read by id confirms it. So does an answer that shows the page archived or trashed while
         archived content is off, restricted while restricted content is off, or outside the saved filters.
-        A failed call confirms nothing: the method raises, or another answer decides.
+        False means that no answer shows the page as left. A failed call confirms nothing: unless another
+        answer shows that the page left, the method raises or returns None.
         """
         from .loader import LISTING_EXPAND
 
         expand = f'{LISTING_EXPAND},space' + (',metadata.labels' if loader.label else '')
-        found = loader.read_unless_gone(page_id, expand)
+        # A read that names no status misses an archived page that a run with archived content covers
+        found = loader.read_unless_gone(page_id, expand,
+                                        status='any' if loader.include_archived_content else None)
         if not found:
             return True
         page = found[0]
         if not loader.include_archived_content and page.get('status') in ('archived', 'trashed'):
             return True
+        unchecked = 0
         if not loader.include_restricted_content:
             # The restriction check also fails a page that is not current, so only its readers are asked about
             public, unchecked = self._readable_pages(loader, [{**page, 'status': 'current'}])
             if not (public or unchecked):
                 return True
-        return not loader.filters_cover(page)
+        if not loader.filters_cover(page):
+            return True
+        return None if unchecked else False
 
     def _collect_orphan_candidates(self, indexed_data: Dict[str, Dict[str, Any]], seen_keys: set) -> tuple:
         """The rows to remove for the unlisted pages, and the count of those pages that had a page row.
 
         A page can drop out of a listing and still be covered, so only a page that `_page_has_left`
         confirms is removed, together with its attachment rows. A page with attachment rows and no page
-        row is asked about the same way. A run that did not read its whole listing removes nothing: the
+        row is asked about the same way. The loader keeps the count of the pages that could not be
+        confirmed, for the run report. A run that did not read its whole listing removes nothing: the
         base result then only feeds the warning about kept pages.
         """
         if not self._index_run.loader_attested:
@@ -1446,6 +1453,7 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
         unlisted += [key for key in attachments if key not in indexed_data and key not in seen_keys]
         loader = self._run_loader[1]
         answers = self._in_listing_workers(lambda page_id: self._page_has_left(loader, page_id), unlisted)
+        loader.unconfirmed_pages = answers.count(None)
         gone = {page_id for page_id, answer in zip(unlisted, answers) if answer}
         pages = [key for key in indexed_data if key in gone]
         # A moved attachment keeps its id, so one that a remaining page lists is not removed
@@ -1455,6 +1463,19 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
         row_ids = [str(row_id) for key in dict.fromkeys(pages + dependents)
                    for row_id in indexed_data[key]['all_chunks']]
         return row_ids, len(pages)
+
+    def _append_retained_orphan_warning(self, report: Dict[str, Any]):
+        """Adds the base warning about kept pages, and the count of pages that could not be confirmed.
+
+        A run that read its whole listing gets no base warning, but it still keeps each unlisted page
+        that it could not confirm as left.
+        """
+        super()._append_retained_orphan_warning(report)
+        # Only an attested run asks about its unlisted pages, and its loader is the one of this run
+        if self._index_run.loader_attested and self._run_loader[1].unconfirmed_pages:
+            report.setdefault('warnings', []).append(
+                "Pages that could not be confirmed as removed, because a Confluence call failed or its "
+                f"answer was incomplete: {self._run_loader[1].unconfirmed_pages}. The index keeps them.")
 
     def index_meta_update(self, index_name: str, state: str, result: int, *args, **kwargs):
         """Writes the index meta row. The report of the run first names each saved page id it skipped."""
@@ -1515,7 +1536,7 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
             marker=_page_marker((page.get('version') or {}).get('when'), attachment_ids.get(str(page['id']), ())),
         ) for page in pages]
         # An empty or partial listing already reports no removed page, so no unlisted page is asked about
-        _CHECK_LISTING.set((loader, {item.key for item in items}) if items and not gaps else None)
+        _CHECK_LISTING.set((loader, {item.key for item in items}, gaps) if items and not gaps else None)
         return index_change_check.SourceListing(
             items=items, complete=not gaps, gaps=gaps, id_family='confluence content id', attest_blockers=blockers,
             unchecked_note="Some indexed pages are not in the listing and are not confirmed as gone, "
@@ -1526,19 +1547,27 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
     def _is_unchecked_row(self, entry: Dict[str, Any]) -> bool:
         """True for a page that the listing lacks and that is not confirmed to have left the filters.
 
-        An index run keeps such a page, so the change check does not count it as removed.
+        An index run keeps such a page, so the change check does not count it as removed. A page that
+        could not be confirmed either way also adds a gap to the listing, so the check reports an
+        incomplete result.
         """
-        loader, listed = _CHECK_LISTING.get() or (None, None)
+        loader, listed, gaps = _CHECK_LISTING.get() or (None, None, None)
         if loader is None:
             return False
         page_id = str(entry['metadata']['id'])
         if page_id in listed:
             return False
         try:
-            return not self._page_has_left(loader, page_id)
+            left = self._page_has_left(loader, page_id)
         except Exception:
             logger.warning("Some Confluence page calls failed")
-            return True
+            left = None
+        gap = ("Some pages that the listing lacks could not be confirmed as removed, "
+               "because a Confluence call failed or its answer was incomplete.")
+        # The listing holds this same list and is compared after the last row is asked about
+        if left is None and gap not in gaps:
+            gaps.append(gap)
+        return not left
 
     @staticmethod
     def _in_listing_workers(call: Callable, items: list) -> list:
@@ -1651,7 +1680,8 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
         finally:
             # A run that fails later still names the skipped ids in its report
             for page_id in loader.skipped_page_ids:
-                self._track_skipped_document(f"page ID {page_id} (answered 404)", reason="error")
+                # The run goes on without the id, so the report counts it as skipped and not as failed
+                self._track_skipped_document(f"page ID {page_id} (answered 404)", reason="filtered")
 
     def _page_attachments(self, page_id: str) -> list:
         return (self.client.get_attachments_from_content(page_id) or {}).get('results') or []

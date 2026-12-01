@@ -100,9 +100,10 @@ class FakeConfluence:
             self.cursors[links["next"]] = (params, end)
         return {"results": [self._view(i, params["expand"]) for i in ids[start:end]], "_links": links}
 
-    def get_page_by_id(self, page_id, expand=None):
+    def get_page_by_id(self, page_id, expand=None, status=None):
         self._record("page", page_id, expand=expand)
-        if page_id not in self.pages:
+        # A read that names no status answers for a current page only
+        if page_id not in self.pages or (status != "any" and self.pages[page_id]["status"] != "current"):
             raise ApiError("no content", reason=http_error(404))
         return self._view(page_id, expand)
 
@@ -758,6 +759,7 @@ def test_staged_run_removes_only_pages_confirmed_as_left_and_their_attachments(m
     assert result["status"] == "ok"
     removed = sorted(adapter.deleted)
     assert removed == ["row-2", "row-5", "row-att2", "row-att5", "row-att7"]
+    assert unconfirmed_warnings(result["report"]) == kept_unconfirmed(1)
 
 
 @pytest.mark.parametrize("clean_index", [False, True], ids=["incremental", "clean"])
@@ -811,6 +813,8 @@ def test_run_report_names_every_skipped_page_id(monkeypatch, staging):
     assert skip_warnings(result["report"]) == expected
     assert skip_warnings(json.loads(adapter.meta["metadata"]["report"])) == expected
     assert "page ID 901 (answered 404)" in result["message"]
+    totals = result["report"]["totals"]
+    assert (totals["skipped"], totals["failed"]) == (len(gone), 0)
 
 
 @pytest.mark.parametrize("staging", [False, True], ids=["plain", "staged"])
@@ -852,6 +856,17 @@ ARCHIVED_ON = {"include_archived_content": True}
 BY_CQL, BY_LABEL = {"cql": "type=page"}, {"label": "l"}
 UNCHECKED_WARNING = ("Some indexed pages are not in the listing and are not confirmed as gone, "
                      "so they are not counted as removed.")
+UNCONFIRMED_GAP = ("Some pages that the listing lacks could not be confirmed as removed, "
+                   "because a Confluence call failed or its answer was incomplete.")
+
+
+def unconfirmed_warnings(report):
+    return [warning for warning in report.get("warnings", []) if warning.startswith("Pages that could not")]
+
+
+def kept_unconfirmed(count):
+    return [f"Pages that could not be confirmed as removed, because a Confluence call failed "
+            f"or its answer was incomplete: {count}. The index keeps them."]
 
 
 def second_page(unlisted=True, **fields):
@@ -889,12 +904,13 @@ def fail(method, error):
 
 
 def check_then_run(monkeypatch, client, config, clean_index):
-    """The report of a check, and the rows a staged index run of the same source then removes."""
+    """The report of a check, and the removed rows and the result of a staged index run of the same source."""
     rows = {key: row(key) for key in ("1", "2")}
     report = run_check(monkeypatch, client, config, rows)
     wrapper, adapter = index_wrapper(monkeypatch, client, rows=rows)
-    assert wrapper.index_data(index_name="idx", clean_index=clean_index, **config)["status"] == "ok"
-    return report, adapter.deleted
+    result = wrapper.index_data(index_name="idx", clean_index=clean_index, **config)
+    assert result["status"] == "ok"
+    return report, adapter.deleted, result
 
 
 @pytest.mark.parametrize("clean_index", [False, True], ids=["normal-run", "clean-index"])
@@ -913,18 +929,21 @@ def check_then_run(monkeypatch, client, config, clean_index):
     (SPACE, second_page(status="trashed")),
     ({**SPACE, "include_restricted_content": True}, second_page(status="archived")),
     (SPACE, changes(second_page(space={"key": "T"}), not_expanded, fail("restrictions", http_error(429)))),
+    ({**SPACE, **ARCHIVED_ON}, lambda client: client.pages.pop("2")),
 ], ids=["deleted", "left-space", "left-label", "left-cql", "left-space-cql",
         "left-label-not-a-saved-id", "left-cql-not-a-saved-id", "restricted", "restricted-not-expanded",
         "restricted-archived-allowed",
-        "archived", "trashed", "archived-restricted-allowed", "left-space-restriction-unknown"])
+        "archived", "trashed", "archived-restricted-allowed", "left-space-restriction-unknown",
+        "deleted-archived-allowed"])
 def test_page_confirmed_as_left_is_removed_by_the_check_and_the_run(monkeypatch, config, change, clean_index):
     client = FakeConfluence(page(1), page(2))
     change(client)
 
-    report, removed = check_then_run(monkeypatch, client, config, clean_index)
+    report, removed, result = check_then_run(monkeypatch, client, config, clean_index)
 
     assert counts(report) == ("needs_clean_reindex", 0, 0, 1, 1)
     assert removed == ["row-2"]
+    assert unconfirmed_warnings(result["report"]) == []
 
 
 @pytest.mark.parametrize("clean_index", [False, True], ids=["normal-run", "clean-index"])
@@ -939,21 +958,38 @@ def test_page_confirmed_as_left_is_removed_by_the_check_and_the_run(monkeypatch,
     ({**SPACE, **ARCHIVED_ON}, second_page(status="archived")),
     ({**SPACE, **ARCHIVED_ON}, second_page(status="trashed")),
     ({**BY_CQL, **ARCHIVED_ON}, changes(second_page(status="archived"), leave_cql)),
-    (SPACE, second_page(space={})),
-    (BY_CQL, changes(second_page(), lambda client: confirm_answers(client, {}))),
     (BY_CQL, changes(second_page(), lambda client: confirm_answers(client, {"results": None}))),
+    ({"page_ids": ["1", "2"], **ARCHIVED_ON}, second_page(status="archived")),
 ], ids=["space", "space-key-case", "label", "label-case", "label-list-in-part", "cql",
         "restricted-allowed", "archived-allowed", "trashed-allowed", "archived-cql-allowed",
-        "space-not-in-answer", "search-answer-without-results", "search-answer-with-null-results"])
-def test_unlisted_page_that_is_not_confirmed_as_left_is_kept(monkeypatch, config, change, clean_index):
+        "search-answer-with-null-results", "archived-saved-id-allowed"])
+def test_unlisted_page_that_the_filters_still_cover_is_kept(monkeypatch, config, change, clean_index):
     client = FakeConfluence(page(1), page(2))
     change(client)
 
-    report, removed = check_then_run(monkeypatch, client, config, clean_index)
+    report, removed, result = check_then_run(monkeypatch, client, config, clean_index)
 
     assert counts(report) == ("up_to_date", 0, 0, 0, 1)
-    assert report["warnings"][0] == UNCHECKED_WARNING
+    assert report["warnings"] == [UNCHECKED_WARNING]
     assert removed == []
+    assert unconfirmed_warnings(result["report"]) == []
+
+
+@pytest.mark.parametrize("clean_index", [False, True], ids=["normal-run", "clean-index"])
+@pytest.mark.parametrize("config, change", [
+    (SPACE, second_page(space={})),
+    (BY_CQL, changes(second_page(), lambda client: confirm_answers(client, {}))),
+], ids=["space-not-in-answer", "search-answer-without-results"])
+def test_page_with_an_incomplete_confirming_answer_is_kept_and_reported(monkeypatch, config, change, clean_index):
+    client = FakeConfluence(page(1), page(2))
+    change(client)
+
+    report, removed, result = check_then_run(monkeypatch, client, config, clean_index)
+
+    assert counts(report) == ("incomplete", 0, 0, 0, 1)
+    assert UNCONFIRMED_GAP in report["warnings"]
+    assert removed == []
+    assert unconfirmed_warnings(result["report"]) == kept_unconfirmed(1)
 
 
 def confirm_answers(client, body):
@@ -976,17 +1012,74 @@ def confirm_answers(client, body):
     (BY_CQL, "confirm", leave_cql),
     (SPACE, "restrictions", changes(second_page(**RESTRICTED), not_expanded)),
 ], ids=["read", "cql-search", "restriction-check"])
-def test_page_whose_confirming_call_fails_is_kept(monkeypatch, config, call, prepare, error, clean_index):
+def test_page_whose_confirming_call_fails_is_kept_and_reported(monkeypatch, config, call, prepare, error, clean_index):
     client = FakeConfluence(page(1), page(2))
     prepare(client)
     fail(call, error)(client)
 
-    report, removed = check_then_run(monkeypatch, client, config, clean_index)
+    report, removed, result = check_then_run(monkeypatch, client, config, clean_index)
 
-    assert counts(report) == ("up_to_date", 0, 0, 0, 1)
-    assert report["warnings"][0] == UNCHECKED_WARNING
+    assert counts(report) == ("incomplete", 0, 0, 0, 1)
+    assert report["warnings"].count(UNCONFIRMED_GAP) == 1
+    assert UNCHECKED_WARNING in report["warnings"]
     assert removed == []
+    assert unconfirmed_warnings(result["report"]) == kept_unconfirmed(1)
+    assert kept_unconfirmed(1)[0] in result["message"]
     assert call in [method for method, _ in client.calls]
+
+
+def test_unconfirmed_pages_are_counted_once_per_check_and_forgotten_by_the_next_run(monkeypatch):
+    client = FakeConfluence(page(1), page(2), page(3))
+    rows = {key: row(key) for key in ("1", "2", "3")}
+    client.unlisted.update(["2", "3"])
+    client.errors["page"] = http_error(429)
+
+    report = run_check(monkeypatch, client, SPACE, rows)
+    wrapper, adapter = index_wrapper(monkeypatch, client, rows=rows)
+    failed = wrapper.index_data(index_name="idx", **SPACE)
+    client.errors.clear()
+    later = wrapper.index_data(index_name="idx", **SPACE)
+
+    assert report["status"] == "incomplete"
+    assert report["warnings"].count(UNCONFIRMED_GAP) == 1
+    assert unconfirmed_warnings(failed["report"]) == kept_unconfirmed(2)
+    assert unconfirmed_warnings(later["report"]) == []
+    assert unconfirmed_warnings(json.loads(adapter.meta["metadata"]["report"])) == []
+
+
+def test_one_unconfirmed_page_holds_back_every_removal_of_the_check_only(monkeypatch):
+    client = FakeConfluence(page(1), page(3))
+    rows = {key: row(key) for key in ("1", "2", "3")}
+    client.unlisted.add("3")
+    client.errors[("page", "3")] = http_error(429)
+
+    report = run_check(monkeypatch, client, SPACE, rows)
+    wrapper, adapter = index_wrapper(monkeypatch, client, rows=rows)
+    result = wrapper.index_data(index_name="idx", **SPACE)
+
+    assert counts(report) == ("incomplete", 0, 0, 0, 1)
+    assert adapter.deleted == ["row-2"]
+    assert unconfirmed_warnings(result["report"]) == kept_unconfirmed(1)
+
+
+@pytest.mark.parametrize("condition", [
+    'text ~ "sort order by date"',
+    "text ~ 'sort order by date'",
+    'text ~ "a \\" order by date"',
+    'title ~ "order by" AND type=page',
+], ids=["double-quoted", "single-quoted", "escaped-quote", "quoted-before-other-clause"])
+@pytest.mark.parametrize("order_by", ["", " order by created", ' ORDER BY "created" desc'],
+                         ids=["no-order", "order", "quoted-order-field"])
+def test_order_by_inside_a_quoted_value_stays_in_the_condition(condition, order_by):
+    client = FakeConfluence(page(2))
+    loader = make_wrapper(client)._index_loader({"cql": condition + order_by})
+    scoped = make_wrapper(client)._index_loader({**SPACE, "cql": condition + order_by})
+
+    loader.filters_cover(page(2))
+
+    asked = [arguments["cql"] for method, arguments in client.calls if method == "search"]
+    assert asked == [f'id="2" AND ({condition})']
+    assert scoped.cql == f'space="S" AND (({condition})){order_by}'
 
 
 def test_confirming_search_is_limited_to_the_page_and_drops_the_order_clause(monkeypatch):

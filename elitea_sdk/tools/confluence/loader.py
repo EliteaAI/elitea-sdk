@@ -87,6 +87,8 @@ class EliteAConfluenceLoader(ConfluenceLoader):
         self.max_pages = 1000 if max_pages is None else max_pages
         # The saved page ids that the index run skipped on a 404
         self.skipped_page_ids: List[str] = []
+        # The count of unlisted pages that the index run keeps because it could not confirm that they left
+        self.unconfirmed_pages = 0
         self.ocr_languages = kwargs.get('ocr_languages')
         self.keep_markdown_format = kwargs.get('keep_markdown_format', True)
         self.keep_newlines = kwargs.get('keep_newlines', True)
@@ -107,9 +109,15 @@ class EliteAConfluenceLoader(ConfluenceLoader):
 
     @staticmethod
     def _split_order_by(cql: str) -> tuple:
-        """`cql` as (condition, order by clause). The clause is empty when `cql` has none."""
-        match = re.search(r'\s+order\s+by\s+.*$', cql, flags=re.IGNORECASE | re.DOTALL)
-        return (cql[:match.start()], cql[match.start():]) if match else (cql, '')
+        """`cql` as (condition, order by clause). The clause is empty when `cql` has none.
+
+        The words "order by" inside a quoted value are part of the condition.
+        """
+        # A quoted value is matched as a whole, so the search never looks for the clause inside it
+        parts = re.finditer(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(\s+order\s+by\s+.*$)''', cql,
+                            flags=re.IGNORECASE | re.DOTALL)
+        start = next((part.start() for part in parts if part.group(1)), len(cql))
+        return cql[:start], cql[start:]
 
     @classmethod
     def _space_scoped_cql(cls, space_key: str, cql: Optional[str], label: Optional[str],
@@ -142,12 +150,16 @@ class EliteAConfluenceLoader(ConfluenceLoader):
                      wait=wait_exponential(multiplier=1, min=self.min_retry_seconds, max=self.max_retry_seconds),
                      **options)(call)
 
-    def read_unless_gone(self, page_id: str, expand: str) -> List[dict]:
-        """A list with the answer for `page_id`, empty only on a 404. Any other failure raises after the retries."""
+    def read_unless_gone(self, page_id: str, expand: str, status: Optional[str] = None) -> List[dict]:
+        """A list with the answer for `page_id`, empty only on a 404. Any other failure raises after the retries.
+
+        Without a `status`, the client reads current pages only.
+        """
         read_page = self.with_retries(self.confluence.get_page_by_id, retry=retry_if_exception(
             lambda error: isinstance(error, Exception) and _error_status(error) != 404))
+        wanted = {'status': status} if status else {}
         try:
-            return [read_page(page_id=page_id, expand=expand)]
+            return [read_page(page_id=page_id, expand=expand, **wanted)]
         except Exception as error:
             if _error_status(error) != 404:
                 raise
