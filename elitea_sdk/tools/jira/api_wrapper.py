@@ -2290,6 +2290,23 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
             return False
         return not run.meta_existed or run.run_scope == run.last_run_scope
 
+    def _collect_orphan_candidates(self, indexed_data: Dict[str, Dict[str, Any]],
+                                   seen_keys: set) -> tuple:
+        """The rows to remove for the issues this run did not see: the issue rows, and the
+        comment and attachment rows of those issues. The count is of issue rows only.
+        """
+        orphan_ids, orphan_issue_count = super()._collect_orphan_candidates(indexed_data, seen_keys)
+        # The base list leaves out rows with a parent, so they would stay searchable after
+        # their issue is gone, and the change check does not look at them.
+        for parent, dependents in self._dependents_by_parent(indexed_data).items():
+            if parent in seen_keys:
+                continue
+            for key in dependents:
+                # A comment id can equal an issue id; one entry then holds the rows of both.
+                if key not in seen_keys:
+                    orphan_ids.extend(str(row_id) for row_id in indexed_data[key]['all_chunks'])
+        return orphan_ids, orphan_issue_count
+
     def _base_loader(self, **kwargs) -> Generator[Document, None, None]:
         """
         Base loader for Jira issues, used to load issues as documents.

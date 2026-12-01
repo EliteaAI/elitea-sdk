@@ -476,14 +476,19 @@ class TestMarkerAndScope:
                                  "project", "issuetype", "type"}
 
 
-def with_dependents(monkeypatch):
-    toolkit, jira, store = build_world(monkeypatch)
+def with_dependents(monkeypatch, adapter=StagedAdapter):
+    toolkit, jira, store = build_world(monkeypatch, adapter=adapter)
     for issue_id, key in ((101, "AAA-1"), (102, "AAA-2"), (103, "AAA-3")):
         jira.put(issue_id, key, attachment=[{"id": f"9{issue_id}", "filename": "note.txt"}])
     monkeypatch.setattr(JiraApiWrapper, "_get_attachment_bytes", lambda self, *a: b"attached")
     monkeypatch.setattr(JiraApiWrapper, "get_processed_comments_list_with_image_description",
                         lambda self, client, key, **kw: [{"id": f"c-{key}", "processed_content": "a comment"}])
     return toolkit, jira, store
+
+
+def stored_entry(row_ids, parent=-1):
+    return {"metadata": {}, "all_chunks": row_ids, IndexerKeywords.PARENT.value: parent,
+            IndexerKeywords.DEPENDENT_DOCS.value: []}
 
 
 def strip_recorded_scope(store):
@@ -646,3 +651,71 @@ class TestOrphanRemoval:
         assert attested(toolkit)
         assert len(before) == 9
         assert before <= store.ids()
+
+    @pytest.mark.parametrize("adapter, clean_index", [(StagedAdapter, False), (StagedAdapter, True),
+                                                      (PlainAdapter, True)],
+                             ids=["staged", "staged-clean-index", "plain-clean-index"])
+    def test_the_comments_and_attachments_of_an_issue_that_left_are_removed(self, monkeypatch, adapter,
+                                                                            clean_index):
+        toolkit, jira, store = with_dependents(monkeypatch, adapter=adapter)
+        index(toolkit, include_comments=True, include_attachments=True)
+        before = store.ids()
+        del jira.issues["102"]
+
+        index(toolkit, include_comments=True, include_attachments=True, clean_index=clean_index)
+
+        assert store.ids() == before - {"102", "attach_9102", "c-AAA-2"}
+        assert checked(toolkit)["status"] == check.STATUS_UP_TO_DATE
+
+    @pytest.mark.parametrize("clean_index", [False, True], ids=["full", "clean-index"])
+    def test_a_run_that_cannot_attest_keeps_the_comments_and_attachments(self, monkeypatch, clean_index):
+        toolkit, jira, store = with_dependents(monkeypatch)
+        index(toolkit, include_comments=True, include_attachments=True)
+        before = store.ids()
+        del jira.issues["102"]
+        del jira.issues["103"]["fields"]["summary"]
+
+        index(toolkit, include_comments=True, include_attachments=True, clean_index=clean_index)
+
+        assert not attested(toolkit)
+        assert before <= store.ids()
+
+    def test_a_run_without_the_dependent_flags_still_removes_the_stored_dependents(self, monkeypatch):
+        toolkit, jira, store = with_dependents(monkeypatch)
+        index(toolkit, include_comments=True, include_attachments=True)
+        before = store.ids()
+        del jira.issues["102"]
+
+        index(toolkit)
+
+        assert store.ids() == before - {"102", "attach_9102", "c-AAA-2"}
+
+    def test_a_comment_key_that_is_also_a_live_issue_id_keeps_the_live_issue(self, monkeypatch):
+        toolkit, jira, store = build_world(monkeypatch)
+        monkeypatch.setattr(JiraApiWrapper, "get_processed_comments_list_with_image_description",
+                            lambda self, client, key, **kw: [{"id": "103", "processed_content": "a comment"}]
+                            if key == "AAA-2" else [])
+        index(toolkit, include_comments=True)
+        del jira.issues["102"]
+
+        index(toolkit, include_comments=True)
+
+        assert attested(toolkit)
+        assert any(row["metadata"].get("issue_key") == "AAA-3" for row in store.rows.values())
+
+    def test_every_chunk_of_a_dependent_goes_with_its_issue_and_the_count_stays_in_issues(self):
+        toolkit = JiraApiWrapper.model_construct()
+        indexed = {
+            "101": stored_entry(["kept"]),
+            "c-1": stored_entry(["kept-comment"], parent="101"),
+            "102": stored_entry(["gone"]),
+            "c-2": stored_entry(["gone-comment-1", "gone-comment-2"], parent="102"),
+            "attach_9": stored_entry(["gone-attachment"], parent="102"),
+            "c-3": stored_entry(["left-behind"], parent="999"),
+            "c-4": stored_entry(["no-parent-id"], parent=None),
+        }
+
+        row_ids, issues = toolkit._collect_orphan_candidates(indexed, seen_keys={"101"})
+
+        assert sorted(row_ids) == ["gone", "gone-attachment", "gone-comment-1", "gone-comment-2", "left-behind"]
+        assert issues == 1
