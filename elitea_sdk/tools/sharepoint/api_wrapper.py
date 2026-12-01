@@ -1264,7 +1264,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
 
         library = None
         listed_ids = set()
-        # (gaps, listed, list_limit) when the file listing ended before the file limit
+        # (gaps, listed, list_limit) of a whole listing: the files ended before the file limit,
+        # or the run lists pages alone
         full_listing = None
         if limit_files > 0:
             all_files, library, list_limit, gaps = self._list_files_for_index(kwargs, track_skipped=True)
@@ -1286,6 +1287,10 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 logging.info("[SP-library] join: %s", library[2].as_dict())
             if kept < limit_files:
                 full_listing = (gaps, len(all_files), list_limit)
+        elif site_read is not None:
+            # The walk reports its own page limit and gaps, so the file listing guards have nothing to stop
+            pages = len(site_read.walk.pages)
+            full_listing = ([], pages, pages + 1)
 
         if site_read is not None:
             yield from self._site_page_documents(kwargs, site_read, library, listed_ids)
@@ -1377,6 +1382,16 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             # library. Clean index is the way to empty such an index on purpose.
             return False
         return not run.meta_existed or run.run_scope == run.last_run_scope
+
+    def _collect_orphan_candidates(self, indexed_data, seen_keys):
+        """The base clean-up list; a pages-only run offers only site page and linked document rows."""
+        scope = self._index_run.run_scope or {}
+        if scope.get('include_site_pages') and not (scope.get('limit_files') or 0) > 0:
+            # Such a run lists no library file, so it cannot tell which of the other rows are gone
+            seen_keys = seen_keys | {
+                key for key, entry in indexed_data.items()
+                if (entry.get('metadata') or {}).get('source_type') not in (SITE_PAGE_SOURCE, SITE_PAGE_LINK_SOURCE)}
+        return super()._collect_orphan_candidates(indexed_data, seen_keys)
 
     def _stored_marker(self, metadata, listed_digest=None):
         marker = str(metadata.get('updated_on') or '')

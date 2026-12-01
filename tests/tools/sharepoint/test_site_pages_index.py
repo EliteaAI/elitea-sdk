@@ -246,7 +246,20 @@ class TestOptionOn:
         documents = load(toolkit, limit_files=0)
 
         assert sorted(sections(documents)) == ["f2", "f3", "p1", "p2"]
-        assert backend.calls == [] and not toolkit._index_run.loader_attested
+        assert backend.calls == [] and toolkit._index_run.loader_attested
+
+    @pytest.mark.parametrize("backend, settings", [
+        (PagesBackend, {"include_onenote": True}),
+        (PagesBackend, {"include_site_pages": False}),
+        (lambda: Backend([]), {}),
+    ], ids=["onenote-on", "option-off", "no-page-reading"])
+    def test_a_run_without_files_cannot_remove_rows_in_these_cases(self, backend, settings):
+        toolkit = toolkit_for(backend())
+        toolkit._onenote_base_loader = lambda config: iter(())
+
+        load(toolkit, limit_files=0, **settings)
+
+        assert not toolkit._index_run.loader_attested
 
     def test_an_unreadable_navigation_warns_and_puts_every_item_in_the_fallback_section(self):
         toolkit = toolkit_for(PagesBackend(), navigation=False)
@@ -422,6 +435,58 @@ class TestIndexRun:
         for name in ("_is_scheduled_run", "_log_tool_event", "_emit_index_event"):
             monkeypatch.setattr(SharepointApiWrapper, name, lambda self, *a, **kw: False)
         return toolkit, backend, store
+
+    @staticmethod
+    def index(world, **settings):
+        """One index run with site pages on, then the stored rows by item id."""
+        toolkit, _, store = world
+        toolkit.index_data(index_name=INDEX_NAME, include_site_pages=True, **settings)
+        return {row["metadata"]["id"]: row["metadata"] for row in store.data_rows()}
+
+    @pytest.mark.parametrize("limit_files", [0, -1])
+    def test_pages_only_runs_keep_the_rows_of_listed_files(self, world, limit_files):
+        self.index(world)
+        self.index(world, limit_files=limit_files)
+
+        rows = self.index(world, limit_files=limit_files)
+
+        assert sorted(rows) == ["f1", "f2", "f3", "p1", "p2"] and "source_type" not in rows["f1"]
+
+    def test_a_second_pages_only_run_removes_a_gone_page_and_a_gone_linked_document(self, world):
+        self.index(world)
+        world[1].pages = {"Home.aspx": ("p1", [LISTED])}
+
+        after_the_settings_change = self.index(world, limit_files=0)
+        rows = self.index(world, limit_files=0)
+
+        assert sorted(after_the_settings_change) == ["f1", "f2", "f3", "p1", "p2"]
+        assert sorted(rows) == ["f1", "f2", "p1"]
+
+    def test_a_pages_only_run_with_an_unreadable_page_removes_nothing(self, world):
+        self.index(world)
+        self.index(world, limit_files=0)
+        world[1].pages = {"Home.aspx": ("p1", [LISTED]), "Travel.aspx": ("p2", None)}
+
+        rows = self.index(world, limit_files=0)
+
+        assert sorted(rows) == ["f1", "f2", "f3", "p1", "p2"]
+
+    def test_a_pages_only_run_that_finds_no_page_fails_and_removes_nothing(self, world):
+        toolkit, backend, store = world
+        self.index(world)
+        self.index(world, limit_files=0)
+        toolkit.vector_adapter.discard_run = MagicMock()
+        backend.pages = {}
+
+        result = toolkit.index_data(index_name=INDEX_NAME, include_site_pages=True, limit_files=0)
+
+        assert result["status"] == "error" and len(store.data_rows()) == 5
+
+    def test_a_run_that_lists_files_removes_a_file_that_is_gone(self, world):
+        self.index(world)
+        world[1].files = world[1].files[1:]
+
+        assert sorted(self.index(world)) == ["f2", "f3", "p1", "p2"]
 
     def test_the_run_report_holds_the_warnings_and_the_page_note(self, world):
         toolkit = world[0]
