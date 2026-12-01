@@ -2285,8 +2285,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
         if run is None or gaps or failed:
             return False
         if listed == 0 and self._has_previous_index_run():
-            # An empty result can come from a lost permission. Clean index is the way to empty
-            # such an index on purpose.
+            # An empty result can come from a lost permission, so the run keeps the rows.
             return False
         return not run.meta_existed or run.run_scope == run.last_run_scope
 
@@ -2312,6 +2311,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
         Base loader for Jira issues, used to load issues as documents.
         Uses the existing Jira client instance to fetch and process issues.
         After the last issue it reports completion when `_run_may_remove_orphans` allows it.
+        It logs a listing gap or a failed issue, and the run result names each failed issue.
         """
         client = self._get_client()
 
@@ -2376,6 +2376,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                             yield issue_doc
                         else:
                             failed += 1
+                            self._track_skipped_document(issue.get('key', 'unknown'), reason="error")
                     except Exception as e:
                         failed += 1
                         issue_key = issue.get('key', 'unknown')
@@ -2386,6 +2387,11 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
             logger.error(f"Error loading Jira issues: {str(e)}")
             raise ToolException(f"Unable to load Jira issues: {str(e)}")
 
+        # A gap text can hold a configured value, so the log lines are fixed.
+        if gaps:
+            logger.warning("Jira index run cannot remove unseen issues: the listing is incomplete")
+        if failed:
+            logger.warning("Jira index run cannot remove unseen issues: some issues failed to process")
         if self._run_may_remove_orphans(gaps, listed, failed):
             self._attest_loader_completion()
 

@@ -542,7 +542,7 @@ class TestOrphanRemoval:
         assert not attested(toolkit)
         assert "102" in store.ids()
 
-    def test_a_listing_gap_keeps_every_issue(self, monkeypatch):
+    def test_a_listing_gap_keeps_every_issue(self, monkeypatch, caplog):
         toolkit, jira, store = build_world(monkeypatch, "2")
         index(toolkit)
         del jira.issues["102"]
@@ -551,6 +551,8 @@ class TestOrphanRemoval:
         index(toolkit)
 
         self._assert_kept(toolkit, store)
+        assert "cannot remove unseen issues: the listing is incomplete" in caplog.text
+        assert "issues failed to process" not in caplog.text
 
     def test_an_issue_that_leaves_a_read_page_while_paging_is_a_gap(self, monkeypatch):
         toolkit, jira, _ = build_world(monkeypatch, "2")
@@ -581,7 +583,7 @@ class TestOrphanRemoval:
         self._assert_kept(toolkit, store)
 
     @pytest.mark.parametrize("how", ["no-document", "raises"])
-    def test_an_issue_that_cannot_become_a_document_keeps_every_issue(self, world, monkeypatch, how):
+    def test_an_issue_that_cannot_become_a_document_keeps_every_issue(self, world, monkeypatch, caplog, how):
         toolkit, jira, store = world
         index(toolkit)
         del jira.issues["102"]
@@ -597,9 +599,12 @@ class TestOrphanRemoval:
 
             monkeypatch.setattr(JiraApiWrapper, "_process_issue_for_indexing", raise_for_one)
 
-        index(toolkit)
+        result = index(toolkit)
 
         self._assert_kept(toolkit, store)
+        assert "Could not be processed (1): AAA-3" in str(result)
+        assert "cannot remove unseen issues: some issues failed to process" in caplog.text
+        assert "the listing is incomplete" not in caplog.text
 
     def test_an_empty_result_after_an_earlier_run_keeps_every_issue(self, world):
         toolkit, jira, store = world
