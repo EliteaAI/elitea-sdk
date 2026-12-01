@@ -412,6 +412,12 @@ class TestSettings:
             with pytest.raises(ValidationError):
                 model(site_pages_limit=limit)
 
+    def test_the_option_promises_section_metadata_for_files_and_site_pages(self):
+        _, setting = toolkit_for(PagesBackend())._index_tool_params()["include_site_pages"]
+
+        assert ("Every indexed file and site page gets the metadata section_path, section and "
+                "linked_from.") in setting.description
+
     @pytest.mark.parametrize("settings, expected", [({}, None), ({"read_site_navigation": True}, True)])
     def test_the_credential_setting_reaches_the_toolkit(self, settings, expected):
         toolkit = SharepointApiWrapper(site_url=SITE, token="t", scopes=["Sites.Read.All"], llm=None, **settings)
@@ -532,6 +538,22 @@ class TestIndexRun:
                 "full run can delete them.") in report["reason"]
         assert "Site pages are not checked" in report["warnings"]
         assert "OneNote" not in json.dumps(report)
+
+    @pytest.mark.parametrize("settings, ending", [
+        ({"include_site_pages": True},
+         "Site pages are not checked, so changes there are not reported."),
+        ({"include_site_pages": False, "include_onenote": True},
+         "OneNote pages and site pages are not checked, so changes there are not reported. Site pages are left "
+         "in the index although Include site pages is off."),
+    ], ids=["site-pages-on", "site-pages-off-onenote-on"])
+    def test_the_change_check_ends_with_the_reason_for_the_site_pages_it_left_out(
+            self, world, monkeypatch, settings, ending):
+        toolkit = world[0]
+        toolkit.index_data(index_name=INDEX_NAME, include_site_pages=True)
+        monkeypatch.setattr(SharepointApiWrapper, "_stored_index_configuration",
+                            staticmethod(lambda metadata: settings))
+
+        assert toolkit.check_for_changes(INDEX_NAME)["reason"].endswith(ending)
 
     def test_a_linked_file_listed_after_the_option_is_turned_off_loses_the_link_source_type(self, world):
         toolkit, backend, store = world

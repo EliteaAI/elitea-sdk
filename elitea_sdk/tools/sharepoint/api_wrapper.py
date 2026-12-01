@@ -1216,9 +1216,9 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 ),
                 default=None)),
             "include_site_pages": (Optional[bool], Field(
-                description="Also index the site pages and the documents they link to. Every indexed item "
-                            "gets the metadata section_path, section and linked_from. Needs delegated "
-                            "Microsoft Graph access.",
+                description="Also index the site pages and the documents they link to. Every indexed file "
+                            "and site page gets the metadata section_path, section and linked_from. Needs "
+                            "delegated Microsoft Graph access.",
                 default=False)),
             "site_pages_start": (Optional[str], Field(
                 description="Used with include_site_pages. A page URL or server-relative .aspx path indexes "
