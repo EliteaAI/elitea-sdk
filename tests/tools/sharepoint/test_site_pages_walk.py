@@ -470,8 +470,10 @@ class TestSettings:
     ])
     def test_a_usable_start_becomes_a_server_relative_path(self, start, limit, expected):
         settings = site_pages.read_settings(SITE, start=start, limit=limit)
+        expected_path, expected_limit = expected
 
-        assert (settings.start_path, settings.limit) == expected
+        assert settings.start_path == expected_path
+        assert settings.limit == expected_limit
 
     def test_linked_from_lists_at_most_twenty_pages_in_a_stable_order(self):
         urls = [f"{SITE}/SitePages/{n:02}.aspx" for n in range(25)]

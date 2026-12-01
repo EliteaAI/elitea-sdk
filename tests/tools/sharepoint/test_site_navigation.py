@@ -79,6 +79,45 @@ class TestSections:
 
         assert navigation.document_sections(find_item) == ({}, unchecked)
 
+    def test_viewer_links_give_each_document_the_section_of_its_node(self):
+        viewer = "/sites/x/_layouts/15/Doc.aspx"
+        travel = f"{viewer}?sourcedoc=%7B11111111-1111-1111-1111-111111111111%7D&action=default"
+        leave = f"{viewer}?SourceDoc=%7B22222222-2222-2222-2222-222222222222%7D"
+        again = f"{viewer}?sourcedoc=%7B11111111-1111-1111-1111-111111111111%7D&action=edit"
+        library = "/sites/x/Shared%20Documents/Forms/AllItems.aspx"
+        pay = f"{library}?ID=%2Fsites%2Fx%2FShared%20Documents%2FPay.pdf&parent=%2Fsites%2Fx"
+        tax = f"{library}?id=%2Fsites%2Fx%2FShared%20Documents%2FTax.pdf"
+        menu = {"Nodes": [node("Travel", travel), node("Leave", leave), node("Again", again),
+                          node("Pay", pay), node("Tax", tax)]}
+        items = {f"https://tenant.sharepoint.com{link}": {"id": item_id}
+                 for link, item_id in ((travel, "travel"), (leave, "leave"), (pay, "pay"), (tax, "tax"))}
+        navigation, _, _ = read(answer(body=menu))
+        find_item = MagicMock(side_effect=items.get)
+
+        found, unchecked = navigation.document_sections(find_item)
+
+        assert found == {"travel": ("Travel", "Travel"), "leave": ("Leave", "Leave"),
+                         "pay": ("Pay", "Pay"), "tax": ("Tax", "Tax")}
+        assert unchecked == 0
+        assert [call.args[0] for call in find_item.call_args_list] == list(items)
+
+    @pytest.mark.parametrize("query", ["?web=1", "?ID=5", "?id=", "?sourcedoc="])
+    def test_a_page_link_with_a_query_that_names_no_document_is_still_that_page(self, query):
+        menu = {"Nodes": [node("News", f"/sites/x/SitePages/News.aspx{query}")]}
+        navigation, _, _ = read(answer(body=menu))
+        find_item = MagicMock()
+
+        assert navigation.first_section([f"{SITE}/SitePages/News.aspx"]) == ("News", "News")
+        assert navigation.document_sections(find_item) == ({}, 0)
+        find_item.assert_not_called()
+
+    @pytest.mark.parametrize("site", [SITE, f"{SITE}/"])
+    def test_a_link_without_a_leading_slash_is_relative_to_the_site(self, site):
+        menu = {"Nodes": [node("News", "SitePages/News.aspx")]}
+        navigation, _, _ = read(answer(body=menu), site=site)
+
+        assert navigation.first_section([f"{SITE}/SitePages/News.aspx"]) == ("News", "News")
+
     @pytest.mark.parametrize("urls", [
         [], [f"{SITE}/SitePages/Outside.aspx"], [f"{SITE}/SitePages/Untitled.aspx"],
         ["https://example.com/SitePages/A.aspx"], ["not a url"],

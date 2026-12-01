@@ -10,7 +10,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import unquote, urljoin
+from urllib.parse import parse_qs, unquote, urljoin
 
 import requests
 
@@ -39,18 +39,27 @@ class _Unreadable(Exception):
     """Carries the fixed reason a warning shows; never a response body or a URL."""
 
 
-def _key(url: str) -> Optional[Tuple[str, str]]:
-    """One form for a navigation link and a page URL: host and decoded path, without case or query."""
+def _key(url: str) -> Optional[Tuple[str, str, str]]:
+    """One form for a navigation link and a page URL, without case: host, decoded path and the
+    document the query names, or "".
+
+    The query names a document with ``sourcedoc``, or with an ``id`` that is a server-relative path.
+    Every other query is left out, so a page link that has one is still that page.
+    """
     parts = https_parts(url)
     if parts is None:
         return None
-    return parts.hostname, unquote(parts.path).rstrip("/").casefold()
+    query = {name.lower(): values[0] for name, values in parse_qs(parts.query).items()}
+    # a number in `id` is a list item of the page itself, not a document
+    path_id = query.get("id", "")
+    document = query.get("sourcedoc") or (path_id if path_id.startswith("/") else "")
+    return parts.hostname, unquote(parts.path).rstrip("/").casefold(), document.casefold()
 
 
 @dataclass
 class SiteNavigation:
     # key of a linked URL -> its section; the first node in menu order wins
-    sections: Dict[Tuple[str, str], Section] = field(default_factory=dict)
+    sections: Dict[Tuple[str, str, str], Section] = field(default_factory=dict)
     # the linked URLs as written, for the documents among them
     links: List[str] = field(default_factory=list)
     warning: Optional[str] = None
@@ -66,11 +75,13 @@ class SiteNavigation:
     def document_sections(self, find_item: Callable[[str], Optional[dict]]) -> Tuple[Dict[str, Section], int]:
         """The sections of the documents the navigation links to, by drive item id.
 
-        The second value counts the links ``find_item`` could not answer for.
+        A link is taken for a document when its path is no ``.aspx`` page, or when its query names a
+        document, as a viewer link does. The second value counts the links ``find_item`` could not
+        answer for.
         """
         found: Dict[str, Section] = {}
         unchecked = 0
-        documents = [url for url in self.links if not _key(url)[1].endswith(".aspx")]
+        documents = [url for url in self.links if _key(url)[2] or not _key(url)[1].endswith(".aspx")]
         for url in documents[:MAX_LINKED_DOCUMENTS]:
             try:
                 item = find_item(url)
@@ -99,7 +110,8 @@ def _map_nodes(site_url: str, top: List[dict]) -> SiteNavigation:
         link = node.get("SimpleUrl")
         if titles and isinstance(link, str) and link.strip():
             try:
-                url = urljoin(site_url, link.strip())
+                # without the final slash the join drops the last segment of the site path
+                url = urljoin(f"{site_url.rstrip('/')}/", link.strip())
             except ValueError:
                 url = ""
             key = _key(url)
