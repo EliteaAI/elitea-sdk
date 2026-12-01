@@ -3,7 +3,7 @@
     "private": false,
     "elitea_title": "postman"
   },
-  "collection_id": "${POSTMAN_COLLECTION_ID:52159169-cd51d7b0-55f2-4355-8684-427e5e2fe2e0}",
+  "collection_id": "${POSTMAN_COLLECTION_ID:52159169-d46cd9ca-259f-4fb1-9304-ff07f0a532b4}",
   "workspace_id": "${POSTMAN_WORKSPACE_ID:8d10763d-3e34-4a59-8316-db29aad206cc}",
   "base_url": "https://api.getpostman.com",
   "environment_config": {
