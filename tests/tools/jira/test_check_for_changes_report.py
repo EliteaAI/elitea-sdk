@@ -6,7 +6,7 @@ from elitea_sdk.tools import index_change_check as check
 from . import test_check_for_changes as shared
 from .test_check_for_changes import MARCH, build_world, checked, index
 
-# The one `world` fixture of the shared test module, bound under the same name for pytest.
+# The fixture of the shared test module, bound under its own name so pytest finds it here.
 world = shared.world
 
 EMPTY_GROUPS = {"added": [], "changed": [], "removed": []}
