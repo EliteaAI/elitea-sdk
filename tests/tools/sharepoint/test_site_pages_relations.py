@@ -1,0 +1,448 @@
+"""Relations between the documents of a SharePoint index run with site pages: the run, the stamp and the tool."""
+import json
+from unittest.mock import MagicMock
+
+import pytest
+from langchain_core.tools import ToolException
+
+from elitea_sdk.runtime.tools.vectorstore_base import VectorStoreWrapperBase
+from elitea_sdk.tools.sharepoint import api_wrapper
+from elitea_sdk.tools.sharepoint.api_wrapper import SharepointApiWrapper, read_related_sections
+from tests.tools.sharepoint.helpers import SITE, listed_file, toolkit_with
+from tests.tools.sharepoint.test_site_pages_index import (
+    EXTRA, HOME, LISTED, TRAVEL, PagesBackend, menu, toolkit_for)  # noqa: F401 - menu is an autouse fixture
+from tests.tools.test_clean_index_after_change_check import INDEX_NAME, FakeVectorStore, StagedAdapter
+from tests.tools.test_indexing_report import ReportKind, category, group
+
+pymupdf = pytest.importorskip("pymupdf")  # the PDF the run downloads is parsed for real; needs the tools extra
+
+POLICY = "Policy.pdf"
+POLICY_URL = f"{SITE}/Lib/{POLICY}"
+RELATION_KEYS = ("related_docs", "referenced_by")
+
+
+class StampingAdapter(StagedAdapter):
+    """A staged adapter whose row stamp merges the keys and records each call."""
+
+    def __init__(self):
+        super().__init__()
+        self.stamps = []
+        self.fail_with = None
+
+    def stamp_source_target(self, vectorstore_wrapper, row_ids, source_target):
+        if self.fail_with:
+            raise self.fail_with
+        self.stamps.append((list(row_ids), dict(source_target)))
+        for row_id in row_ids:
+            vectorstore_wrapper.vectorstore.rows[row_id]["metadata"].update(source_target)
+        return len(row_ids)
+
+
+def pdf_bytes():
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 72), "Travel policy of the company", fontsize=11)
+    return doc.tobytes()
+
+
+class World:
+    def __init__(self, monkeypatch):
+        self.backend = PagesBackend()
+        read_text_file = self.backend.load_file_content_in_bytes
+        self.backend.load_file_content_in_bytes = lambda path: (
+            pdf_bytes() if path.lower().endswith(".pdf") else read_text_file(path))
+        # a.txt names a document that exists and one that does not; the PDF gets its section links below
+        self.backend.files.append(listed_file(POLICY, file_id="f4"))
+        self.pdf_links = [(LISTED, "Linked"), (f"{SITE}/Lib/later.txt", "Later")]
+        self.pdf_reads = []
+        toolkit = toolkit_with(self.backend)
+        toolkit.read_site_navigation = True
+        self.store = FakeVectorStore()
+        self.adapter = StampingAdapter()
+        for name, value in (("vectorstore", self.store), ("vector_adapter", self.adapter), ("toolkit_id", None),
+                            ("max_docs_per_add", 100), ("embeddings", None), ("llm", None)):
+            object.__setattr__(toolkit, name, value)
+        monkeypatch.setattr(VectorStoreWrapperBase, "_ensure_vectorstore_initialized", lambda self: None)
+        monkeypatch.setattr(VectorStoreWrapperBase, "get_indexed_count",
+                            lambda self, name: len(self.vectorstore.data_rows()))
+        for name in ("_is_scheduled_run", "_log_tool_event", "_emit_index_event"):
+            monkeypatch.setattr(SharepointApiWrapper, name, lambda self, *a, **kw: False)
+
+        def section_links(content, names):
+            self.pdf_reads.append(tuple(names))
+            return list(self.pdf_links)
+
+        monkeypatch.setattr(api_wrapper, "section_links", section_links)
+        original = SharepointApiWrapper._file_metadata
+
+        def file_metadata(file):
+            metadata = original(file)
+            if metadata.get("Name") == "a.txt":
+                metadata["related_documents"] = "linked.txt; Missing.docx"
+            return metadata
+
+        monkeypatch.setattr(SharepointApiWrapper, "_file_metadata", staticmethod(file_metadata))
+        self.toolkit = toolkit
+
+    def index(self, **settings):
+        report = self.toolkit.index_data(index_name=INDEX_NAME, include_site_pages=True, **settings)["report"]
+        return report, {row["metadata"]["id"]: row["metadata"] for row in self.store.data_rows()}
+
+
+@pytest.fixture
+def world(monkeypatch):
+    return World(monkeypatch)
+
+
+def ids(stored):
+    return {piece for piece in stored.split("; ") if piece}
+
+
+class TestIndexRunRelations:
+    def test_a_run_stamps_both_directions_and_reports_the_links_it_could_not_match(self, world):
+        report, rows = world.index()
+
+        # p1 links f2, f3 and p2; p2 links f3; the PDF links f2; a.txt names linked.txt by its list field
+        assert ids(rows["p1"]["related_docs"]) == {"f2", "f3", "p2"}
+        assert ids(rows["f2"]["referenced_by"]) == {"p1", "f1", "f4"}
+        assert rows["f4"]["related_docs"] == "f2"
+        assert ids(rows["f3"]["referenced_by"]) == {"p1", "p2"}
+        assert ids(rows["f1"]["related_docs"]) == {"f2"}
+        unmatched = json.dumps(group(report, ReportKind.INDEXED, "related_links_unmatched"))
+        assert "a.txt: Missing.docx" in unmatched and "Policy.pdf: Later" in unmatched
+
+    def test_the_run_keeps_the_map_in_the_index_record(self, world):
+        world.index()
+
+        meta = world.toolkit.get_index_meta(INDEX_NAME)["metadata"]
+        decoded = api_wrapper.decode_map(SharepointApiWrapper._stored_run_fact(meta, "relation_map"))
+
+        assert decoded is not None
+        edges, pdf_links = decoded
+        assert set(edges["p1"]) >= {"f2", "f3", "p2"}
+        assert pdf_links == {"f4": world.pdf_links}
+
+    def test_a_second_run_with_no_change_stamps_and_embeds_nothing(self, world):
+        world.index()
+        stamps = len(world.adapter.stamps)
+        embedded = {row_id for row_id, row in world.store.rows.items() if row in world.store.data_rows()}
+        assert world.store.chunks_of("f4")[0]["metadata"]["related_sections_read"]
+
+        _, rows = world.index()
+
+        assert len(world.adapter.stamps) == stamps
+        assert rows["p1"]["related_docs"]
+        # a row embedded again would have a new row id
+        assert {row_id for row_id, row in world.store.rows.items() if row in world.store.data_rows()} == embedded
+
+    def test_a_pdf_that_is_not_downloaded_again_keeps_its_links(self, world):
+        world.index()
+        reads = len(world.pdf_reads)
+
+        _, rows = world.index()
+
+        assert len(world.pdf_reads) == reads
+        assert rows["f4"]["related_docs"] == "f2"
+
+    def test_a_target_added_later_matches_a_link_the_pdf_kept(self, world):
+        world.index()
+        world.backend.files.append(listed_file("later.txt", file_id="f5"))
+        reads = len(world.pdf_reads)
+
+        report, rows = world.index()
+
+        assert len(world.pdf_reads) == reads
+        assert ids(rows["f4"]["related_docs"]) == {"f2", "f5"}
+        assert rows["f5"]["referenced_by"] == "f4"
+        assert "Later" not in json.dumps(group(report, ReportKind.INDEXED, "related_links_unmatched"))
+
+    def test_a_document_that_loses_its_last_link_gets_an_empty_value(self, world):
+        world.index()
+        world.backend.files = [f for f in world.backend.files if f["Name"] != "linked.txt"]
+        world.backend.pages = {"Home.aspx": ("p1", [EXTRA, TRAVEL]), "Travel.aspx": ("p2", [EXTRA])}
+
+        _, rows = world.index()
+
+        assert "f2" not in rows
+        assert rows["f1"]["related_docs"] == "" and rows["f4"]["related_docs"] == ""
+
+    def test_the_links_of_one_run_do_not_reach_the_next_run_of_the_wrapper(self, world):
+        world.index()
+        world.pdf_links = []
+        world.backend.files = [f for f in world.backend.files if f["Name"] != POLICY]
+
+        _, rows = world.index()
+
+        assert "f4" not in rows
+        assert POLICY_URL not in rows["f2"]["referenced_by"]
+
+    def test_a_pdf_stored_without_the_section_mark_is_downloaded_again(self, world):
+        world.index()
+        for row in world.store.data_rows():
+            row["metadata"].pop("related_sections_read", None)
+        reads = len(world.pdf_reads)
+
+        world.index()
+
+        assert len(world.pdf_reads) == reads + 1
+
+    def test_other_section_names_download_the_pdf_again(self, world):
+        world.index()
+        reads = world.pdf_reads[:]
+
+        world.index(related_sections=["Annex"])
+
+        assert reads == [("Related artifacts", "Related documents")]
+        assert world.pdf_reads[-1] == ("Annex",)
+
+    def test_an_unreadable_pdf_section_warns_and_is_read_again_by_the_next_run(self, world, monkeypatch):
+        def broken(content, names):
+            raise ValueError("broken pdf")
+
+        monkeypatch.setattr(api_wrapper, "section_links", broken)
+
+        report, rows = world.index()
+
+        assert "related_sections_read" not in rows["f4"]
+        assert "The related section of 1 PDF(s) could not be read" in report["warnings"]
+
+    def test_an_empty_section_list_reads_no_pdf_section(self, world):
+        _, rows = world.index(related_sections=[])
+
+        assert world.pdf_reads == []
+        assert not rows["f4"].get("related_docs") and "related_sections_read" not in rows["f4"]
+
+
+class TestOptionOff:
+    def test_a_run_without_site_pages_relates_nothing_and_stamps_nothing(self, world):
+        result = world.toolkit.index_data(index_name=INDEX_NAME)
+        rows = {row["metadata"]["id"]: row["metadata"] for row in world.store.data_rows()}
+
+        assert all(key not in row for row in rows.values() for key in RELATION_KEYS)
+        assert world.adapter.stamps == [] and world.pdf_reads == []
+        meta = world.toolkit.get_index_meta(INDEX_NAME)["metadata"]
+        assert SharepointApiWrapper._stored_run_fact(meta, "relation_map") is None
+        assert "related_links_unmatched" not in json.dumps(result)
+
+    def test_the_default_section_names_leave_the_scope_as_it_was(self, world):
+        world.index()
+        meta = world.toolkit.get_index_meta(INDEX_NAME)["metadata"]
+
+        assert "related_sections" not in SharepointApiWrapper._stored_last_run_scope(meta)
+
+    def test_other_section_names_are_part_of_the_scope(self, world):
+        world.index(related_sections=["Annex", "Links"])
+        meta = world.toolkit.get_index_meta(INDEX_NAME)["metadata"]
+
+        assert SharepointApiWrapper._stored_last_run_scope(meta)["related_sections"] == ["annex", "links"]
+
+
+class TestRelatedSectionsSetting:
+    @pytest.mark.parametrize("value", ["Related artifacts", 5, [3], ["a"] * 11, ["x" * 81], {"a": 1}])
+    def test_a_bad_value_is_refused_with_status_400(self, value):
+        with pytest.raises(ToolException) as raised:
+            read_related_sections(value)
+
+        assert raised.value.status_code == 400
+
+    @pytest.mark.parametrize("value", ["Related artifacts", 5, ["a"] * 11, ["x" * 81]])
+    def test_a_bad_value_stops_the_run_before_any_listing(self, world, value):
+        with pytest.raises(ToolException):
+            world.toolkit.index_data(index_name=INDEX_NAME, include_site_pages=True, related_sections=value)
+
+        assert world.backend.page_requests == [] and world.backend.content_reads == []
+
+    def test_none_gives_the_default_names_and_an_empty_list_none(self):
+        assert read_related_sections(None) == ("Related artifacts", "Related documents")
+        assert read_related_sections([]) == ()
+
+    def test_names_at_the_caps_pass_and_a_repeat_in_other_case_counts_once(self):
+        assert len(read_related_sections([f"name {number}" for number in range(10)])) == 10
+        assert read_related_sections(["x" * 80]) == ("x" * 80,)
+        assert read_related_sections([" Annex ", "ANNEX"]) == ("Annex",)
+
+
+class TestRelationFailures:
+    def test_a_failed_stamp_keeps_the_run_complete_and_warns_once(self, world):
+        world.adapter.fail_with = RuntimeError("store down")
+
+        report, rows = world.index()
+
+        assert sorted(rows) == ["f1", "f2", "f3", "f4", "p1", "p2"]
+        assert report["status"] != "failed"
+        assert [w for w in report["warnings"] if w.startswith("Links between documents could not be written")]
+
+    def test_a_failed_row_read_keeps_the_run_complete_and_warns(self, world, monkeypatch):
+        read_rows = SharepointApiWrapper._get_indexed_data
+        stamp = SharepointApiWrapper._stamp_relations
+        stamping = []
+
+        def read(self, index_name):
+            if stamping:
+                raise RuntimeError("read failed")
+            return read_rows(self, index_name)
+
+        def stamp_with_failing_read(self, run):
+            stamping.append(True)
+            return stamp(self, run)
+
+        monkeypatch.setattr(SharepointApiWrapper, "_get_indexed_data", read)
+        monkeypatch.setattr(SharepointApiWrapper, "_stamp_relations", stamp_with_failing_read)
+
+        report, rows = world.index()
+
+        assert sorted(rows) == ["f1", "f2", "f3", "f4", "p1", "p2"]
+        assert [w for w in report["warnings"] if w.startswith("Links between documents could not be written")]
+
+    def test_a_failed_join_keeps_the_old_map_and_warns(self, world, monkeypatch):
+        world.index()
+        before = world.toolkit.get_index_meta(INDEX_NAME)["metadata"]
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("join failed")
+
+        monkeypatch.setattr(SharepointApiWrapper, "_join_relations", fail)
+
+        report, _ = world.index()
+
+        assert [w for w in report["warnings"] if w.startswith("Links between documents could not be computed")]
+        after = world.toolkit.get_index_meta(INDEX_NAME)["metadata"]
+        assert SharepointApiWrapper._stored_run_fact(after, "relation_map") == \
+            SharepointApiWrapper._stored_run_fact(before, "relation_map")
+
+
+class TestGetRelatedDocuments:
+    def test_depth_outside_one_and_two_is_refused_before_any_read(self, world, monkeypatch):
+        read = MagicMock()
+        monkeypatch.setattr(SharepointApiWrapper, "get_index_meta", read)
+
+        for depth in (0, 3, True, "1"):
+            with pytest.raises(ToolException):
+                world.toolkit.get_related_documents(INDEX_NAME, "p1", depth)
+
+        read.assert_not_called()
+
+    @pytest.mark.parametrize("index_name, document", [("", "p1"), (INDEX_NAME, " "), (None, "p1"), (INDEX_NAME, 5)])
+    def test_an_empty_or_wrong_argument_is_refused(self, world, index_name, document):
+        with pytest.raises(ToolException):
+            world.toolkit.get_related_documents(index_name, document)
+
+    def test_an_unknown_index_is_refused(self, world):
+        with pytest.raises(ToolException, match="not found"):
+            world.toolkit.get_related_documents("nothing", "p1")
+
+    def test_an_index_without_a_map_is_refused(self, world):
+        world.toolkit.index_data(index_name=INDEX_NAME)
+
+        with pytest.raises(ToolException, match="holds no document relations"):
+            world.toolkit.get_related_documents(INDEX_NAME, "p1")
+
+    def test_a_document_that_is_not_in_the_index_is_refused(self, world):
+        world.index()
+
+        with pytest.raises(ToolException, match="is not in index"):
+            world.toolkit.get_related_documents(INDEX_NAME, "nowhere.docx")
+
+    def test_depth_one_gives_both_directions_with_name_url_and_section(self, world):
+        world.index()
+
+        result = world.toolkit.get_related_documents(INDEX_NAME, "f2")
+
+        found = {(item["id"], item["direction"]) for item in result["related"]}
+        assert found == {("p1", "referenced_by"), ("f1", "referenced_by"), ("f4", "referenced_by")}
+        page = next(item for item in result["related"] if item["id"] == "p1")
+        assert page["name"] == "Home.aspx" and page["url"] and page["depth"] == 1 and "section_path" in page
+        assert result["truncated"] is False and result["document"]["id"] == "f2"
+
+    def test_depth_two_adds_the_documents_of_the_documents(self, world):
+        world.index()
+
+        result = world.toolkit.get_related_documents(INDEX_NAME, "f4", 2)
+
+        by_id = {item["id"]: item for item in result["related"]}
+        assert by_id["f2"]["depth"] == 1 and by_id["p1"]["depth"] == 2
+
+    def test_a_document_is_found_by_its_url_and_by_its_unique_name(self, world):
+        world.index()
+
+        by_url = world.toolkit.get_related_documents(INDEX_NAME, POLICY_URL)
+        by_name = world.toolkit.get_related_documents(INDEX_NAME, POLICY)
+
+        assert by_url["document"]["id"] == by_name["document"]["id"] == "f4"
+
+    def test_a_map_of_an_index_with_site_pages_off_is_refused(self, world, monkeypatch):
+        world.index()
+        monkeypatch.setattr(SharepointApiWrapper, "_stored_last_run_scope",
+                            staticmethod(lambda metadata: {"include_site_pages": False}))
+
+        with pytest.raises(ToolException, match="holds no document relations"):
+            world.toolkit.get_related_documents(INDEX_NAME, "f2")
+
+
+class TestPageChangeCheck:
+    def changed(self, world, monkeypatch, modified="2027-02-02"):
+        """The page list after one edit (Home), one new page (News) and one deleted page (Travel)."""
+        world.index()
+        world.backend.pages = {"Home.aspx": ("p1", [LISTED]), "News.aspx": ("p3", [])}
+        get_json = world.backend.get_json
+
+        def lists_new_dates(url, params=None):
+            answer = get_json(url, params)
+            for page in answer.get("value", []):
+                if page["id"] == "p1":
+                    page["lastModifiedDateTime"] = modified
+            return answer
+
+        monkeypatch.setattr(world.backend, "get_json", lists_new_dates)
+        return world.toolkit.check_for_changes(INDEX_NAME)
+
+    def test_added_changed_and_removed_pages_are_reported(self, world, monkeypatch):
+        report = self.changed(world, monkeypatch)
+
+        assert report["status"] == "needs_clean_reindex"
+        assert report["items"]["added"] == ["/sites/x/SitePages/News.aspx"]
+        assert report["items"]["changed"] == ["/sites/x/SitePages/Home.aspx"]
+        assert report["items"]["removed"] == ["/sites/x/SitePages/Travel.aspx"]
+
+    def test_the_check_reads_the_page_list_once_and_no_page_content(self, world, monkeypatch):
+        self.changed(world, monkeypatch)
+        world.backend.page_requests.clear()
+
+        world.toolkit.check_for_changes(INDEX_NAME)
+
+        assert len(world.backend.page_requests) == 1
+        assert world.backend.page_requests[0].endswith("/pages/microsoft.graph.sitePage")
+
+    def test_a_failed_page_list_gives_no_removed_page_and_still_reports_a_changed_file(self, world, monkeypatch):
+        world.index()
+        world.backend.files[0]["Modified"] = "2027-03-03"
+
+        def refuse(url, params=None):
+            raise RuntimeError("list failed")
+
+        monkeypatch.setattr(world.backend, "get_json", refuse)
+        report = world.toolkit.check_for_changes(INDEX_NAME)
+
+        assert report["items"]["removed"] == []
+        assert report["items"]["changed"] == ["/sites/x/Lib/a.txt"]
+        assert report["warnings"]
+
+    def test_a_start_page_keeps_the_site_pages_unchecked(self, world, monkeypatch):
+        world.index(site_pages_start=HOME)
+        monkeypatch.setattr(SharepointApiWrapper, "_stored_index_configuration",
+                            staticmethod(lambda metadata: {"include_site_pages": True, "site_pages_start": HOME}))
+        world.backend.page_requests.clear()
+
+        report = world.toolkit.check_for_changes(INDEX_NAME)
+
+        assert "Site pages are not checked" in report["warnings"]
+        assert world.backend.page_requests == []
+
+
+class TestSectionFilter:
+    def test_the_stored_section_values_are_strings_a_filter_can_match(self, world):
+        _, rows = world.index()
+
+        assert all(isinstance(rows[key]["section"], str) and isinstance(rows[key]["section_path"], str)
+                   for key in ("p1", "p2", "f1", "f3"))
+        assert rows["f3"]["section_path"] == "Policies / Travel — Reise"
+        assert rows["f1"]["section"] == "Other"
