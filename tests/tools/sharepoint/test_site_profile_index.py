@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from elitea_sdk.tools.base_indexer_toolkit import stored_metadata_form
+from elitea_sdk.tools.sharepoint.library_metadata import JoinCounts, LibraryEntry, LibraryIndex, LibrarySettings
 from elitea_sdk.tools.sharepoint.site_pages import SitePagesSettingError
 from elitea_sdk.tools.sharepoint.site_profiles import EPAM_POLICY, UNASSIGNED
 from tests.tools.sharepoint.helpers import Backend, listed_file
@@ -158,6 +159,12 @@ class TestScopeAndChangeCheck:
 
         assert "the saved scope differs from the last run" in listing.attest_blockers
         assert {item.key for item in listing.items} >= {"p-areas", "p-finance"}
+        # the first profile run proves nothing about gone rows, so it removes none
+        run_state = toolkit._index_run
+        run_state.meta_existed, run_state.run_scope, run_state.last_run_scope = True, toolkit._run_scope_keys({}), before
+        assert not toolkit._run_may_remove_orphans({}, [], 5, 10000)
+        run_state.last_run_scope = toolkit._run_scope_keys({})
+        assert toolkit._run_may_remove_orphans({}, [], 5, 10000)
 
 
 class TestRunsOnOneIndex:
@@ -207,6 +214,36 @@ class TestRunsOnOneIndex:
         assert toolkit._run_facts_to_record()["site_profile_tree"]["state"] == "off"
         again = portal_toolkit()
         assert changed(again, run(again, site_profile="off", include_site_pages=pages), stored_rows(documents)) == set()
+
+
+class TestLibraryAreaAcrossRuns:
+    LIBRARY = {"intro.pdf":{"area": "Library Area"}}
+
+    def library_toolkit(self):
+        index = LibraryIndex()
+        for number, (name, fields) in enumerate(self.LIBRARY.items()):
+            index.add(LibraryEntry("Lib", str(number), None, name, fields))
+        library = LibrarySettings.from_settings(["Lib"], None, None), index, JoinCounts()
+        toolkit = portal_toolkit()
+        toolkit._library_join_context = lambda lists=None, *args, **kwargs: library if lists else None
+        return toolkit
+
+    def test_an_off_run_gives_the_library_area_back_and_then_stores_nothing_again(self):
+        ok = self.library_toolkit()
+        ok_documents = run(ok, library_lists=["Lib"])
+        intro = ok_documents["d-intro"].metadata
+        assert (intro["area"], intro["list_area"]) == ("Finance", "Library Area")
+
+        off = self.library_toolkit()
+        off_documents = run(off, library_lists=["Lib"], site_profile="off")
+        assert changed(off, off_documents, stored_rows(ok_documents)) == {item_id for _, _, item_id in FILES}
+        intro = off_documents["d-intro"].metadata
+        assert intro["area"] == "Library Area" and "list_area" not in intro
+        assert not (PROFILE_FIELDS - {"area"}) & intro.keys() and "section_path" not in intro
+
+        again = self.library_toolkit()
+        again_documents = run(again, library_lists=["Lib"], site_profile="off")
+        assert changed(again, again_documents, stored_rows(off_documents)) == set()
 
 
 class TestSearchFilter:
