@@ -1,14 +1,11 @@
 """The links of the "Related artifacts" section of a PDF: link annotations, and lines that name a document."""
 from __future__ import annotations
 
-import logging
 import re
 from typing import Iterable
 
 from ...runtime.langchain.document_loaders.sections import (
     detect_headings, outline_headings, split_heading_text)
-
-logger = logging.getLogger(__name__)
 
 MAX_LINK_URL_CHARS = 400
 MAX_LINK_TEXT_CHARS = 120
@@ -77,8 +74,9 @@ def section_links(pdf_bytes: bytes, names: Iterable[str]) -> list[tuple[str, str
     A section runs from its heading to the next heading, or to the end of the document. A line of
     the section that holds no link and looks like a file name or a document id comes back with an
     empty URL and the line as text. A URL over the bound is skipped, because a cut URL would match
-    the wrong file; the text is cut. At most 100 entries. A PDF that cannot be opened, or has no such
-    section, gives none.
+    the wrong file; the text is cut. At most 100 entries. A PDF with no such section, or no bytes, gives
+    none. A PDF that cannot be opened raises the error of pymupdf, so the caller can tell it from a PDF
+    with no links.
     """
     wanted = {name.strip().casefold() for name in names if isinstance(name, str) and name.strip()}
     if not wanted or not pdf_bytes:
@@ -86,11 +84,7 @@ def section_links(pdf_bytes: bytes, names: Iterable[str]) -> list[tuple[str, str
     import pymupdf  # tools extra: the toolkit still loads without it
     from ...runtime.langchain.document_loaders.EliteAPDFLoader import page_links
 
-    try:
-        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
-    except Exception:  # noqa: BLE001 - pymupdf raises several types for a file it cannot read
-        logger.warning("A PDF could not be opened for its related section")
-        return []
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     found: list[tuple[str, str]] = []
 
     def add(url: str, text: str) -> None:

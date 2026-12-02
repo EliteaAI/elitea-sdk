@@ -8,6 +8,7 @@ from langchain_core.tools import ToolException
 from elitea_sdk.runtime.tools.vectorstore_base import VectorStoreWrapperBase
 from elitea_sdk.tools.base_indexer_toolkit import BaseIndexerToolkit, stored_metadata_form
 from elitea_sdk.tools.sharepoint import api_wrapper
+from elitea_sdk.tools.sharepoint import related_sections
 from elitea_sdk.tools.sharepoint import relations as rel
 from elitea_sdk.tools.sharepoint.api_wrapper import SharepointApiWrapper, read_related_sections
 from tests.tools.sharepoint.helpers import SITE, listed_file, toolkit_with
@@ -224,6 +225,34 @@ class TestIndexRunRelations:
 
         assert "related_sections_read" not in rows["f4"]
         assert "The related section of 1 PDF(s) could not be read" in report["warnings"]
+
+    def test_a_pdf_that_cannot_be_opened_is_counted_read_again_and_keeps_its_old_edges(self, world, monkeypatch):
+        real = related_sections.section_links
+        world.index()
+        for row in world.store.data_rows():
+            row["metadata"].pop("related_sections_read", None)
+        reads = []
+
+        def unopenable(content, names):
+            reads.append(names)
+            return real(b"this is not a pdf", names)
+
+        monkeypatch.setattr(api_wrapper, "section_links", unopenable)
+
+        report, rows = world.index()
+
+        assert len(reads) == 1
+        assert "related_sections_read" not in rows["f4"]
+        assert rows["f4"]["related_docs"] == "f2"
+        assert "The related section of 1 PDF(s) could not be read" in report["warnings"]
+        meta = world.toolkit.get_index_meta(INDEX_NAME)["metadata"]
+        _, pdf_links = api_wrapper.decode_map(SharepointApiWrapper._stored_run_fact(meta, "relation_map"))
+        assert pdf_links == {"f4": world.pdf_links}
+
+        _, rows = world.index()
+
+        assert len(reads) == 2
+        assert "related_sections_read" not in rows["f4"]
 
     def test_an_empty_section_list_reads_no_pdf_section(self, world):
         _, rows = world.index(related_sections=[])

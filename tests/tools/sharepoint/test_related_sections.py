@@ -71,9 +71,14 @@ class TestSectionLinks:
     def test_no_usable_name_reads_nothing(self, names):
         assert rs.section_links(make_pdf(["Related artifacts", ("A", URL_A)]), names) == []
 
-    @pytest.mark.parametrize("data", [b"", b"not a pdf at all", None])
-    def test_bytes_that_are_no_pdf_give_no_link(self, data):
+    @pytest.mark.parametrize("data", [b"", None])
+    def test_no_bytes_give_no_link(self, data):
         assert rs.section_links(data, ["Related artifacts"]) == []
+
+    @pytest.mark.parametrize("data", [b"not a pdf at all", b"%PDF-1.7 cut short", b"\x00" * 64])
+    def test_bytes_that_are_no_pdf_raise_so_the_caller_can_tell_them_from_no_links(self, data):
+        with pytest.raises(Exception):
+            rs.section_links(data, ["Related artifacts"])
 
     def test_a_pdf_with_no_such_section_gives_no_link(self):
         assert rs.section_links(make_pdf(["Intro", ("Policy A", URL_A)]), ["Related artifacts"]) == []

@@ -1779,7 +1779,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             with run.lock:
                 run.pdf_unreadable += 1
             return
-        # The mark is set only after a good read, so a PDF that failed is read again by the next run
+        # The mark and the links are set only after a good read, so a PDF that failed is read again by
+        # the next run and keeps the links of the last good one
         document.metadata['related_sections_read'] = run.signature
         with run.lock:
             run.pdf_links[item_id] = links
