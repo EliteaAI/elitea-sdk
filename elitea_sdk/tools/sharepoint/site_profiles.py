@@ -285,11 +285,14 @@ def _classify(profile: SiteProfile, result: SitePagesResult) -> ProfileRead:
         if page.url in read_urls:
             page_pairs[page.page_id] = {(parent.title, page.title) for parent in parents}
     structure_pages = (landing, *areas, *(page for page, _ in sub_pages.values()))
-    unread = [page.title for page in structure_pages[1:] if page.url not in read_urls]
+    unread_pages = [page for page in structure_pages[1:] if page.url not in read_urls]
+    unread = [page.title for page in unread_pages]
+    # The walk marks the parents of an unread page as not followed: the unread warning already says it
+    explained = {url for page in unread_pages for url in page.linked_from}
     # A structure page whose links the walk did not all follow (a failed check, a link or document cap) may
     # hide a document's area just as an unread page does
     unfollowed = [page.title for page in structure_pages
-                  if page.url in read_urls and page.url in result.partial_pages]
+                  if page.url in read_urls and page.url in result.partial_pages and page.url not in explained]
     read = ProfileRead(
         profile, STATE_PARTIAL if unread or unfollowed else STATE_OK,
         file_pairs={key: frozenset(value) for key, value in file_pairs.items()},
@@ -303,7 +306,7 @@ def _classify(profile: SiteProfile, result: SitePagesResult) -> ProfileRead:
         read.warnings.append(
             f"The portal profile could not read {len(unread)} area page(s): "
             f"{shown}{f' and {more} more' if more > 0 else ''}. Their documents are Unassigned")
-    # `unfollowed` holds read pages only, so no title is named twice with the unread warning
+    # Never skipped for an unread page: it names other pages than the unread warning does
     if unfollowed:
         shown = ", ".join(unfollowed[:MAX_WARNING_TITLES])
         more = len(unfollowed) - MAX_WARNING_TITLES
