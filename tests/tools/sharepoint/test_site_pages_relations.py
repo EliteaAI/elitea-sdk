@@ -395,6 +395,188 @@ class TestRelationFailures:
             SharepointApiWrapper._stored_run_fact(before, "relation_map")
 
 
+def recorded_map(world):
+    meta = world.toolkit.get_index_meta(INDEX_NAME)["metadata"]
+    return SharepointApiWrapper._stored_run_fact(meta, "relation_map")
+
+
+def map_edges(world):
+    return api_wrapper.decode_map(recorded_map(world)).edges
+
+
+def refuse_requests(world, monkeypatch, *, ending=None, containing=None):
+    """Make the Graph requests whose URL ends or holds a text fail, as a page list or a page can."""
+    get_json = world.backend.get_json
+
+    def refuse(url, params=None):
+        if (ending and url.endswith(ending)) or (containing and containing in url):
+            raise RuntimeError("request failed")
+        return get_json(url, params)
+
+    monkeypatch.setattr(world.backend, "get_json", refuse)
+
+
+def tool_ids(world, document):
+    result = world.toolkit.get_related_documents(INDEX_NAME, document)
+    return {item["id"] for item in result["related"]}, result
+
+
+class TestGapsKeepStoredLinks:
+    PAGE_LIST = "/pages/microsoft.graph.sitePage"
+
+    def test_a_second_run_whose_page_list_cannot_be_read_keeps_the_page_links(self, world, monkeypatch):
+        world.index()
+        refuse_requests(world, monkeypatch, ending=self.PAGE_LIST)
+
+        _, rows = world.index()
+
+        assert ids(rows["f2"]["referenced_by"]) == {"p1", "f1", "f4"}
+        assert ids(rows["f3"]["referenced_by"]) == {"p1", "p2"}
+        assert ids(rows["p1"]["related_docs"]) == {"f2", "f3", "p2"}
+        edges = map_edges(world)
+        assert set(edges["p1"]) == {"f2", "f3", "p2"} and edges["p2"] == ["f3"]
+
+    def test_a_page_that_cannot_be_read_keeps_its_stored_links_and_the_page_that_links_it_too(
+            self, world, monkeypatch):
+        world.index()
+        refuse_requests(world, monkeypatch, containing="/pages/p2/")
+
+        _, rows = world.index()
+
+        assert "p2" in rows and rows["p2"]["related_docs"] == "f3"
+        assert ids(rows["f3"]["referenced_by"]) == {"p1", "p2"}
+        # p1 links the page the walk could not read, so its links are not all judged
+        assert ids(rows["p1"]["related_docs"]) == {"f2", "f3", "p2"}
+
+    def test_a_page_past_a_lowered_page_limit_keeps_its_row_and_links_and_the_tool_agrees(self, world):
+        world.index()
+
+        _, rows = world.index(site_pages_limit=1)
+
+        assert "p2" in rows and rows["p2"]["related_docs"] == "f3"
+        assert ids(rows["f3"]["referenced_by"]) == {"p1", "p2"}
+        found, result = tool_ids(world, "f3")
+        assert found == {"p1", "p2"} and result["truncated"] is False
+
+    def test_a_page_read_in_full_that_links_a_page_past_the_limit_keeps_that_link(self, world):
+        world.index()
+
+        _, rows = world.index(site_pages_limit=1)
+
+        assert ids(rows["p1"]["related_docs"]) == {"f2", "f3", "p2"}
+        assert rows["p2"]["referenced_by"] == "p1"
+
+    def test_a_page_with_a_link_graph_cannot_check_keeps_all_its_stored_links(self, world, monkeypatch):
+        world.index()
+        find_linked_file = world.backend.find_linked_file
+
+        def cannot_check(url):
+            if url == EXTRA:
+                raise RuntimeError("graph did not answer")
+            return find_linked_file(url)
+
+        monkeypatch.setattr(world.backend, "find_linked_file", cannot_check)
+
+        _, rows = world.index()
+
+        assert ids(rows["p1"]["related_docs"]) == {"f2", "f3", "p2"}
+        assert ids(rows["p2"]["related_docs"]) == {"f3"}
+        assert ids(rows["f3"]["referenced_by"]) == {"p1", "p2"}
+
+    def test_a_file_a_page_read_in_full_no_longer_links_loses_the_link_in_both_rows(self, world, monkeypatch):
+        world.index()
+        # p1 stops linking p2 and f3; p2 cannot be read, so f3 keeps its row through the gap
+        world.backend.pages = {"Home.aspx": ("p1", [LISTED]), "Travel.aspx": ("p2", [EXTRA])}
+        refuse_requests(world, monkeypatch, containing="/pages/p2/")
+
+        _, rows = world.index()
+
+        assert "f3" in rows
+        assert ids(rows["p1"]["related_docs"]) == {"f2"}
+        assert ids(rows["f3"]["referenced_by"]) == {"p2"}
+        assert rows["p2"]["referenced_by"] == ""
+        assert tool_ids(world, "f3")[0] == {"p2"}
+
+    def test_a_library_row_outside_the_run_keeps_its_links(self, world):
+        world.index()
+
+        _, rows = world.index(limit_files=0)
+
+        assert rows["f1"]["related_docs"] == "f2"
+        assert rows["f4"]["related_docs"] == "f2"
+        assert ids(rows["f2"]["referenced_by"]) == {"p1", "f1", "f4"}
+
+
+class TestMapCap:
+    def test_a_map_cap_below_the_link_count_leaves_the_tool_and_the_rows_in_agreement(self, world, monkeypatch):
+        monkeypatch.setattr(rel, "MAX_MAP_EDGES", 2)
+        _, rows = world.index()
+
+        for item_id, metadata in rows.items():
+            stamped = ids(metadata.get("related_docs", "")) | ids(metadata.get("referenced_by", ""))
+            found, result = tool_ids(world, item_id)
+            assert found == stamped, item_id
+            assert result["truncated"] is False
+        assert api_wrapper.decode_map(recorded_map(world)).capped > 2
+
+    @pytest.mark.parametrize("cap, truncated", [(2, True), (3000, False)])
+    def test_a_store_without_the_row_stamp_reports_a_cut_map_as_truncated(
+            self, world, monkeypatch, cap, truncated):
+        monkeypatch.setattr(StampingAdapter, "stamp_source_target", VectorStoreAdapter.stamp_source_target)
+        monkeypatch.setattr(rel, "MAX_MAP_EDGES", cap)
+        world.index()
+
+        result = world.toolkit.get_related_documents(INDEX_NAME, "f2")
+
+        assert result["truncated"] is truncated
+
+
+class TestRunsThatCannotJudge:
+    def test_a_run_whose_sign_in_cannot_read_pages_records_no_map_and_stamps_nothing(self, world, monkeypatch):
+        world.index()
+        before = recorded_map(world)
+        stamps = len(world.adapter.stamps)
+        reads = len(world.pdf_reads)
+        with monkeypatch.context() as inactive:
+            inactive.setattr(SharepointApiWrapper, "_read_site_pages", lambda self, kwargs: None)
+            world.index()
+
+        assert recorded_map(world) == before and len(world.adapter.stamps) == stamps
+
+        _, rows = world.index()
+
+        # the PDF is not downloaded again and keeps its link
+        assert len(world.pdf_reads) == reads
+        assert rows["f4"]["related_docs"] == "f2"
+
+    def test_a_stamp_whose_row_read_fails_keeps_the_last_map_and_warns_once(self, world, monkeypatch):
+        world.index()
+        before = recorded_map(world)
+        world.backend.pages = {"Home.aspx": ("p1", [LISTED, TRAVEL]), "Travel.aspx": ("p2", [EXTRA])}
+        read_rows = SharepointApiWrapper._get_indexed_data
+        stamp = SharepointApiWrapper._stamp_relations
+        stamping = []
+
+        def read(self, index_name):
+            if stamping:
+                raise RuntimeError("read failed")
+            return read_rows(self, index_name)
+
+        def stamp_with_failing_read(self, run):
+            stamping.append(True)
+            return stamp(self, run)
+
+        with monkeypatch.context() as failing:
+            failing.setattr(SharepointApiWrapper, "_get_indexed_data", read)
+            failing.setattr(SharepointApiWrapper, "_stamp_relations", stamp_with_failing_read)
+            report, _ = world.index()
+
+        assert stamping == [True]
+        assert recorded_map(world) == before
+        warnings = [w for w in report["warnings"] if w.startswith("Links between documents could not be written")]
+        assert len(warnings) == 1
+
+
 class TestGetRelatedDocuments:
     def test_depth_outside_one_and_two_is_refused_before_any_read(self, world, monkeypatch):
         read = MagicMock()

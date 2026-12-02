@@ -27,8 +27,8 @@ from .rest_wrapper import SharepointRestWrapper
 from .models import OnenotePageItems
 from .site_navigation import SiteNavigation, read_navigation
 from .relations import (
-    REASON_NOT_FOUND, Catalog, CatalogEntry, build_relations, candidates_of, decode_map, describe_link,
-    encode_map, related_of, stored_form,
+    REASON_NOT_FOUND, REFERENCED_BY_KEY, RELATED_DOCS_KEY, Catalog, CatalogEntry, build_relations, candidates_of,
+    decode_map, describe_link, encode_map, merge_links, related_of, stored_edges, stored_form,
 )
 from .related_sections import DEFAULT_SECTION_NAMES, section_links
 from .site_pages import (
@@ -86,7 +86,7 @@ MAX_RELATED_SECTION_NAMES = 10
 MAX_RELATED_SECTION_NAME_CHARS = 80
 # The relation step owns these chunk keys: with site pages on, a library list value stored under
 # one of them moves to its `list_` name, as the section keys do.
-RELATION_KEYS = ('related_docs', 'referenced_by')
+RELATION_KEYS = (RELATED_DOCS_KEY, REFERENCED_BY_KEY)
 
 
 def read_related_sections(value: Any) -> tuple:
@@ -134,7 +134,7 @@ class _RelationRun:
 
     names: tuple
     signature: str
-    # False when the sign-in cannot read pages: the run records an empty map and relates nothing
+    # False when the sign-in cannot read pages: the run records no map, so the last one stays, and stamps nothing
     active: bool = False
     entries: Dict[str, CatalogEntry] = field(default_factory=dict)
     list_values: Dict[str, list] = field(default_factory=dict)
@@ -147,8 +147,16 @@ class _RelationRun:
     # (page name, URL, text) of the page links that point at no file or page of the site
     unresolved: list = field(default_factory=list)
     index_name: Optional[str] = None
-    # The PDF links the last good run stored; read once, when the first unchanged PDF or the join needs them
+    # The links and PDF links the last good run recorded; read once, when the first unchanged PDF, the join
+    # or the stamp step needs them
     previous_pdf_links: Optional[Dict[str, list]] = None
+    previous_edges: Dict[str, list] = field(default_factory=dict)
+    # Page ids: the pages this run read, split by whether the walk followed every link of the page.
+    # A page read in full is the authority for its own links; a partial page keeps its stored ones
+    full_page_ids: set = field(default_factory=set)
+    partial_page_ids: set = field(default_factory=set)
+    # The PDF links of the join (this run's reads, else the last map's), kept for the map the stamp step records
+    joined_pdf_links: Dict[str, list] = field(default_factory=dict)
     related: Optional[Dict[str, list]] = None
     referenced: Optional[Dict[str, list]] = None
     encoded: Optional[Dict[str, Any]] = None
@@ -1745,6 +1753,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             return
         run.active = True
         pages = {page.url: page for page in site_read.walk.pages}
+        run.partial_page_ids = {pages[url].page_id for url in site_read.walk.partial_pages if url in pages}
+        run.full_page_ids = {page.page_id for page in pages.values()} - run.partial_page_ids
         for page in pages.values():
             run.page_edges.update((pages[url].page_id, page.page_id) for url in page.linked_from if url in pages)
         for item_id, document in site_read.walk.documents.items():
@@ -1806,7 +1816,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         stats = self.get_indexing_stats() or self._init_indexing_stats()
         run.index_name = index_name
         if not run.active:
-            run.encoded = encode_map({}, {})[0]
+            # No map is recorded and no row is stamped: the last map stays, with the PDF links that
+            # unchanged PDFs rely on
             return
         catalog = Catalog.build(run.entries.values())
         edges = {edge for edge in run.page_edges if edge[0] in run.entries and edge[1] in run.entries}
@@ -1836,23 +1847,29 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 f"{page_name}: {describe_link(url, text)} ({REASON_NOT_FOUND})")
         if run.pdf_unreadable:
             stats.add_source_warning(f"The related section of {run.pdf_unreadable} PDF(s) could not be read")
+        run.joined_pdf_links = pdf_links
         run.related, run.referenced = build_relations(edges)
         run.encoded, warnings = encode_map(run.related, pdf_links)
         for warning in warnings:
             stats.add_source_warning(warning)
 
-    def _previous_pdf_links(self, run: _RelationRun) -> Dict[str, list]:
-        """The PDF section links the last good run recorded, by document id; none when no map is stored.
+    def _previous_map(self, run: _RelationRun) -> tuple:
+        """(edges, PDF section links) the last good run recorded, by document id; empty when no map is stored.
 
-        Read once for the run: the unchanged-row check and the join both ask, from several threads.
+        Read once for the run: the unchanged-row check, the join and the stamp step ask, some from several threads.
         """
         with run.lock:
             if run.previous_pdf_links is None:
                 meta = self.get_index_meta(run.index_name) if run.index_name else None
                 stored = self._stored_run_fact((meta or {}).get('metadata') or {}, 'relation_map')
                 decoded = decode_map(stored)
-                run.previous_pdf_links = decoded[1] if decoded else {}
-            return run.previous_pdf_links
+                run.previous_edges = decoded.edges if decoded else {}
+                run.previous_pdf_links = decoded.pdf_links if decoded else {}
+            return run.previous_edges, run.previous_pdf_links
+
+    def _previous_pdf_links(self, run: _RelationRun) -> Dict[str, list]:
+        """The PDF section links the last good run recorded, by document id; none when no map is stored."""
+        return self._previous_map(run)[1]
 
     def _relation_map_to_record(self) -> Optional[Dict[str, Any]]:
         run = self._relation_run
@@ -1878,12 +1895,20 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
     def _stamp_relations(self, run: _RelationRun) -> int:
         """Write `related_docs` and `referenced_by` onto the rows whose stored values differ; the rows left short.
 
-        The stamp merges keys, so a document that lost its last link gets an empty string.
+        The links of the run first meet the links the rows hold: the ones the run could not judge stay
+        (`merge_links`), and the map the run records is the merged one. Every row of the index gets the
+        merged pair, the rows of documents this run did not read too. The stamp merges keys, so a document
+        that lost its last link gets an empty string. When the rows cannot be read or merged the run
+        records no map, so the last one stays.
         """
+        try:
+            indexed = self._get_indexed_data(run.index_name)
+            self._merge_stored_links(run, indexed)
+        except Exception:
+            run.encoded = None
+            raise
         groups: Dict[tuple, List[str]] = {}
-        for key, entry in self._get_indexed_data(run.index_name).items():
-            if key not in run.entries:
-                continue
+        for key, entry in indexed.items():
             stored = entry.get('metadata') or {}
             wanted = (stored_form(run.related.get(key, ())), stored_form(run.referenced.get(key, ())))
             if wanted != tuple(str(stored.get(name) or '') for name in RELATION_KEYS):
@@ -1899,6 +1924,21 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             if has_stamp and written < len(row_ids):
                 short += 1
         return short
+
+    def _merge_stored_links(self, run: _RelationRun, indexed: Dict[str, Any]) -> None:
+        """Keep the stored links this run could not judge, then build the pairs and the map the run records."""
+        rows = {key: entry.get('metadata') or {} for key, entry in indexed.items()}
+        stored, _ = stored_edges(rows, self._previous_map(run)[0])
+        merged = merge_links(
+            ((source, target) for source, targets in run.related.items() for target in targets),
+            ((source, target) for source, targets in stored.items() for target in targets),
+            set(run.entries), run.full_page_ids, run.partial_page_ids, set(rows))
+        related, referenced = build_relations(merged)
+        encoded, warnings = encode_map(related, run.joined_pdf_links)
+        run.related, run.referenced, run.encoded = related, referenced, encoded
+        stats = self.get_indexing_stats() or self._init_indexing_stats()
+        for warning in warnings:
+            stats.add_source_warning(warning)
 
     @tool_group('read')
     def get_related_documents(self, index_name: str, document: str, depth: int = 1):
@@ -1932,7 +1972,11 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         if start is None:
             raise SitePagesSettingError(f"The document '{text[:120]}' is not in index '{index_name}' "
                                         "(or its name matches several documents; use its item id).")
-        found, truncated = related_of(decoded[0], start, depth)
+        # The rows hold every link of a document and the map at most MAX_MAP_EDGES, so the map is read only
+        # for a row without the key, and a cut map can hide links only there
+        edges, used_map = stored_edges(rows, decoded.edges)
+        found, truncated = related_of(edges, start, depth)
+        truncated = truncated or bool(decoded.capped and used_map)
         related = [{"id": item_id, "name": rows[item_id].get('Name', ''), "url": rows[item_id].get('Link', ''),
                     "section_path": rows[item_id].get('section_path', ''), "depth": level, "direction": direction}
                    for item_id, level, direction in found if item_id in rows]
