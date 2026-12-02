@@ -273,7 +273,7 @@ def encode_map(related: dict[str, list[str]], pdf_links: dict[str, list[tuple[st
         budget -= len(stored_links[source])
     if count > MAX_STORED_PDF_LINKS:
         warnings.append(f"The relation map keeps only the PDFs whose links fit {MAX_STORED_PDF_LINKS} of the "
-                        f"{count} links read from PDF sections; the other PDFs are downloaded again by each run")
+                        f"{count} links read from PDF sections; the other PDFs are read and indexed again by each run")
     encoded: dict[str, Any] = {"v": MAP_VERSION, "edges": kept_edges, "pdf_links": stored_links}
     if capped:
         # The count tells a reader of the map that links are missing from it

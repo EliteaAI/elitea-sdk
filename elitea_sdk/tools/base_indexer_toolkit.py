@@ -880,7 +880,8 @@ SDK_OWNED_META_KEYS = (
 LATEST_RUN_META_KEYS = ("last_run_scope", "unindexed_items", "relation_map")
 # The history is copied into each indexes-list read, so the one stored copy stays small:
 # about 100 bytes an entry, 200 KB at the cap. The relation map is the other large copy: its
-# caps (3000 edges, 500 PDF links, and no entry for a PDF without a link) hold it to about 400 KB. Beyond the cap a skipped file shows as
+# caps (3000 edges, 500 PDF links, and no entry for a PDF without a link) hold it to about 550 KB
+# with ASCII link text and about 820 KB with non-ASCII link text. Beyond the cap a skipped file shows as
 # "added" in the change check; raise it when a real index records more skipped files.
 MAX_UNINDEXED_ITEMS = 2_000
 # Mirrors the core-side vault default for `task_disconnected_timeout_sec`; used

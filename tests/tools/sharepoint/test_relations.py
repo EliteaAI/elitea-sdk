@@ -177,6 +177,8 @@ class TestMap:
         stored, warnings = rel.encode_map({}, links)
         assert stored["pdf_links"] == {}
         assert len(warnings) == 1 and str(rel.MAX_STORED_PDF_LINKS + 1) in warnings[0]
+        # a PDF left out is stored again too, not only downloaded, so the text names the cost
+        assert "read and indexed again" in warnings[0]
 
     def test_a_pdf_after_the_one_that_does_not_fit_is_kept_when_it_fits(self, monkeypatch):
         monkeypatch.setattr(rel, "MAX_STORED_PDF_LINKS", 2)
