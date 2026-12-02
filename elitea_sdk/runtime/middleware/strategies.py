@@ -38,7 +38,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool, ToolException
 
-from ..tool_outcome import ToolErrorClass
+from ..tool_outcome import ToolErrorClass, is_template_errors_only
 from ..utils.prompts_loader import TransformErrorPrompts
 from ..langchain.langraph_agent import normalize_message_content
 
@@ -213,7 +213,7 @@ class TransformErrorStrategy(ExceptionHandlerStrategy):
         """Generate user-friendly error message."""
         # Rewriting a timeout or an auth refusal adds nothing the template does not
         # already say, and the template keeps the raw error text a reader wants.
-        if context.metadata.get('error_class') not in _ENRICHMENT_SKIPPED_CLASSES:
+        if not is_template_errors_only() and context.metadata.get('error_class') not in _ENRICHMENT_SKIPPED_CLASSES:
             cache_key = self._enrichment_key(context)
             cached = self._enrichment_cache.get(cache_key)
             if cached is not None:
