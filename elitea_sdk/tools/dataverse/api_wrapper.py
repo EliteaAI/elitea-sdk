@@ -276,13 +276,24 @@ class DataverseApiWrapper(BaseToolApiWrapper):
     @tool_group('write')
     def deactivate_record(self, entity_set: str, record_id: str) -> dict:
         """Deactivate one Dataverse record (the same as Deactivate in OneCRM), acting as the signed-in user.
-        This is how rows are removed from lists like an engagement's Active Contributors; it can be reactivated in OneCRM.
+        This is how rows are removed from lists like an engagement's Active Contributors; it can be undone with activate_record.
         Only deactivate a record you just looked up with query_records or get_record, and confirm with the user first."""
         entity_set = _check_entity_set(entity_set)
         record_id = _check_record_id(record_id)
         # statuscode is left to Dataverse, which picks the table's default inactive reason
         self._patch(f"{entity_set}({record_id})", {"statecode": 1})
         return {"message": f"Deactivated {entity_set}({record_id})"}
+
+    @tool_group('write')
+    def activate_record(self, entity_set: str, record_id: str) -> dict:
+        """Reactivate one inactive Dataverse record (the same as Activate in OneCRM), acting as the signed-in user.
+        Use it to bring back a row removed with deactivate_record, e.g. a contributor that create_record reports as a
+        duplicate; find inactive rows with query_records and filter 'statecode eq 1'. Confirm with the user first."""
+        entity_set = _check_entity_set(entity_set)
+        record_id = _check_record_id(record_id)
+        # statuscode is left to Dataverse, which picks the table's default active reason
+        self._patch(f"{entity_set}({record_id})", {"statecode": 0})
+        return {"message": f"Activated {entity_set}({record_id})"}
 
     def _patch(self, path: str, fields: dict) -> Any:
         try:
@@ -365,6 +376,16 @@ class DataverseApiWrapper(BaseToolApiWrapper):
                     "DataverseDeactivateRecord",
                     entity_set=(str, Field(description="Entity set name, e.g. 'epam_contributors'")),
                     record_id=(str, Field(description="GUID of the record to deactivate")),
+                ),
+            },
+            {
+                "name": "activate_record",
+                "ref": self.activate_record,
+                "description": self.activate_record.__doc__,
+                "args_schema": create_model(
+                    "DataverseActivateRecord",
+                    entity_set=(str, Field(description="Entity set name, e.g. 'epam_contributors'")),
+                    record_id=(str, Field(description="GUID of the inactive record to reactivate")),
                 ),
             },
         ]
