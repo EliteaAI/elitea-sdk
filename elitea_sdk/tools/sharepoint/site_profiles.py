@@ -153,7 +153,9 @@ class _HeadingLinks(_LinkCollector):
 
     def handle_endtag(self, tag):
         if tag == self._heading_tag:
-            self.heading = " ".join("".join(self._heading_pieces).split())[:MAX_LINK_TEXT_CHARS]
+            # A blank heading (used for spacing) keeps the one above
+            text = " ".join("".join(self._heading_pieces).split())[:MAX_LINK_TEXT_CHARS]
+            self.heading = text or self.heading
             self._heading_tag = None
         super().handle_endtag(tag)
 
@@ -224,8 +226,9 @@ def classify(profile: SiteProfile, result: SitePagesResult) -> ProfileRead:
     """Read the area structure from a finished walk. Never raises: a failure is a fallback."""
     try:
         return _classify(profile, result)
-    except Exception:  # noqa: BLE001 - a profile must never fail the run
-        logger.warning("[SP-profile] the portal structure could not be read")
+    except Exception as exc:  # noqa: BLE001 - a profile must never fail the run
+        # The class name only: a message may hold page text
+        logger.warning("[SP-profile] the portal structure could not be read: %s", type(exc).__name__)
         return _fallback(profile, REASON_STRUCTURE_UNREADABLE)
 
 
@@ -280,10 +283,14 @@ def _classify(profile: SiteProfile, result: SitePagesResult) -> ProfileRead:
     for page, parents in sub_pages.values():
         if page.url in read_urls:
             page_pairs[page.page_id] = {(parent.title, page.title) for parent in parents}
-    unread = [page.title for page in (*areas, *(page for page, _ in sub_pages.values()))
-              if page.url not in read_urls]
+    structure_pages = (landing, *areas, *(page for page, _ in sub_pages.values()))
+    unread = [page.title for page in structure_pages[1:] if page.url not in read_urls]
+    # A structure page whose links the walk did not all follow (a failed check, a link or document cap) may
+    # hide a document's area just as an unread page does
+    unfollowed = [page.title for page in structure_pages
+                  if page.url in read_urls and page.url in result.partial_pages]
     read = ProfileRead(
-        profile, STATE_PARTIAL if unread else STATE_OK,
+        profile, STATE_PARTIAL if unread or unfollowed else STATE_OK,
         file_pairs={key: frozenset(value) for key, value in file_pairs.items()},
         page_pairs={key: frozenset(value) for key, value in page_pairs.items()},
         area_names={area.title for area in areas},
@@ -295,6 +302,13 @@ def _classify(profile: SiteProfile, result: SitePagesResult) -> ProfileRead:
         read.warnings.append(
             f"The portal profile could not read {len(unread)} area page(s): "
             f"{shown}{f' and {more} more' if more > 0 else ''}. Their documents are Unassigned")
+    # An unread page also marks its parents as not followed: its own warning says it already
+    if unfollowed and not unread:
+        shown = ", ".join(unfollowed[:MAX_WARNING_TITLES])
+        more = len(unfollowed) - MAX_WARNING_TITLES
+        read.warnings.append(
+            f"The portal profile could not follow every link of {len(unfollowed)} portal page(s): "
+            f"{shown}{f' and {more} more' if more > 0 else ''}. Some documents may be Unassigned")
     return read
 
 

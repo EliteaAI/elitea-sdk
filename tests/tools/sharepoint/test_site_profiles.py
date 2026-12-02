@@ -28,6 +28,7 @@ from elitea_sdk.tools.sharepoint.site_profiles import (
     STATE_PARTIAL,
     UNASSIGNED,
     ProfileRead,
+    _links_with_headings,
     Tally,
     build_tree,
     choose_landing_page,
@@ -311,7 +312,8 @@ class TestFallbacks:
         assert (read.state, read.reason) == (STATE_FALLBACK, REASON_STRUCTURE_UNREADABLE)
         assert read.warnings == ["The portal profile was not used: the portal structure could not be read"]
         messages = [(record.getMessage(), record.args) for record in caplog.records]
-        assert messages == [("[SP-profile] the portal structure could not be read", ())]
+        assert messages == [("[SP-profile] the portal structure could not be read: AttributeError",
+                             ("AttributeError",))]
 
 
 class TestPartialStructure:
@@ -347,6 +349,41 @@ class TestPartialStructure:
         assert read.state == STATE_PARTIAL
         assert read.warnings == ["The portal profile could not read 6 area page(s): Area1, Area2, Area3, Area4, "
                                  "Area5 and 1 more. Their documents are Unassigned"]
+
+
+    @pytest.mark.parametrize("partial_name", ["Areas", "Finance", "Hiring"])
+    def test_a_structure_page_whose_links_were_not_all_followed_makes_the_run_partial(self, partial_name):
+        result = walked()
+        urls = {page.title: page.url for page in result.listed_pages}
+        result.partial_pages.add(urls[partial_name])
+
+        read = classify(EPAM_POLICY, result)
+
+        assert read.state == STATE_PARTIAL and read.tags_areas
+        assert read.warnings == [f"The portal profile could not follow every link of 1 portal page(s): "
+                                 f"{partial_name}. Some documents may be Unassigned"]
+
+    def test_a_page_outside_the_structure_in_partial_pages_leaves_the_run_ok(self):
+        result = walked()
+        result.partial_pages.add(next(page.url for page in result.listed_pages if page.title == "Welcome"))
+
+        read = classify(EPAM_POLICY, result)
+
+        assert read.state == STATE_OK and read.warnings == []
+
+    def test_a_clean_walk_is_ok(self):
+        assert classify(EPAM_POLICY, walked()).state == STATE_OK
+
+
+class TestHeadingLinks:
+    def test_a_blank_heading_keeps_the_heading_above(self):
+        html = ('<h2>Hiring</h2><h3> </h3><a href="/a.pdf">A</a><h4>&nbsp;</h4><h3></h3>'
+                '<a href="/b.pdf">B</a><h2>Exit</h2><a href="/c.pdf">C</a>')
+
+        assert [heading for _, _, heading in _links_with_headings(html)] == ["Hiring", "Hiring", "Exit"]
+
+    def test_a_blank_heading_before_any_heading_leaves_no_heading(self):
+        assert [heading for _, _, heading in _links_with_headings('<h2></h2><a href="/a.pdf">A</a>')] == [""]
 
 
 class TestFileKeys:
