@@ -213,13 +213,15 @@ def encode_map(related: dict[str, list[str]], pdf_links: dict[str, list[tuple[st
     count = sum(len(links) for links in pdf_links.values())
     budget = MAX_STORED_PDF_LINKS
     for source in sorted(pdf_links):
-        if budget <= 0:
-            break
-        stored_links[source] = [[url, text] for url, text in pdf_links[source][:budget]]
+        # A PDF is kept whole or not at all: a cut list would pass for the full one, and the next run
+        # would not download the PDF again to find the links the cut dropped
+        if len(pdf_links[source]) > budget:
+            continue
+        stored_links[source] = [[url, text] for url, text in pdf_links[source]]
         budget -= len(stored_links[source])
     if count > MAX_STORED_PDF_LINKS:
-        warnings.append(f"The relation map keeps the first {MAX_STORED_PDF_LINKS} of {count} links read "
-                        "from PDF sections; later PDFs are downloaded again by each run")
+        warnings.append(f"The relation map keeps only the PDFs whose links fit {MAX_STORED_PDF_LINKS} of the "
+                        f"{count} links read from PDF sections; the other PDFs are downloaded again by each run")
     return {"v": MAP_VERSION, "edges": kept_edges, "pdf_links": stored_links}, warnings
 
 

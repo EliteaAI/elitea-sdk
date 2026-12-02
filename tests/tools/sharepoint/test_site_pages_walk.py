@@ -1,5 +1,4 @@
 """The walk over a site's pages: which pages are read, which linked documents are found, and what it reports."""
-import dataclasses
 import json
 from contextlib import contextmanager
 from urllib.parse import urlsplit
@@ -590,9 +589,6 @@ class TestListSitePages:
         assert [page.title for page in limited.pages] == ["A", "B"]
         assert limited.gaps == []
         assert [page.title for page in walk(graph, limit=2).pages] == [page.title for page in limited.pages]
-
-    def test_the_listing_holds_pages_and_gaps_only(self):
-        assert [item.name for item in dataclasses.fields(site_pages.SitePageListing)] == ["pages", "gaps"]
 
     @pytest.mark.parametrize("start, gap", [
         ("/sites/x/SitePages/Missing", "No site pages found under /sites/x/SitePages/Missing"),

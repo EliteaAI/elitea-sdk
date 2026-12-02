@@ -170,11 +170,17 @@ class TestMap:
         assert len(warnings) == 1 and str(rel.MAX_MAP_EDGES + 1) in warnings[0]
         assert rel.encode_map({k: ["t"] for k in list(related)[:rel.MAX_MAP_EDGES]}, {})[1] == []
 
-    def test_the_pdf_link_cap_keeps_the_cap_and_warns_once_with_the_count(self):
+    def test_the_pdf_link_cap_drops_a_pdf_that_does_not_fit_whole_and_warns_once_with_the_count(self):
         links = {"p": [(f"https://x/{i}", "t") for i in range(rel.MAX_STORED_PDF_LINKS + 1)]}
         stored, warnings = rel.encode_map({}, links)
-        assert len(stored["pdf_links"]["p"]) == rel.MAX_STORED_PDF_LINKS
+        assert stored["pdf_links"] == {}
         assert len(warnings) == 1 and str(rel.MAX_STORED_PDF_LINKS + 1) in warnings[0]
+
+    def test_a_pdf_after_the_one_that_does_not_fit_is_kept_when_it_fits(self, monkeypatch):
+        monkeypatch.setattr(rel, "MAX_STORED_PDF_LINKS", 2)
+        links = {"a": [("u1", "1")], "b": [("u2", "2"), ("u3", "3")], "c": [("u4", "4")]}
+        stored, _ = rel.encode_map({}, links)
+        assert stored["pdf_links"] == {"a": [["u1", "1"]], "c": [["u4", "4"]]}
 
     @pytest.mark.parametrize("raw", [
         None, [], "x", {}, {"v": 2, "edges": {}, "pdf_links": {}}, {"v": 1, "edges": [], "pdf_links": {}},

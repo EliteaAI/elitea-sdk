@@ -11,6 +11,7 @@ from elitea_sdk.tools.sharepoint import api_wrapper
 from elitea_sdk.tools.sharepoint import related_sections
 from elitea_sdk.tools.sharepoint import relations as rel
 from elitea_sdk.tools.sharepoint.api_wrapper import SharepointApiWrapper, read_related_sections
+from elitea_sdk.tools.vector_adapters.VectorStoreAdapter import VectorStoreAdapter
 from tests.tools.sharepoint.helpers import SITE, listed_file, toolkit_with
 from tests.tools.sharepoint.test_site_pages_index import (
     EXTRA, HOME, LISTED, TRAVEL, PagesBackend, menu, toolkit_for)  # noqa: F401 - menu is an autouse fixture
@@ -163,6 +164,17 @@ class TestIndexRunRelations:
         assert len(world.pdf_reads) == reads + 1
         assert rows["f6"]["related_docs"] == "f2"
         assert rows["f4"]["related_docs"] == "f2"
+
+    def test_a_pdf_that_crosses_the_stored_link_cap_keeps_all_its_links_on_the_next_run(self, world, monkeypatch):
+        monkeypatch.setattr(rel, "MAX_STORED_PDF_LINKS", 1)
+        world.index()
+        world.backend.files.append(listed_file("later.txt", file_id="f5"))
+
+        world.index()
+        _, rows = world.index()
+
+        assert ids(rows["f4"]["related_docs"]) == {"f2", "f5"}
+        assert rows["f5"]["referenced_by"] == "f4"
 
     def test_a_target_added_later_matches_a_link_the_pdf_kept(self, world):
         world.index()
@@ -335,6 +347,14 @@ class TestRelationFailures:
         assert report["status"] == "ok"
         warnings = [w for w in report["warnings"] if w.startswith("Links between documents could not be written")]
         assert len(warnings) == 1
+
+    def test_an_adapter_without_the_row_stamp_adds_no_warning(self, world, monkeypatch):
+        monkeypatch.setattr(StampingAdapter, "stamp_source_target", VectorStoreAdapter.stamp_source_target)
+
+        report, rows = world.index()
+
+        assert sorted(rows) == ["f1", "f2", "f3", "f4", "p1", "p2"]
+        assert [w for w in report.get("warnings", []) if w.startswith("Links between documents")] == []
 
     def test_a_failed_row_read_keeps_the_run_complete_and_warns(self, world, monkeypatch):
         read_rows = SharepointApiWrapper._get_indexed_data

@@ -54,6 +54,7 @@ from .read_guidance import build_excel_over_limit_response
 from ...runtime.langchain.document_loaders.EliteAExcelLoader import ExcelReadLimitExceeded
 from ...runtime.utils.utils import IndexerKeywords
 from ..base_indexer_toolkit import DEPENDENT_DOC_META_KEY
+from ..vector_adapters.VectorStoreAdapter import VectorStoreAdapter
 from .. import index_change_check
 from ..utils.tool_groups import tool_group, with_tool_groups
 from ..utils.source_info import join_location, reuse_url, web_base
@@ -1887,12 +1888,15 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             wanted = (stored_form(run.related.get(key, ())), stored_form(run.referenced.get(key, ())))
             if wanted != tuple(str(stored.get(name) or '') for name in RELATION_KEYS):
                 groups.setdefault(wanted, []).extend(str(row) for row in entry.get('all_chunks') or [])
+        # An adapter that keeps the base stamp writes nothing by design, so a short count there is no
+        # failure and the next run would not write the links either
+        has_stamp = type(self.vector_adapter).stamp_source_target is not VectorStoreAdapter.stamp_source_target
         short = 0
         for values, row_ids in groups.items():
             written = self.vector_adapter.stamp_source_target(self, row_ids, dict(zip(RELATION_KEYS, values)))
             # The adapter catches every batch error and returns the rows it wrote, so zero is a failed
-            # stamp too; an adapter without the stamp also returns zero, and its links are not written
-            if written < len(row_ids):
+            # stamp too
+            if has_stamp and written < len(row_ids):
                 short += 1
         return short
 
