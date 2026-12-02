@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, NamedTuple, Optional
 from urllib.parse import unquote
 
 from langchain_core.tools import ToolException
@@ -22,6 +22,8 @@ MAX_STORED_PDF_LINKS = 500
 MAX_CANDIDATES_PER_DOCUMENT = 100
 MAX_RELATED_RESULTS = 100
 REPORT_LINK_LABEL_LIMIT = 120
+RELATED_DOCS_KEY = "related_docs"
+REFERENCED_BY_KEY = "referenced_by"
 
 REASON_NOT_FOUND = "no indexed document matches"
 REASON_AMBIGUOUS = "ambiguous"
@@ -194,6 +196,47 @@ def parse_stored_form(value: Any) -> list[str]:
     return [piece for piece in (p.strip() for p in value.split(";")) if piece] if isinstance(value, str) else []
 
 
+def stored_edges(rows: dict[str, dict[str, Any]], map_edges: dict[str, list[str]]
+                 ) -> tuple[dict[str, list[str]], bool]:
+    """The links of each indexed document as the last run stored them, and whether the map was used.
+
+    A row that has the key (even an empty one) is the source of its own links: the map holds at most
+    MAX_MAP_EDGES links, the row all of them. Only a row without the key, as in a store that cannot
+    stamp rows, takes its links from the map.
+    """
+    edges: dict[str, list[str]] = {}
+    used_map = False
+    for item_id, metadata in rows.items():
+        if isinstance(metadata, dict) and RELATED_DOCS_KEY in metadata:
+            targets = parse_stored_form(metadata.get(RELATED_DOCS_KEY))
+        else:
+            targets = list(map_edges.get(item_id, ()))
+            used_map = used_map or bool(targets)
+        if targets:
+            edges[item_id] = targets
+    return edges, used_map
+
+
+def merge_links(current: Iterable[tuple[str, str]], stored: Iterable[tuple[str, str]], run_ids: set,
+                full_pages: set, partial_pages: set, indexed_ids: set) -> set[tuple[str, str]]:
+    """The links of this run plus the stored links it could not judge.
+
+    A stored link whose two ends still have a row stays when its source was not read in this run or is
+    a partial page, or when its target is not in the run and its source is not a page read in full:
+    a PDF or a list field is matched only against the documents of the run, so such a target is
+    unknown, not unlinked. A page read in full resolves every link it holds, so a stored link of it
+    that the run did not see is gone. Every other stored link that the run did not see is dropped.
+    """
+    merged = {(source, target) for source, target in current}
+    for source, target in stored:
+        if source == target or source not in indexed_ids or target not in indexed_ids:
+            continue
+        if (source not in run_ids or source in partial_pages
+                or (target not in run_ids and source not in full_pages)):
+            merged.add((source, target))
+    return merged
+
+
 def encode_map(related: dict[str, list[str]], pdf_links: dict[str, list[tuple[str, str]]]
                ) -> tuple[dict[str, Any], list[str]]:
     """The map as recorded in the run history, and one warning for each cap that cut it."""
@@ -206,7 +249,8 @@ def encode_map(related: dict[str, list[str]], pdf_links: dict[str, list[tuple[st
             break
         kept_edges[source] = related[source][:budget]
         budget -= len(kept_edges[source])
-    if total > MAX_MAP_EDGES:
+    capped = total > MAX_MAP_EDGES
+    if capped:
         warnings.append(f"The relation map holds the first {MAX_MAP_EDGES} of {total} links; "
                         "the search metadata of each document keeps all of its links")
     stored_links: dict[str, list[list[str]]] = {}
@@ -222,11 +266,22 @@ def encode_map(related: dict[str, list[str]], pdf_links: dict[str, list[tuple[st
     if count > MAX_STORED_PDF_LINKS:
         warnings.append(f"The relation map keeps only the PDFs whose links fit {MAX_STORED_PDF_LINKS} of the "
                         f"{count} links read from PDF sections; the other PDFs are downloaded again by each run")
-    return {"v": MAP_VERSION, "edges": kept_edges, "pdf_links": stored_links}, warnings
+    encoded: dict[str, Any] = {"v": MAP_VERSION, "edges": kept_edges, "pdf_links": stored_links}
+    if capped:
+        # The count tells a reader of the map that links are missing from it
+        encoded["capped"] = total
+    return encoded, warnings
 
 
-def decode_map(raw: Any) -> Optional[tuple[dict[str, list[str]], dict[str, list[tuple[str, str]]]]]:
-    """(edges, pdf_links) of a stored map, or None when the value is no map of this version."""
+class DecodedMap(NamedTuple):
+    edges: dict[str, list[str]]
+    pdf_links: dict[str, list[tuple[str, str]]]
+    # the link count when the edge cap cut the map, else 0
+    capped: int = 0
+
+
+def decode_map(raw: Any) -> Optional[DecodedMap]:
+    """The edges, PDF links and cut mark of a stored map, or None when the value is no map of this version."""
     if not isinstance(raw, dict) or raw.get("v") != MAP_VERSION:
         return None
     edges_raw, links_raw = raw.get("edges"), raw.get("pdf_links")
@@ -241,7 +296,9 @@ def decode_map(raw: Any) -> Optional[tuple[dict[str, list[str]], dict[str, list[
         pdf_links[str(source)] = [(str(pair[0]), str(pair[1])) for pair in links
                                   if isinstance(pair, (list, tuple)) and len(pair) == 2
                                   and all(isinstance(part, str) for part in pair)]
-    return edges, pdf_links
+    capped = raw.get("capped")
+    return DecodedMap(edges, pdf_links, capped if isinstance(capped, int) and not isinstance(capped, bool)
+                      and capped > 0 else 0)
 
 
 def related_of(edges: dict[str, list[str]], start: str, depth: int, cap: int = MAX_RELATED_RESULTS

@@ -125,7 +125,7 @@ class TestIndexRunRelations:
         decoded = api_wrapper.decode_map(SharepointApiWrapper._stored_run_fact(meta, "relation_map"))
 
         assert decoded is not None
-        edges, pdf_links = decoded
+        edges, pdf_links, _ = decoded
         assert set(edges["p1"]) >= {"f2", "f3", "p2"}
         assert pdf_links == {"f4": world.pdf_links}
 
@@ -258,7 +258,7 @@ class TestIndexRunRelations:
         assert rows["f4"]["related_docs"] == "f2"
         assert "The related section of 1 PDF(s) could not be read" in report["warnings"]
         meta = world.toolkit.get_index_meta(INDEX_NAME)["metadata"]
-        _, pdf_links = api_wrapper.decode_map(SharepointApiWrapper._stored_run_fact(meta, "relation_map"))
+        _, pdf_links, _ = api_wrapper.decode_map(SharepointApiWrapper._stored_run_fact(meta, "relation_map"))
         assert pdf_links == {"f4": world.pdf_links}
 
         _, rows = world.index()

@@ -91,6 +91,9 @@ class SitePagesResult:
     complete: bool = True
     # one entry for each page and link, the first MAX_UNRESOLVED_LINKS in walk order
     unresolved_links: List[UnresolvedLink] = field(default_factory=list)
+    # URLs of the read pages whose links were not all followed, checked or read: a stored link of such a
+    # page may still be live, so a run must not take it as removed
+    partial_pages: set = field(default_factory=set)
 
     def note(self, message: str) -> None:
         self.warnings.append(message)
@@ -244,6 +247,8 @@ class _Walk:
         self.over_page_cap: set = set()
         self.over_document_cap: set = set()
         self.unread = 0
+        # True when the page list stopped at the request cap, so a link to an unlisted page may be live
+        self.list_cut = False
 
     # -- the page list -------------------------------------------------------- #
     def list_pages(self, client) -> str:
@@ -255,6 +260,7 @@ class _Walk:
         requests_made = 0
         while url:
             if requests_made >= MAX_PAGE_LIST_REQUESTS:
+                self.list_cut = True
                 self.result.gap(f"The page list is longer than {MAX_PAGE_LIST_REQUESTS} requests; "
                                 "the rest was not read")
                 break
@@ -337,6 +343,8 @@ class _Walk:
                 links[url] = links.get(url) or text
         ordered = list(links)
         self.over_page_cap.update((page.url, url) for url in ordered[MAX_LINKS_PER_PAGE:])
+        if len(ordered) > MAX_LINKS_PER_PAGE:
+            self.result.partial_pages.add(page.url)
         targets: List[str] = []
         for url in ordered[:MAX_LINKS_PER_PAGE]:
             parts = urlsplit(url)
@@ -346,6 +354,9 @@ class _Walk:
                     self.page_links.append((page.url, path))
                     targets.append(path)
                 else:
+                    if self.list_cut:
+                        # The page may be one the cut list never reached
+                        self.result.partial_pages.add(page.url)
                     self._note_unresolved(page, url, links[url])
             elif parts.hostname in self.tenant_hosts:
                 if self._add_document(url, page):
@@ -364,15 +375,20 @@ class _Walk:
         item_id = self.resolved.get(url)
         if item_id is None:
             if url in self.unresolved or url in self.unchecked:
+                # Each page that links an unchecked URL is partial, not only the first one
+                if url in self.unchecked:
+                    self.result.partial_pages.add(page.url)
                 return url in self.unresolved
             if len(self.result.documents) >= MAX_LINKED_DOCUMENTS:
                 self.over_document_cap.add(url)
+                self.result.partial_pages.add(page.url)
                 return False
             try:
                 listing = _listing_of(self.find_item(url))
             except Exception as exc:  # the file may exist, so the walk is not complete
                 logger.warning("[SP-site-pages] a page link could not be checked: %s", type(exc).__name__)
                 self.unchecked.add(url)
+                self.result.partial_pages.add(page.url)
                 return False
             if listing is None:
                 self.unresolved.add(url)
@@ -384,8 +400,12 @@ class _Walk:
 
     # -- the end of the walk -------------------------------------------------- #
     def finish(self) -> None:
+        read = {page.url for page in self.result.pages}
         for source, target in self.page_links:
             self.listed[target].linked_from[source] = None
+            if self.listed[target].url not in read:
+                # The target page was past the page limit or could not be read, so this link is not followed
+                self.result.partial_pages.add(source)
         if self.unread:
             self.result.gap(f"{_count(self.unread, 'page', 'pages')} could not be read")
         if self.over_page_cap:

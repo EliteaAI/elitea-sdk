@@ -643,3 +643,88 @@ class TestListSitePages:
 
         assert [page.title for page in result.pages] == ["Home"]
         assert result.gaps == ["The page list is longer than 2 requests; the rest was not read"]
+
+
+class TestPartialPages:
+    """A page whose links were not all followed, checked or read must not read as a page that dropped a link."""
+
+    def test_a_page_with_a_link_past_the_per_page_cap_is_partial(self):
+        graph = FakeGraph()
+        graph.page("Home", text_part(*[f"/sites/x/Shared%20Documents/{n}.pdf" for n in range(4)]))
+        graph.page("Quiet", text_part("/sites/x/Shared%20Documents/0.pdf"))
+        for n in range(4):
+            graph.item("docs", f"{n}.pdf", f"f{n}")
+
+        with patch.object(site_pages, "MAX_LINKS_PER_PAGE", 3):
+            result = walk(graph)
+
+        assert result.partial_pages == {page_url("Home")}
+
+    def test_two_pages_that_link_a_url_past_the_document_cap_are_both_partial(self):
+        graph = FakeGraph()
+        graph.page("Home", text_part("/sites/x/Shared%20Documents/0.pdf", "/sites/x/Shared%20Documents/1.pdf"))
+        graph.page("Other", text_part("/sites/x/Shared%20Documents/1.pdf"))
+        graph.page("Third", text_part("/sites/x/Shared%20Documents/0.pdf"))
+        for n in range(2):
+            graph.item("docs", f"{n}.pdf", f"f{n}")
+
+        with patch.object(site_pages, "MAX_LINKED_DOCUMENTS", 1):
+            result = walk(graph)
+
+        assert result.partial_pages == {page_url("Home"), page_url("Other")}
+
+    def test_two_pages_that_link_a_url_graph_cannot_check_are_both_partial(self):
+        graph = FakeGraph()
+        graph.page("Home", text_part("/sites/x/Shared%20Documents/a.pdf"))
+        graph.page("Other", text_part("/sites/x/Shared%20Documents/a.pdf"))
+        graph.page("Quiet")
+        graph.routes[f"{GRAPH}/drives/docs/root:/a.pdf"] = Answer(500)
+
+        result = walk(graph)
+
+        assert result.partial_pages == {page_url("Home"), page_url("Other")}
+
+    def test_a_page_that_links_a_page_past_the_page_limit_is_partial(self):
+        graph = FakeGraph()
+        graph.page("A", text_part(page_url("B")))
+        graph.page("B")
+
+        result = walk(graph, limit=1)
+
+        assert [page.title for page in result.pages] == ["A"]
+        assert result.partial_pages == {page_url("A")}
+
+    def test_a_page_that_links_a_page_that_cannot_be_read_is_partial(self):
+        graph = FakeGraph()
+        graph.page("A", text_part(page_url("B")))
+        graph.page("B")
+        graph.routes[f"{GRAPH}/sites/site-id/pages/id-B/microsoft.graph.sitePage"] = Answer(500)
+
+        result = walk(graph)
+
+        assert result.partial_pages == {page_url("A")}
+
+    def test_a_link_to_an_unlisted_page_is_partial_only_when_the_page_list_was_cut(self):
+        complete = FakeGraph()
+        complete.page("Home", text_part("Late.aspx"))
+        cut = FakeGraph()
+        cut.page("Home", text_part("Late.aspx"))
+        cut.routes[PAGE_LIST]["@odata.nextLink"] = PAGE_LIST
+
+        with patch.object(site_pages, "MAX_PAGE_LIST_REQUESTS", 2):
+            cut_result = walk(cut)
+        complete_result = walk(complete)
+
+        assert complete_result.partial_pages == set()
+        assert cut_result.partial_pages == {page_url("Home")}
+
+    def test_a_page_whose_links_all_resolve_is_not_partial(self):
+        graph = FakeGraph()
+        graph.page("Home", text_part(page_url("Other"), "/sites/x/Shared%20Documents/a.pdf",
+                                     "/sites/x/Shared%20Documents/missing.pdf", "https://example.com/x.pdf"))
+        graph.page("Other")
+        graph.item("docs", "a.pdf", "f1")
+
+        result = walk(graph)
+
+        assert result.partial_pages == set() and result.complete is True

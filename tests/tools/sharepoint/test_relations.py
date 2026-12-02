@@ -161,7 +161,7 @@ class TestMap:
         stored, warnings = rel.encode_map({"a": ["b"]}, {"p": [("https://x/y", "Y")]})
         assert warnings == []
         assert stored == {"v": 1, "edges": {"a": ["b"]}, "pdf_links": {"p": [["https://x/y", "Y"]]}}
-        assert rel.decode_map(stored) == ({"a": ["b"]}, {"p": [("https://x/y", "Y")]})
+        assert rel.decode_map(stored) == ({"a": ["b"]}, {"p": [("https://x/y", "Y")]}, 0)
 
     def test_the_edge_cap_keeps_the_cap_and_warns_once_with_the_count(self):
         related = {f"s{i:04d}": ["t"] for i in range(rel.MAX_MAP_EDGES + 1)}
@@ -192,7 +192,88 @@ class TestMap:
     def test_a_damaged_entry_is_skipped_and_the_rest_is_kept(self):
         raw = {"v": 1, "edges": {"a": ["b", 3, None], "c": "oops"},
                "pdf_links": {"p": [["u", "t"], ["only"], [1, 2], "x"], "q": "bad"}}
-        assert rel.decode_map(raw) == ({"a": ["b"]}, {"p": [("u", "t")]})
+        assert rel.decode_map(raw) == ({"a": ["b"]}, {"p": [("u", "t")]}, 0)
+
+    def test_the_cut_mark_is_written_only_over_the_edge_cap_and_read_back(self):
+        at_cap = {f"s{i:04d}": ["t"] for i in range(rel.MAX_MAP_EDGES)}
+        over_cap = {**at_cap, "z": ["t"]}
+
+        assert "capped" not in rel.encode_map(at_cap, {})[0]
+        stored, _ = rel.encode_map(over_cap, {})
+        assert stored["capped"] == rel.MAX_MAP_EDGES + 1
+        assert rel.decode_map(stored).capped == rel.MAX_MAP_EDGES + 1
+        assert rel.decode_map(rel.encode_map(at_cap, {})[0]).capped == 0
+
+    @pytest.mark.parametrize("mark", [None, "9", True, -3, 0, 2.5, []])
+    def test_a_cut_mark_that_is_no_positive_count_reads_as_not_cut(self, mark):
+        raw = {"v": 1, "edges": {}, "pdf_links": {}, "capped": mark}
+
+        assert rel.decode_map(raw).capped == 0
+
+
+class TestStoredEdges:
+    def test_a_row_with_the_key_is_the_source_of_its_links_even_when_the_map_differs(self):
+        rows = {"a": {"related_docs": "b; c"}, "b": {"related_docs": ""}}
+
+        edges, used_map = rel.stored_edges(rows, {"a": ["z"], "b": ["z"]})
+
+        assert edges == {"a": ["b", "c"]} and not used_map
+
+    def test_a_row_without_the_key_takes_the_edges_of_the_map(self):
+        rows = {"a": {"related_docs": "b"}, "c": {"Name": "c.pdf"}, "d": {}}
+
+        edges, used_map = rel.stored_edges(rows, {"c": ["a"], "a": ["z"]})
+
+        assert edges == {"a": ["b"], "c": ["a"]} and used_map
+
+    def test_a_row_without_the_key_and_without_a_map_edge_does_not_count_as_a_use_of_the_map(self):
+        edges, used_map = rel.stored_edges({"d": {}}, {"c": ["a"]})
+
+        assert edges == {} and not used_map
+
+    def test_a_damaged_row_value_gives_no_link(self):
+        rows = {"a": {"related_docs": None}, "b": {"related_docs": ["x"]}, "c": None}
+
+        assert rel.stored_edges(rows, {"a": ["z"], "b": ["z"], "c": ["a"]}) == ({"c": ["a"]}, True)
+
+
+class TestMergeLinks:
+    """The rule that keeps the stored links a run could not judge (see the docstring of merge_links)."""
+
+    RUN = {"p1", "f1", "f2"}
+    FULL = {"p1"}
+    INDEXED = {"p1", "p2", "f1", "f2", "f3", "f4"}
+
+    def merge(self, stored, current=(), run=None, full=None, partial=frozenset(), indexed=None):
+        return rel.merge_links(current, stored, self.RUN if run is None else run, self.FULL if full is None else full,
+                               set(partial), self.INDEXED if indexed is None else indexed)
+
+    def test_a_link_whose_source_the_run_did_not_read_is_kept(self):
+        assert self.merge([("p2", "f1"), ("f3", "f2")]) == {("p2", "f1"), ("f3", "f2")}
+
+    def test_a_link_of_a_partial_page_is_kept_even_when_its_target_is_in_the_run(self):
+        assert self.merge([("p1", "f1")], full=set(), partial={"p1"}) == {("p1", "f1")}
+
+    def test_a_pdf_or_list_link_to_a_target_outside_the_run_is_kept(self):
+        assert self.merge([("f1", "f3")]) == {("f1", "f3")}
+
+    def test_a_link_from_a_page_read_in_full_that_the_run_did_not_see_is_dropped_in_or_out_of_the_run(self):
+        assert self.merge([("p1", "f2"), ("p1", "f3")]) == set()
+
+    def test_a_link_between_two_documents_of_the_run_that_the_run_did_not_see_is_dropped(self):
+        assert self.merge([("f1", "f2")]) == set()
+
+    def test_a_link_to_or_from_a_document_with_no_row_is_dropped(self):
+        stored = [("p2", "gone"), ("gone", "f1"), ("p2", "f1")]
+
+        assert self.merge(stored) == {("p2", "f1")}
+
+    def test_the_links_of_the_run_stay_and_a_self_link_of_the_store_is_dropped(self):
+        assert self.merge([("p2", "p2"), ("p2", "f1")], current=[("p1", "f1")]) == {("p1", "f1"), ("p2", "f1")}
+
+    def test_nothing_stored_gives_the_links_of_the_run(self):
+        assert self.merge([], current=[("p1", "f1")]) == {("p1", "f1")}
+        assert self.merge([]) == set()
 
 
 class TestRelatedOf:
