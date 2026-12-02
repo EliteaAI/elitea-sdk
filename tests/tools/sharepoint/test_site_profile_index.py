@@ -166,6 +166,24 @@ class TestScopeAndChangeCheck:
         run_state.last_run_scope = toolkit._run_scope_keys({})
         assert toolkit._run_may_remove_orphans({}, [], 5, 10000)
 
+    def test_a_saved_portal_index_with_no_site_pages_setting_is_described_as_a_profile_run(self):
+        rows = [{"metadata": {"source_type": "site_page_link"}}, {"metadata": {"source_type": "site_page"}}]
+        toolkit = portal_toolkit()
+        listing = toolkit._list_source_items({})
+        listing.unchecked_reason = ""
+
+        toolkit._describe_unchecked_rows(listing, {}, rows)
+
+        assert listing.unchecked_note == "Files linked from site pages are not checked"
+        assert "Files linked from site pages are not checked, so changes there are not reported." in listing.unchecked_reason
+        assert "now off" not in listing.unchecked_reason
+
+        other = portal_toolkit(site=OTHER_SITE)
+        other_listing = other._list_source_items({})
+        other._describe_unchecked_rows(other_listing, {}, rows)
+
+        assert "are now off" in other_listing.unchecked_reason
+
 
 class TestRunsOnOneIndex:
     def first_run(self):
