@@ -1894,18 +1894,18 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         depth and direction (related or referenced_by). At most 100 documents come back.
         """
         if isinstance(depth, bool) or depth not in (1, 2):
-            raise ToolException("depth must be 1 or 2.")
+            raise SitePagesSettingError("depth must be 1 or 2.")
         if not isinstance(index_name, str) or not index_name.strip() or not isinstance(document, str) \
                 or not document.strip():
-            raise ToolException("get_related_documents requires a non-empty index_name and document.")
+            raise SitePagesSettingError("get_related_documents requires a non-empty index_name and document.")
         meta = self.get_index_meta(index_name)
         if not meta:
-            raise ToolException(f"Index '{index_name}' not found. {self._available_indexes_note()}")
+            raise SitePagesSettingError(f"Index '{index_name}' not found. {self._available_indexes_note()}")
         metadata = meta.get('metadata') or {}
         scope = self._stored_last_run_scope(metadata) or {}
         decoded = decode_map(self._stored_run_fact(metadata, 'relation_map'))
         if not scope.get('include_site_pages') or decoded is None:
-            raise ToolException(
+            raise SitePagesSettingError(
                 f"Index '{index_name}' holds no document relations. Index it with Include site pages on.")
         indexed = self._get_indexed_data(index_name)
         rows = {key: entry.get('metadata') or {} for key, entry in indexed.items()}
@@ -1914,8 +1914,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         text = document.strip()
         start = text if text in rows else catalog.match(text, text).item_id
         if start is None:
-            raise ToolException(f"The document '{text[:120]}' is not in index '{index_name}' "
-                                "(or its name matches several documents; use its item id).")
+            raise SitePagesSettingError(f"The document '{text[:120]}' is not in index '{index_name}' "
+                                        "(or its name matches several documents; use its item id).")
         found, truncated = related_of(decoded[0], start, depth)
         related = [{"id": item_id, "name": rows[item_id].get('Name', ''), "url": rows[item_id].get('Link', ''),
                     "section_path": rows[item_id].get('section_path', ''), "depth": level, "direction": direction}

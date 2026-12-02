@@ -1617,9 +1617,9 @@ class BaseIndexerToolkit(VectorStoreWrapperBase):
                 warned = len(stats.source_warnings) if stats else 0
                 self._restamp_unchanged_rows()
                 # The report was built before the corpus was published, so a warning the stamp raised joins it here
-                if stats:
-                    for warning in stats.source_warnings[warned:]:
-                        report.setdefault("warnings", []).append(warning)
+                if stats and len(stats.source_warnings) > warned:
+                    report.setdefault("warnings", []).extend(stats.source_warnings[warned:])
+                    message = render_report_text(report)
 
             # Final update should always be forced (pass chunks count for indexed_chunks field).
             # Include unchanged docs in the indexed count so the UI reflects total items

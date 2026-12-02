@@ -6,6 +6,7 @@ import pytest
 from langchain_core.tools import ToolException
 
 from elitea_sdk.runtime.tools.vectorstore_base import VectorStoreWrapperBase
+from elitea_sdk.tools.base_indexer_toolkit import BaseIndexerToolkit, stored_metadata_form
 from elitea_sdk.tools.sharepoint import api_wrapper
 from elitea_sdk.tools.sharepoint.api_wrapper import SharepointApiWrapper, read_related_sections
 from tests.tools.sharepoint.helpers import SITE, listed_file, toolkit_with
@@ -262,14 +263,20 @@ class TestRelatedSectionsSetting:
 
 
 class TestRelationFailures:
-    def test_a_failed_stamp_keeps_the_run_complete_and_warns_once(self, world):
+    def test_a_failed_stamp_keeps_the_run_complete_and_warns_once(self, world, monkeypatch):
         world.adapter.fail_with = RuntimeError("store down")
+        base_stamp = BaseIndexerToolkit._restamp_unchanged_rows
+        base_ran = []
+        monkeypatch.setattr(BaseIndexerToolkit, "_restamp_unchanged_rows",
+                            lambda self: (base_ran.append(True), base_stamp(self))[1])
 
         report, rows = world.index()
 
+        assert base_ran == [True]
         assert sorted(rows) == ["f1", "f2", "f3", "f4", "p1", "p2"]
-        assert report["status"] != "failed"
-        assert [w for w in report["warnings"] if w.startswith("Links between documents could not be written")]
+        assert report["status"] == "ok"
+        warnings = [w for w in report["warnings"] if w.startswith("Links between documents could not be written")]
+        assert len(warnings) == 1
 
     def test_a_failed_row_read_keeps_the_run_complete_and_warns(self, world, monkeypatch):
         read_rows = SharepointApiWrapper._get_indexed_data
@@ -438,6 +445,31 @@ class TestPageChangeCheck:
         assert world.backend.page_requests == []
 
 
+    def test_pages_over_the_page_limit_leave_the_listing_complete_and_a_removed_file_is_reported(
+            self, world, monkeypatch):
+        world.index(site_pages_limit=1)
+        monkeypatch.setattr(SharepointApiWrapper, "_stored_index_configuration",
+                            staticmethod(lambda metadata: {"include_site_pages": True, "site_pages_limit": 1}))
+        world.backend.files = [f for f in world.backend.files if f["Name"] != "a.txt"]
+
+        listing = world.toolkit._list_source_items({"include_site_pages": True, "site_pages_limit": 1})
+        report = world.toolkit.check_for_changes(INDEX_NAME)
+
+        assert listing.complete and listing.gaps == []
+        assert [item.key for item in listing.items if item.key.startswith("p")] == ["p1"]
+        assert report["items"]["removed"] == ["/sites/x/Lib/a.txt"]
+
+    def test_a_pages_only_index_checks_its_page_rows(self, world, monkeypatch):
+        world.index(limit_files=0)
+        monkeypatch.setattr(SharepointApiWrapper, "_stored_index_configuration",
+                            staticmethod(lambda metadata: {"include_site_pages": True, "limit_files": 0}))
+        world.backend.pages = {"Home.aspx": ("p1", [LISTED])}
+
+        report = world.toolkit.check_for_changes(INDEX_NAME)
+
+        assert report["items"]["removed"] == ["/sites/x/SitePages/Travel.aspx"]
+
+
 class TestSectionFilter:
     def test_the_stored_section_values_are_strings_a_filter_can_match(self, world):
         _, rows = world.index()
@@ -446,3 +478,14 @@ class TestSectionFilter:
                    for key in ("p1", "p2", "f1", "f3"))
         assert rows["f3"]["section_path"] == "Policies / Travel — Reise"
         assert rows["f1"]["section"] == "Other"
+
+    def test_the_stored_form_of_a_row_keeps_the_section_strings(self):
+        page = {"section": "Policies", "section_path": "Policies / Travel", "source_type": "site_page"}
+
+        assert stored_metadata_form(page) == page
+
+    @pytest.mark.parametrize("condition", [{"$eq": "Other"}, {"$like": "Policies /%"}])
+    def test_a_section_condition_passes_into_the_collection_filter(self, world, condition):
+        built = world.toolkit._build_collection_filter({"section_path": condition}, INDEX_NAME)
+
+        assert built["$and"][0] == {"section_path": condition, "collection": {"$eq": INDEX_NAME}}

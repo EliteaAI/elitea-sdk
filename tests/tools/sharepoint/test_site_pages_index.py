@@ -384,9 +384,8 @@ class TestOptionOn:
                 ] == ["site_page_link", "onenote"]
         assert not toolkit._is_unchecked_row({"metadata": {}}, configuration)
         # one list request; no page content, no navigation, no token
-        assert backend.page_requests == [f"{SITE}/pages/microsoft.graph.sitePage"] or all(
-            url.endswith("/pages/microsoft.graph.sitePage") for url in backend.page_requests)
-        assert len(backend.page_requests) == 1 and backend.token_requests == 0
+        assert len(backend.page_requests) == 1 and backend.page_requests[0].endswith("/pages/microsoft.graph.sitePage")
+        assert backend.token_requests == 0
         menu.assert_not_called()
 
     @pytest.mark.parametrize("start", ["/sites/x/SitePages/Home.aspx", f"{HOME}"])
