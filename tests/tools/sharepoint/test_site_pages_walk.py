@@ -482,3 +482,271 @@ class TestSettings:
 
         assert joined.split("; ") == urls[:20]
         assert urlsplit(joined.split("; ")[0]).hostname == "tenant.sharepoint.com"
+
+
+def html_part(html):
+    return {"innerHtml": html}
+
+
+class TestUnresolvedLinks:
+    def test_an_unresolved_link_keeps_its_page_and_its_normalized_anchor_text(self):
+        graph = FakeGraph()
+        missing = "/sites/x/Shared%20Documents/missing.pdf"
+        graph.page("Home", html_part(f'<a href="{missing}">  Annual \n <b>policy</b> </a> <a href="Gone.aspx">Old page</a>'),
+                   link_part(f"{SITE}/Shared%20Documents/other.pdf"))
+
+        result = walk(graph)
+
+        assert [(link.source_url, link.url, link.text) for link in result.unresolved_links] == [
+            (page_url("Home"), f"{HOST}{missing}", "Annual policy"),
+            (page_url("Home"), page_url("Gone"), "Old page"),
+            (page_url("Home"), f"{SITE}/Shared%20Documents/other.pdf", "")]
+
+    def test_the_same_missing_file_linked_from_two_pages_is_kept_for_each_page(self):
+        graph = FakeGraph()
+        missing = "/sites/x/Shared%20Documents/missing.pdf"
+        graph.page("A", html_part(f'<a href="{missing}">first</a>'))
+        graph.page("B", html_part(f'<a href="{missing}">second</a>'))
+
+        result = walk(graph)
+
+        assert [(link.source_url, link.text) for link in result.unresolved_links] == [
+            (page_url("A"), "first"), (page_url("B"), "second")]
+        assert result.warnings == ["1 link could not be resolved to a file or a page"]
+        assert sum(url.endswith("missing.pdf") for url in graph.urls) == 1
+
+    def test_a_link_graph_did_not_answer_for_is_not_an_unresolved_link(self):
+        graph = FakeGraph()
+        graph.page("Home", html_part('<a href="/sites/x/Shared%20Documents/a.pdf">a</a>'))
+        graph.routes[f"{GRAPH}/drives/docs/root:/a.pdf"] = Answer(500)
+
+        assert walk(graph).unresolved_links == []
+
+    def test_a_resolved_link_and_a_link_to_another_host_are_not_unresolved(self):
+        graph = FakeGraph()
+        graph.page("Home", html_part('<a href="/sites/x/Shared%20Documents/a.pdf">a</a>'
+                                     '<a href="https://example.com/x.pdf">away</a>'))
+        graph.item("docs", "a.pdf", "f1")
+
+        assert walk(graph).unresolved_links == []
+
+    def test_the_anchor_text_is_bounded_and_an_anchor_without_text_is_empty(self):
+        graph = FakeGraph()
+        graph.page("Home", html_part('<a href="/sites/x/Shared%20Documents/a.pdf">' + "x" * 300 + "</a>"
+                                     '<a href="/sites/x/Shared%20Documents/b.pdf"></a>'
+                                     '<a href="/sites/x/Shared%20Documents/c.pdf">unclosed'))
+
+        texts = [link.text for link in walk(graph).unresolved_links]
+
+        assert texts == ["x" * site_pages.MAX_LINK_TEXT_CHARS, "", "unclosed"]
+
+    def test_the_kept_links_stop_at_the_cap_and_the_count_note_still_counts_all(self):
+        graph = FakeGraph()
+        graph.page("Home", html_part("".join(
+            f'<a href="/sites/x/Shared%20Documents/m{n}.pdf">m{n}</a>' for n in range(3))))
+
+        with patch.object(site_pages, "MAX_UNRESOLVED_LINKS", 2):
+            result = walk(graph)
+
+        assert [link.text for link in result.unresolved_links] == ["m0", "m1"]
+        assert result.warnings == ["3 links could not be resolved to a file or a page"]
+
+    def test_a_link_with_no_href_and_a_nested_anchor_do_not_break_the_walk(self):
+        graph = FakeGraph()
+        graph.page("Home", html_part('<a name="top">no href</a><a href="/sites/x/Shared%20Documents/a.pdf">one'
+                                     '<a href="/sites/x/Shared%20Documents/b.pdf">two</a>'))
+
+        assert [link.text for link in walk(graph).unresolved_links] == ["one", "two"]
+
+
+def listing(graph, site=SITE, **settings):
+    backend = SharepointGraphWrapper(site_url=site, token="graph-token", scopes=["Sites.Read.All"])
+    with serving(graph):
+        return site_pages.list_site_pages(backend.library_list_client, site, site_pages.read_settings(site, **settings))
+
+
+class TestListSitePages:
+    def test_a_folder_start_lists_the_pages_under_it_sorted_without_reading_a_page(self):
+        graph = FakeGraph()
+        for name in ("Policies/B", "Policies/A", "Other", "PoliciesArchive"):
+            graph.page(name)
+
+        result = listing(graph, start=f"{SITE}/SitePages/Policies/")
+
+        assert [page.title for page in result.pages] == ["Policies/A", "Policies/B"]
+        assert result.gaps == []
+        assert result.pages[0].modified == "2026-01-01T00:00:00Z" and result.pages[0].page_id == "id-Policies-A"
+        assert not [url for url in graph.urls if "/pages/id-" in url]
+
+    def test_no_start_lists_every_page_and_the_limit_keeps_the_first_pages_the_walk_reads(self):
+        graph = FakeGraph()
+        for name in ("C", "A", "B"):
+            graph.page(name)
+
+        assert [page.title for page in listing(graph).pages] == ["A", "B", "C"]
+        limited = listing(graph, limit=2)
+
+        assert [page.title for page in limited.pages] == ["A", "B"]
+        assert limited.gaps == []
+        assert [page.title for page in walk(graph, limit=2).pages] == [page.title for page in limited.pages]
+
+    @pytest.mark.parametrize("start, gap", [
+        ("/sites/x/SitePages/Missing", "No site pages found under /sites/x/SitePages/Missing"),
+        (None, "No site pages found on the site"),
+    ])
+    def test_a_folder_with_no_page_is_a_gap_so_no_stored_page_reads_as_removed(self, start, gap):
+        graph = FakeGraph()
+        if start:
+            graph.page("Home")
+
+        result = listing(graph, start=start)
+
+        assert result.pages == [] and result.gaps == [gap]
+
+    @pytest.mark.parametrize("answer", [
+        Answer(403), Answer(500), {"value": [], "@odata.nextLink": "https://example.com/next"},
+    ])
+    def test_a_page_list_that_cannot_be_read_is_a_gap(self, answer):
+        graph = FakeGraph()
+        graph.routes[PAGE_LIST] = answer
+
+        result = listing(graph)
+
+        assert result.pages == [] and len(result.gaps) == 1
+        assert result.gaps[0].startswith("Site pages could not be listed: ")
+        assert "example.com" not in result.gaps[0]
+
+    def test_a_tenant_root_site_is_a_gap(self):
+        result = listing(FakeGraph(), site=HOST)
+
+        assert result.gaps == [
+            "Site pages could not be listed: the site URL must be https and include a site path"]
+
+    def test_an_expired_sign_in_is_a_gap_with_its_reason(self):
+        graph = FakeGraph()
+        graph.routes[PAGE_LIST] = Answer(401)
+        backend = SharepointGraphWrapper(site_url=SITE, token="graph-token", scopes=[],
+                                         oauth_discovery_endpoint="https://login.microsoftonline.com/tenant/v2.0")
+        with serving(graph), patch("elitea_sdk.runtime.utils.mcp_oauth.fetch_oauth_authorization_server_metadata",
+                                   return_value=None):
+            result = site_pages.list_site_pages(backend.library_list_client, SITE, site_pages.read_settings(SITE))
+
+        assert result.gaps == ["Site pages could not be listed: the Microsoft sign-in has expired"]
+
+    def test_a_page_list_longer_than_the_request_cap_is_a_gap(self):
+        graph = FakeGraph()
+        graph.page("Home")
+        graph.routes[PAGE_LIST]["@odata.nextLink"] = PAGE_LIST
+
+        with patch.object(site_pages, "MAX_PAGE_LIST_REQUESTS", 2):
+            result = listing(graph)
+
+        assert [page.title for page in result.pages] == ["Home"]
+        assert result.gaps == ["The page list is longer than 2 requests; the rest was not read"]
+
+
+class TestPartialPages:
+    """A page whose links were not all followed, checked or read must not read as a page that dropped a link."""
+
+    def test_a_page_with_a_link_past_the_per_page_cap_is_partial(self):
+        graph = FakeGraph()
+        graph.page("Home", text_part(*[f"/sites/x/Shared%20Documents/{n}.pdf" for n in range(4)]))
+        graph.page("Quiet", text_part("/sites/x/Shared%20Documents/0.pdf"))
+        for n in range(4):
+            graph.item("docs", f"{n}.pdf", f"f{n}")
+
+        with patch.object(site_pages, "MAX_LINKS_PER_PAGE", 3):
+            result = walk(graph)
+
+        assert result.partial_pages == {page_url("Home")}
+
+    def test_two_pages_that_link_a_url_past_the_document_cap_are_both_partial(self):
+        graph = FakeGraph()
+        graph.page("Home", text_part("/sites/x/Shared%20Documents/0.pdf", "/sites/x/Shared%20Documents/1.pdf"))
+        graph.page("Other", text_part("/sites/x/Shared%20Documents/1.pdf"))
+        graph.page("Third", text_part("/sites/x/Shared%20Documents/0.pdf"))
+        for n in range(2):
+            graph.item("docs", f"{n}.pdf", f"f{n}")
+
+        with patch.object(site_pages, "MAX_LINKED_DOCUMENTS", 1):
+            result = walk(graph)
+
+        assert result.partial_pages == {page_url("Home"), page_url("Other")}
+
+    def test_two_pages_that_link_a_url_graph_cannot_check_are_both_partial(self):
+        graph = FakeGraph()
+        graph.page("Home", text_part("/sites/x/Shared%20Documents/a.pdf"))
+        graph.page("Other", text_part("/sites/x/Shared%20Documents/a.pdf"))
+        graph.page("Quiet")
+        graph.routes[f"{GRAPH}/drives/docs/root:/a.pdf"] = Answer(500)
+
+        result = walk(graph)
+
+        assert result.partial_pages == {page_url("Home"), page_url("Other")}
+
+    def test_a_page_that_links_a_page_past_the_page_limit_is_partial(self):
+        graph = FakeGraph()
+        graph.page("A", text_part(page_url("B")))
+        graph.page("B")
+
+        result = walk(graph, limit=1)
+
+        assert [page.title for page in result.pages] == ["A"]
+        assert result.partial_pages == {page_url("A")}
+
+    def test_a_folder_start_page_that_links_a_page_outside_the_folder_is_not_partial(self):
+        graph = FakeGraph()
+        graph.page("Policies/One", text_part(page_url("Home"), "/sites/x/Shared%20Documents/a.pdf"))
+        graph.page("Home")
+        graph.item("docs", "a.pdf", "f1")
+
+        result = walk(graph, start=f"{SITE}/SitePages/Policies/")
+
+        assert [page.title for page in result.pages] == ["Policies/One"]
+        assert result.partial_pages == set()
+
+    def test_a_folder_start_page_that_links_a_page_in_the_folder_past_the_limit_is_partial(self):
+        graph = FakeGraph()
+        graph.page("Policies/A", text_part(page_url("Policies/B"), page_url("Home")))
+        graph.page("Policies/B")
+        graph.page("Home")
+
+        result = walk(graph, start=f"{SITE}/SitePages/Policies/", limit=1)
+
+        assert [page.title for page in result.pages] == ["Policies/A"]
+        assert result.partial_pages == {page_url("Policies/A")}
+
+    def test_a_page_that_links_a_page_that_cannot_be_read_is_partial(self):
+        graph = FakeGraph()
+        graph.page("A", text_part(page_url("B")))
+        graph.page("B")
+        graph.routes[f"{GRAPH}/sites/site-id/pages/id-B/microsoft.graph.sitePage"] = Answer(500)
+
+        result = walk(graph)
+
+        assert result.partial_pages == {page_url("A")}
+
+    def test_a_link_to_an_unlisted_page_is_partial_only_when_the_page_list_was_cut(self):
+        complete = FakeGraph()
+        complete.page("Home", text_part("Late.aspx"))
+        cut = FakeGraph()
+        cut.page("Home", text_part("Late.aspx"))
+        cut.routes[PAGE_LIST]["@odata.nextLink"] = PAGE_LIST
+
+        with patch.object(site_pages, "MAX_PAGE_LIST_REQUESTS", 2):
+            cut_result = walk(cut)
+        complete_result = walk(complete)
+
+        assert complete_result.partial_pages == set()
+        assert cut_result.partial_pages == {page_url("Home")}
+
+    def test_a_page_whose_links_all_resolve_is_not_partial(self):
+        graph = FakeGraph()
+        graph.page("Home", text_part(page_url("Other"), "/sites/x/Shared%20Documents/a.pdf",
+                                     "/sites/x/Shared%20Documents/missing.pdf", "https://example.com/x.pdf"))
+        graph.page("Other")
+        graph.item("docs", "a.pdf", "f1")
+
+        result = walk(graph)
+
+        assert result.partial_pages == set() and result.complete is True

@@ -191,6 +191,26 @@ class TestSourceNotes:
         assert category(report, ReportKind.INDEXED)["count"] == 3
         assert report["totals"]["total"] == 3
 
+    def test_unmatched_related_links_are_one_indexed_group_capped_with_a_more_count(self):
+        lines = {f"Policy {number:02d}.pdf: Règle {number} (not matched: ambiguous)" for number in range(8)}
+        stats = build_stats(related_links_unmatched=lines, site_pages_read={"Home.aspx"})
+
+        report = make_report(stats, indexed_count=3)
+
+        unmatched = group(report, ReportKind.INDEXED, "related_links_unmatched")
+        assert (unmatched["label"], unmatched["count"], unmatched["counted"]) == (
+            "Related links not matched", 8, False)
+        assert unmatched["items"] == sorted(lines)[:REPORT_ITEMS_SAMPLE_SIZE]
+        assert unmatched["more"] == 8 - REPORT_ITEMS_SAMPLE_SIZE
+        assert category(report, ReportKind.INDEXED)["count"] == 3
+        assert report["totals"]["total"] == 3
+
+    def test_empty_related_link_stats_give_the_report_of_a_run_without_them(self):
+        report = make_report(build_stats(site_pages_read={"Home.aspx"}))
+
+        reasons = [entry["reason"] for entry in category(report, ReportKind.INDEXED)["groups"]]
+        assert reasons == ["site_pages_read"]
+
     def test_source_warnings_reach_the_report_and_its_text(self):
         stats = IndexingStats()
         stats.add_source_warning("2 pages were not read")
