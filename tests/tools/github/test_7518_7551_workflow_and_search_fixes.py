@@ -10,6 +10,8 @@ from github import GithubException
 from github.ContentFile import ContentFile
 from github.PaginatedList import PaginatedList
 
+from langchain_core.tools import ToolException
+
 import elitea_sdk.tools.github.github_client as github_client
 from elitea_sdk.tools.github.github_client import GitHubClient
 
@@ -69,13 +71,13 @@ def _run(run_id, created_at):
     return SimpleNamespace(id=run_id, created_at=created_at, html_url=f"https://github.com/o/r/actions/runs/{run_id}")
 
 
-def test_rejected_dispatch_returns_githubs_reason():
+def test_rejected_dispatch_raises_githubs_reason():
     error = GithubException(422, {"message": "No ref found for: branch-does-not-exist-xyz"})
-    out = _client(repo=FakeRepo(FakeWorkflow(dispatch_error=error))).trigger_workflow(
-        "build.yml", "branch-does-not-exist-xyz")
-    assert out["error"] is True
-    assert "No ref found for: branch-does-not-exist-xyz" in out["message"]
-    assert "success" not in out
+    client = _client(repo=FakeRepo(FakeWorkflow(dispatch_error=error)))
+    with pytest.raises(ToolException) as raised:
+        client.trigger_workflow("build.yml", "branch-does-not-exist-xyz")
+    assert "No ref found for: branch-does-not-exist-xyz" in str(raised.value)
+    assert raised.value.__cause__ is error
 
 
 def test_successful_dispatch_returns_the_started_run():
@@ -98,9 +100,9 @@ def test_older_run_is_not_reported_as_the_dispatched_one():
     assert len(workflow.get_runs_calls) == github_client.DISPATCHED_RUN_LOOKUP_ATTEMPTS
 
 
-def test_unknown_workflow_is_a_structured_error():
-    out = _client(repo=FakeRepo(FakeWorkflow())).trigger_workflow("nope.yml", "main")
-    assert out["error"] is True and "nope.yml" in out["message"]
+def test_unknown_workflow_raises_naming_it():
+    with pytest.raises(ToolException, match="nope.yml"):
+        _client(repo=FakeRepo(FakeWorkflow())).trigger_workflow("nope.yml", "main")
 
 
 # --- #7519 generic_github_api_call --------------------------------------------------------
@@ -165,10 +167,11 @@ def test_non_numeric_run_id_is_a_clear_validation_error(tool, run_id):
     assert out == {"error": True, "message": github_client.INVALID_RUN_ID_MESSAGE}
 
 
-def test_unknown_run_points_to_get_workflow_runs():
-    client = _client(repo=FakeRepo(FakeWorkflow()))
-    assert "get_workflow_runs" in client.get_workflow_status("189651695")["message"]
-    assert "get_workflow_runs" in client.get_workflow_logs("189651695")
+@pytest.mark.parametrize("tool", ["get_workflow_status", "get_workflow_logs"])
+def test_unknown_run_points_to_get_workflow_runs(tool):
+    with pytest.raises(ToolException) as raised:
+        getattr(_client(repo=FakeRepo(FakeWorkflow())), tool)("189651695")
+    assert github_client.RUN_NOT_FOUND_HINT in str(raised.value)
 
 
 def test_default_logs_note_does_not_read_like_a_failure():

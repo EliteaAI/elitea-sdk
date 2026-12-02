@@ -5,11 +5,14 @@ fields instead of each re-deriving them by substring-matching an error string.
 """
 import contextvars
 import re
+import threading
 from contextlib import contextmanager
 from enum import Enum
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Union
 
 from pydantic import BaseModel
+
+from .utils.constants import TOOLKIT_NAME_META
 
 
 class ToolResultStatus(str, Enum):
@@ -40,6 +43,9 @@ class ToolOutcome(BaseModel):
     toolkit_type: Optional[str] = None
     truncated: bool = False
     original_size: Optional[int] = None
+    credential_rejected: bool = False
+    toolkit_id: Optional[Union[int, str]] = None
+    toolkit_name: Optional[str] = None
 
 
 # response_metadata key on an assistant message the SDK writes to report its own failure
@@ -71,6 +77,36 @@ def outcome_sink() -> Iterator[List[ToolOutcome]]:
         _OUTCOME_SINK.reset(token)
 
 
+@contextmanager
+def forwarded_outcome_sink() -> Iterator[List[ToolOutcome]]:
+    """Collect a block's outcomes for its own reader, then hand them to the enclosing sink so an outer reader still sees them."""
+    outer = _OUTCOME_SINK.get()
+    try:
+        with outcome_sink() as sink:
+            yield sink
+    finally:
+        if outer is not None:
+            outer.extend(sink)
+
+
+_TEMPLATE_ERRORS_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar('_template_errors_only', default=False)
+
+
+@contextmanager
+def template_errors_only() -> Iterator[None]:
+    """Word tool errors from the template inside the block, so a program's failing calls never wait on a model rewrite."""
+    token = _TEMPLATE_ERRORS_ONLY.set(True)
+    try:
+        yield
+    finally:
+        _TEMPLATE_ERRORS_ONLY.reset(token)
+
+
+def is_template_errors_only() -> bool:
+    """True inside template_errors_only."""
+    return _TEMPLATE_ERRORS_ONLY.get()
+
+
 # Holds the first failed tool call of a whole run, until the same tool succeeds later. The holder is one shared mutable dict,
 # so thread pools that copy the context and nested sinks all write to the same object.
 _RUN_ERROR_FLAG: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
@@ -79,6 +115,9 @@ _RUN_ERROR_FLAG: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.
 
 _MAX_ERROR_REASON_CHARS = 200
 _HOLDER_ERROR_KEY = 'error'
+HOLDER_CREDENTIAL_KEY = 'credential_rejected'
+_HOLDER_CREDENTIAL_LIST_KEY = 'credential_rejections'
+_CREDENTIAL_RECORD_LOCK = threading.Lock()
 
 
 @contextmanager
@@ -107,18 +146,65 @@ def note_run_error(outcome: ToolOutcome) -> None:
     # setdefault is one atomic step, so two threads cannot both pass a check and the first error stays
     holder.setdefault(_HOLDER_ERROR_KEY, {
         'toolkit': outcome.toolkit_type or '',
+        'toolkit_id': outcome.toolkit_id,
         'tool': outcome.tool_name or '',
         'reason': _short_reason(outcome.message),
     })
+    if outcome.credential_rejected:
+        _hold_credential_rejection(holder, {
+            'toolkit_id': outcome.toolkit_id,
+            'toolkit': outcome.toolkit_name or outcome.toolkit_type or '',
+            'tool': outcome.tool_name or '',
+        })
 
 
-def resolve_run_error(tool_name: Optional[str], toolkit_type: Optional[str] = None) -> None:
+def _hold_credential_rejection(holder: Dict[str, Any], rejection: Dict[str, Any]) -> None:
+    """Keep every toolkit's rejection, so clearing one never hides another; the run reads the first still held."""
+    with _CREDENTIAL_RECORD_LOCK:
+        holder.setdefault(_HOLDER_CREDENTIAL_LIST_KEY, []).append(rejection)
+        holder.setdefault(HOLDER_CREDENTIAL_KEY, rejection)
+
+
+def _is_other_toolkit(held_id: Optional[Union[int, str]], toolkit_id: Optional[Union[int, str]]) -> bool:
+    """Both toolkits are known and they differ: a same-named tool of one toolkit says nothing about the other."""
+    return held_id is not None and toolkit_id is not None and str(held_id) != str(toolkit_id)
+
+
+def _resolve_credential_rejection(holder: Dict[str, Any], tool_name: str, toolkit_id: Optional[Union[int, str]]) -> None:
+    """A later success of the same toolkit's tool shows the credential works; another toolkit's never does."""
+    with _CREDENTIAL_RECORD_LOCK:
+        rejections = holder.get(_HOLDER_CREDENTIAL_LIST_KEY) or []
+        remaining = [held for held in rejections if not _is_same_toolkit_tool(held, tool_name, toolkit_id)]
+        if len(remaining) == len(rejections):
+            return
+        if remaining:
+            holder[_HOLDER_CREDENTIAL_LIST_KEY] = remaining
+            holder[HOLDER_CREDENTIAL_KEY] = remaining[0]
+        else:
+            holder.pop(_HOLDER_CREDENTIAL_LIST_KEY, None)
+            holder.pop(HOLDER_CREDENTIAL_KEY, None)
+
+
+def _is_same_toolkit_tool(held: Dict[str, Any], tool_name: str, toolkit_id: Optional[Union[int, str]]) -> bool:
+    """The held rejection came from this very tool of this very toolkit, both ids known."""
+    if held.get('tool') != tool_name or toolkit_id is None or held.get('toolkit_id') is None:
+        return False
+    return str(held['toolkit_id']) == str(toolkit_id)
+
+
+def resolve_run_error(tool_name: Optional[str], toolkit_type: Optional[str] = None,
+                      toolkit_id: Optional[Union[int, str]] = None) -> None:
     """Drop the held error when the same tool has since succeeded: the agent recovered, so the run did not fail."""
     holder = _RUN_ERROR_FLAG.get()
-    held = (holder or {}).get(_HOLDER_ERROR_KEY)
-    if not held or not tool_name or held.get('tool') != tool_name:
+    if not holder or not tool_name:
+        return
+    _resolve_credential_rejection(holder, tool_name, toolkit_id)
+    held = holder.get(_HOLDER_ERROR_KEY)
+    if not held or held.get('tool') != tool_name:
         return
     if toolkit_type and held.get('toolkit') and held['toolkit'] != toolkit_type:
+        return
+    if _is_other_toolkit(held.get('toolkit_id'), toolkit_id):
         return
     holder.pop(_HOLDER_ERROR_KEY, None)
 
@@ -155,6 +241,9 @@ _INFRASTRUCTURE_NAMES = frozenset({
     # Transient and retrying does help, so these belong here rather than in POLICY.
     # RateLimitExceededException carries status 403, so the name must beat _POLICY_STATUSES.
     "RateLimitError", "TooManyRequests", "RateLimitExceededException",
+})
+_AUTHENTICATION_NAMES = frozenset({
+    "CredentialRejected", "AuthenticationError", "Unauthorized", "BadCredentialsException",
 })
 _POLICY_NAMES = frozenset({
     "AuthenticationError", "PermissionDeniedError", "PermissionError",
@@ -265,6 +354,30 @@ def _chain(exc: BaseException) -> Iterator[BaseException]:
         else:
             current = current.__context__
         depth += 1
+
+
+def toolkit_identity(tool: Any) -> Dict[str, Any]:
+    """The toolkit row id and owner-chosen name from free-form tool metadata, None where a value has an odd type."""
+    metadata = getattr(tool, 'metadata', None)
+    metadata = metadata if isinstance(metadata, dict) else {}
+    toolkit_id = metadata.get('toolkit_id')
+    toolkit_name = metadata.get(TOOLKIT_NAME_META)
+    return {
+        'toolkit_id': toolkit_id if isinstance(toolkit_id, (int, str)) and not isinstance(toolkit_id, bool) else None,
+        'toolkit_name': toolkit_name if isinstance(toolkit_name, str) else None,
+    }
+
+
+def credential_rejected(exc: BaseException) -> bool:
+    """The service refused the credential itself, so no call with it can succeed; read from structured signals only."""
+    for link in _chain(exc):
+        if _attr(link, PROVIDER_CATEGORY_ATTR) == 'authentication_error':
+            return True
+        if {cls.__name__ for cls in type(link).__mro__} & _AUTHENTICATION_NAMES:
+            return True
+        if _status_of(link) == 401:
+            return True
+    return False
 
 
 def classify_tool_error(exc: BaseException) -> Optional[ToolErrorClass]:

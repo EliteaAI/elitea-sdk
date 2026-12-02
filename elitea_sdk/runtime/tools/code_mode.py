@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from ...tools.elitea_base import INDEX_TOOL_NAMES
 from ...tools.utils.serialization import serialize_tool_result
+from ..tool_outcome import ToolResultStatus, forwarded_outcome_sink, template_errors_only
 from ..tool_result_bounds import unbounded_tool_results
 from ..utils.toolkit_utils import get_args_json_schema
 from ..utils.trace_limits import estimate_chars
@@ -382,17 +383,21 @@ class BridgeDispatcher:
                 problems = "; ".join(f"{'.'.join(map(str, e['loc'])) or 'args'}: {e['msg']}" for e in exc.errors())
                 self._refuse(entry, "tool_error", f"Invalid arguments for {name}: {problems}")
 
-        try:
-            with unbounded_tool_results():
-                result = await tool.ainvoke(args, config=self.config)
-        except Exception as exc:  # pylint: disable=broad-except
+        with forwarded_outcome_sink() as outcomes:
             try:
-                reraise_control_flow(exc)
-            except BaseException as stop:
-                self.abort = stop
-                self._refuse(entry, "aborted", "The run is stopping.")
-            self._refuse(entry, "tool_error", f"{name} failed: {exc}")
+                with unbounded_tool_results(), template_errors_only():
+                    result = await tool.ainvoke(args, config=self.config)
+            except Exception as exc:  # pylint: disable=broad-except
+                try:
+                    reraise_control_flow(exc)
+                except BaseException as stop:
+                    self.abort = stop
+                    self._refuse(entry, "aborted", "The run is stopping.")
+                self._refuse(entry, "tool_error", f"{name} failed: {exc}")
 
+        failed = next((o for o in outcomes if o.status is ToolResultStatus.ERROR), None)
+        if failed is not None:
+            self._refuse(entry, "tool_error", f"{name} failed: {failed.message}")
         error_text = returned_error(result) or _undeclared_text(tool, result)
         if error_text:
             self._refuse(entry, "tool_error", f"{name} failed: {error_text}")

@@ -21,6 +21,7 @@ working unchanged so the tools built on it are untouched.
 from unittest.mock import MagicMock
 
 import pytest
+from langchain_core.tools import ToolException
 
 from elitea_sdk.tools.bitbucket.api_wrapper import BitbucketAPIWrapper
 from elitea_sdk.tools.code_indexer_toolkit import CodeIndexerToolkit
@@ -80,14 +81,15 @@ class TestGitHub:
 
         assert client._get_files("", "main") == ["a.py", "b.py"]
 
-    def test_an_unresolvable_ref_still_returns_its_error_string(self):
+    def test_an_unresolvable_ref_raises_its_error(self):
         from github import GithubException
 
         client, repo = _github_client([])
         repo.get_branch.side_effect = GithubException(404, {"message": "no branch"}, None)
         repo.get_commit.side_effect = GithubException(404, {"message": "no commit"}, None)
 
-        assert isinstance(client._get_files("", "nope"), str)
+        with pytest.raises(ToolException, match="nope"):
+            client._get_files("", "nope")
 
 
 class TestGitLab:
