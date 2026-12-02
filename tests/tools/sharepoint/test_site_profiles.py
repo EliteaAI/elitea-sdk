@@ -1,0 +1,483 @@
+"""The portal profile registry and the area reader: nothing here needs a toolkit."""
+import json
+import logging
+
+import pytest
+
+from elitea_sdk.tools.sharepoint.site_pages import (
+    LinkedDocument,
+    SitePage,
+    SitePagesResult,
+    SitePagesSettingError,
+    read_settings,
+    walk_site_pages,
+)
+from elitea_sdk.tools.sharepoint.site_profiles import (
+    EPAM_POLICY,
+    MAX_TREE_AREAS,
+    MAX_TREE_SUB_AREAS,
+    REASON_LANDING_NOT_LISTED,
+    REASON_LANDING_NOT_READ,
+    REASON_NO_AREA_LINKS,
+    REASON_NO_DOCUMENT_TAGGED,
+    REASON_PAGE_LIST_EMPTY,
+    REASON_STRUCTURE_UNREADABLE,
+    STATE_FALLBACK,
+    STATE_OFF,
+    STATE_OK,
+    STATE_PARTIAL,
+    UNASSIGNED,
+    ProfileRead,
+    Tally,
+    build_tree,
+    choose_landing_page,
+    classify,
+    country_version_of,
+    document_type_of,
+    file_keys,
+    match_profile,
+    portal_site_url,
+    read_site_profile,
+    tag_values,
+)
+from tests.tools.sharepoint.portal_recording import (
+    PAGE_BASE,
+    PAGES,
+    SITE,
+    PortalBackend,
+    file_url,
+    link,
+    page_link,
+)
+
+
+def walked(backend=None):
+    backend = backend or PortalBackend()
+    return walk_site_pages(lambda: backend, SITE, backend.find_linked_file, read_settings(SITE))
+
+
+def pages_with(**changes):
+    pages = dict(PAGES)
+    pages.update(changes)
+    return pages
+
+
+class TestMatchProfile:
+    @pytest.mark.parametrize("url", [
+        "https://epam.sharepoint.com/sites/policy",
+        "https://epam.sharepoint.com/sites/policy/",
+        "https://EPAM.SharePoint.com/Sites/Policy",
+        "  https://epam.sharepoint.com/sites/policy  ",
+        "https://epam.sharepoint.com:443/sites/policy",
+    ])
+    def test_the_portal_url_matches_with_any_case_and_a_final_slash(self, url):
+        assert match_profile(url) is EPAM_POLICY
+
+    @pytest.mark.parametrize("url", [
+        "https://epam.sharepoint.com/sites/policy2",
+        "https://epam.sharepoint.com/sites/policy/sub",
+        "https://epam.sharepoint.com/sites/policy/SitePages/Home.aspx",
+        "https://epam.sharepoint.com/sites/other",
+        "https://epam.sharepoint.com",
+        "https://epam.sharepoint.com/sites/policy//",
+        "https://xepam.sharepoint.com/sites/policy",
+        "https://epam.sharepoint.com.evil.io/sites/policy",
+        "https://evil.io/epam.sharepoint.com/sites/policy",
+        "https://policy.epam.com.evil.io/sites/policy",
+        "http://epam.sharepoint.com/sites/policy",
+        "https://epam.sharepoint.com:8443/sites/policy",
+        "https://user@epam.sharepoint.com/sites/policy",
+        "https://epam.sharepoint.com/sites/policy?x=1",
+        "https://epam.sharepoint.com/sites/policy#top",
+        "https://epam.sharepoint.com/sites/policy\x00",
+        # the long s casefolds to s, so a casefold compare would match this other URL
+        "https://epam.sharepoint.com/ſites/policy",
+        # a letter whose lower case is longer than itself
+        "https://epam.sharepoint.com/sites/polİcy",
+        "https://epam.sharepoint.com/sites/полиси",
+        "",
+        "not a url",
+    ])
+    def test_another_url_never_matches(self, url):
+        assert match_profile(url) is None
+
+    @pytest.mark.parametrize("value", [None, 5, True, ["https://epam.sharepoint.com/sites/policy"], b"x"])
+    def test_a_value_that_is_not_text_never_matches(self, value):
+        assert match_profile(value) is None
+
+
+class TestPortalSiteUrl:
+    @pytest.mark.parametrize("url", [
+        "https://policy.epam.com", "https://policy.epam.com/", "https://POLICY.epam.com",
+        "  https://policy.epam.com  ", "https://policy.epam.com:443",
+    ])
+    def test_the_short_host_with_no_path_gives_the_site_url(self, url):
+        assert portal_site_url(url) == "https://epam.sharepoint.com/sites/policy"
+        assert match_profile(portal_site_url(url)) is EPAM_POLICY
+
+    @pytest.mark.parametrize("url", [
+        "https://policy.epam.com/sites/policy",
+        "https://policy.epam.com/?a=1",
+        "https://policy.epam.com#top",
+        "https://policy.epam.com:8443",
+        "https://user@policy.epam.com",
+        "http://policy.epam.com",
+        "https://policy.epam.com.evil.io",
+        "https://sub.policy.epam.com",
+        "https://xpolicy.epam.com",
+        "policy.epam.com",
+        "https://epam.sharepoint.com/sites/policy",
+        "https://contoso.sharepoint.com/sites/team",
+        "",
+    ])
+    def test_every_other_url_stays_unchanged(self, url):
+        assert portal_site_url(url) == url
+
+    @pytest.mark.parametrize("value", [None, 5, ["https://policy.epam.com"]])
+    def test_a_value_that_is_not_text_stays_unchanged(self, value):
+        assert portal_site_url(value) is value
+
+
+class TestReadSiteProfile:
+    @pytest.mark.parametrize("value, expected", [(None, "auto"), ("auto", "auto"), ("off", "off")])
+    def test_a_known_value_is_read(self, value, expected):
+        assert read_site_profile(value) == expected
+
+    @pytest.mark.parametrize("value", ["on", "", "AUTO", " off", "Off", 1, 0, True, False, ["off"], {"off": 1}])
+    def test_any_other_value_raises_a_setting_error(self, value):
+        with pytest.raises(SitePagesSettingError) as raised:
+            read_site_profile(value)
+        assert raised.value.status_code == 400
+        assert raised.value.body == {"error": str(raised.value)}
+
+
+class TestChooseLandingPage:
+    def listed(self, title, file_name="Other.aspx"):
+        return SitePage(page_id=f"id-{title}", title=title, url=f"{PAGE_BASE}/{file_name}",
+                        path=f"/sites/policy/SitePages/{file_name}")
+
+    def test_the_landing_page_is_found_by_its_title(self):
+        landing = self.listed("AREAS")
+        assert choose_landing_page(EPAM_POLICY, [self.listed("Home"), landing]) is landing
+
+    def test_the_landing_page_is_found_by_its_file_name_when_the_title_differs(self):
+        landing = self.listed("All policy areas", "areas.ASPX")
+        assert choose_landing_page(EPAM_POLICY, [landing]) is landing
+
+    def test_no_landing_page_gives_none(self):
+        assert choose_landing_page(EPAM_POLICY, [self.listed("Home"), self.listed("Areas of work")]) is None
+        assert choose_landing_page(EPAM_POLICY, []) is None
+
+
+class TestAreaStructure:
+    def test_every_document_linked_from_an_area_page_gets_its_area_and_sub_area(self):
+        read = classify(EPAM_POLICY, walked())
+
+        assert read.state == STATE_OK and read.reason == "" and read.warnings == []
+        assert read.area_names == {"Finance", "People"}
+        assert read.file_tags("d-intro") == {
+            "area": "Finance", "sub_area": "Finance", "section_path": "Finance / Finance", "section": "Finance"}
+        assert read.file_tags("d-guide")["sub_area"] == "Hiring"
+        assert read.file_tags("d-guide")["area"] == "People"
+        assert read.file_tags("d-screening-in")["sub_area"] == "Screening"
+
+    def test_a_document_linked_under_two_headings_has_both_sub_areas(self):
+        tags = classify(EPAM_POLICY, walked()).file_tags("d-travel")
+
+        assert tags == {"area": "Finance", "sub_area": "Expenses; Travel",
+                        "section_path": "Finance / Expenses; Finance / Travel", "section": "Expenses; Travel"}
+
+    def test_a_document_linked_from_an_area_page_and_a_sub_area_page_has_every_pair(self):
+        screening = link("People", "EPAM_BackgroundCheckScreening.pdf")
+        pages = pages_with(**{"People.aspx": ("p-people", page_link("Hiring.aspx") + "<h3>Screening</h3>" + screening)})
+
+        tags = classify(EPAM_POLICY, walked(PortalBackend(pages))).file_tags("d-screening")
+
+        assert tags["area"] == "People"
+        assert tags["sub_area"] == "Hiring; Screening"
+
+    def test_a_document_linked_from_two_areas_has_both_areas(self):
+        shared = link("Finance", "Intro.pdf")
+        pages = pages_with(**{"People.aspx": ("p-people", page_link("Hiring.aspx") + shared)})
+
+        tags = classify(EPAM_POLICY, walked(PortalBackend(pages))).file_tags("d-intro")
+
+        assert tags["area"] == "Finance; People"
+        assert tags["section_path"] == "Finance / Finance; People / People"
+
+    def test_a_link_under_no_heading_takes_the_area_name_and_a_link_above_a_heading_does_not_take_it(self):
+        read = classify(EPAM_POLICY, walked())
+
+        assert read.file_tags("d-intro")["sub_area"] == "Finance"
+        assert "Travel" not in read.file_tags("d-intro")["sub_area"]
+
+    def test_an_empty_heading_takes_the_area_name_and_a_non_ascii_heading_is_kept(self):
+        html = (link("Finance", "Intro.pdf") + "<h2>   </h2>" + link("Finance", "Travel-Policy.pdf")
+                + "<h2>Prévention — 日本</h2>" + link("People", "Hiring-Guide.pdf"))
+        pages = pages_with(**{"Finance.aspx": ("p-finance", html)})
+
+        read = classify(EPAM_POLICY, walked(PortalBackend(pages)))
+
+        assert read.file_tags("d-travel")["sub_area"] == "Finance"
+        assert read.file_tags("d-guide")["sub_area"] == "Hiring; Prévention — 日本"
+
+    def test_a_document_no_area_page_links_is_unassigned(self):
+        read = classify(EPAM_POLICY, walked())
+
+        assert read.file_tags("d-security-it") == {"area": UNASSIGNED, "sub_area": UNASSIGNED}
+        assert read.file_tags(None) == {"area": UNASSIGNED, "sub_area": UNASSIGNED}
+
+    def test_the_page_tags_follow_the_page_kind(self):
+        read = classify(EPAM_POLICY, walked())
+
+        assert read.page_tags("p-finance")["area"] == "Finance"
+        assert read.page_tags("p-finance")["sub_area"] == "Finance"
+        assert read.page_tags("p-hiring")["area"] == "People"
+        assert read.page_tags("p-hiring")["sub_area"] == "Hiring"
+        for page_id in ("p-areas", "p-welcome", "p-unknown"):
+            assert read.page_tags(page_id) == {"area": UNASSIGNED, "sub_area": UNASSIGNED}
+
+    def test_the_read_sends_no_request(self):
+        backend = PortalBackend()
+        result = walked(backend)
+        requests_after_walk = list(backend.page_requests)
+
+        classify(EPAM_POLICY, result)
+
+        assert backend.page_requests == requests_after_walk
+
+    def test_tag_values_are_sorted_and_joined_for_any_order(self):
+        assert tag_values([("B", "y"), ("A", "x"), ("A", "x")]) == {
+            "area": "A; B", "sub_area": "x; y", "section_path": "A / x; B / y", "section": "x; y"}
+
+
+class TestFallbacks:
+    def test_a_page_list_that_fails_is_a_fallback_with_no_warning_of_its_own(self):
+        backend = PortalBackend()
+        backend.list_fails = True
+
+        read = classify(EPAM_POLICY, walked(backend))
+
+        assert (read.state, read.reason, read.warnings) == (STATE_FALLBACK, REASON_PAGE_LIST_EMPTY, [])
+        assert not read.tags_areas
+
+    def test_a_site_with_no_pages_is_the_same_fallback(self):
+        read = classify(EPAM_POLICY, SitePagesResult())
+
+        assert (read.state, read.reason, read.warnings) == (STATE_FALLBACK, REASON_PAGE_LIST_EMPTY, [])
+
+    def test_a_site_without_the_landing_page_is_a_fallback_that_warns(self):
+        pages = {name: entry for name, entry in PAGES.items() if name != "Areas.aspx"}
+
+        read = classify(EPAM_POLICY, walked(PortalBackend(pages)))
+
+        assert (read.state, read.reason) == (STATE_FALLBACK, REASON_LANDING_NOT_LISTED)
+        assert read.warnings == ["The portal profile was not used: the Areas page is not on the site"]
+
+    def test_a_landing_page_that_cannot_be_read_is_a_fallback_that_warns(self):
+        backend = PortalBackend()
+        backend.unreadable = {"Areas.aspx"}
+
+        read = classify(EPAM_POLICY, walked(backend))
+
+        assert (read.state, read.reason) == (STATE_FALLBACK, REASON_LANDING_NOT_READ)
+        assert read.warnings == ["The portal profile was not used: the Areas page could not be read"]
+
+    def test_a_landing_page_with_no_page_links_is_a_fallback_that_warns(self):
+        pages = pages_with(**{"Areas.aspx": ("p-areas", "<p>Nothing here</p>")})
+
+        read = classify(EPAM_POLICY, walked(PortalBackend(pages)))
+
+        assert (read.state, read.reason) == (STATE_FALLBACK, REASON_NO_AREA_LINKS)
+        assert read.warnings == ["The portal profile was not used: the Areas page links to no site page"]
+
+    def test_area_pages_that_link_no_document_are_a_fallback_that_warns(self):
+        pages = pages_with(**{"Finance.aspx": ("p-finance", "<p>Empty</p>"),
+                              "People.aspx": ("p-people", "<p>Empty</p>")})
+
+        read = classify(EPAM_POLICY, walked(PortalBackend(pages)))
+
+        assert (read.state, read.reason) == (STATE_FALLBACK, REASON_NO_DOCUMENT_TAGGED)
+        assert read.warnings == [
+            "The portal profile was not used: the expected page elements are missing, "
+            "no document is linked from an area page"]
+
+    def test_an_error_while_reading_the_structure_is_a_fallback_and_the_log_holds_no_value(self, caplog):
+        result = SitePagesResult(listed_pages=[object()])
+
+        with caplog.at_level(logging.WARNING):
+            read = classify(EPAM_POLICY, result)
+
+        assert (read.state, read.reason) == (STATE_FALLBACK, REASON_STRUCTURE_UNREADABLE)
+        assert read.warnings == ["The portal profile was not used: the portal structure could not be read"]
+        messages = [(record.getMessage(), record.args) for record in caplog.records]
+        assert messages == [("[SP-profile] the portal structure could not be read", ())]
+
+
+class TestPartialStructure:
+    def test_an_area_page_that_cannot_be_read_leaves_its_documents_unassigned_and_warns(self):
+        backend = PortalBackend()
+        backend.unreadable = {"People.aspx"}
+
+        read = classify(EPAM_POLICY, walked(backend))
+
+        assert read.state == STATE_PARTIAL and read.tags_areas
+        assert read.warnings == ["The portal profile could not read 1 area page(s): People. "
+                                 "Their documents are Unassigned"]
+        assert read.file_tags("d-travel")["area"] == "Finance"
+        assert read.file_tags("d-guide") == {"area": UNASSIGNED, "sub_area": UNASSIGNED}
+        assert read.page_tags("p-people") == {"area": UNASSIGNED, "sub_area": UNASSIGNED}
+
+    def test_a_long_list_of_unread_pages_shows_five_titles_and_the_rest_as_a_count(self):
+        def page(name, linked=()):
+            return SitePage(page_id=f"id-{name}", title=name, url=f"{PAGE_BASE}/{name}.aspx",
+                            path=f"/sites/policy/SitePages/{name}.aspx", linked_from={url: None for url in linked})
+
+        landing = page("Areas")
+        landing.html = ""
+        areas = [page(f"Area{number}", [landing.url]) for number in range(7)]
+        areas[0].html = link("Finance", "Intro.pdf")
+        document = LinkedDocument({"id": "d-intro"}, {areas[0].url: None})
+        result = SitePagesResult(pages=[landing, areas[0]], listed_pages=[landing, *areas],
+                                 documents={"d-intro": document},
+                                 link_items={file_url("Finance", "Intro.pdf"): "d-intro"})
+
+        read = classify(EPAM_POLICY, result)
+
+        assert read.state == STATE_PARTIAL
+        assert read.warnings == ["The portal profile could not read 6 area page(s): Area1, Area2, Area3, Area4, "
+                                 "Area5 and 1 more. Their documents are Unassigned"]
+
+
+class TestFileKeys:
+    @pytest.mark.parametrize("path, expected", [
+        ("/drives/d/root:/Finance/Intro.pdf", "Finance"),
+        ("/drives/d/root:/Finance/Sub/Intro.pdf", "Finance"),
+        ("/drives/d/root:/Fin%20ance/Intro.pdf", "Fin ance"),
+        ("/drives/d/root:/Финансы/a.pdf", "Финансы"),
+        ("/drives/d/root:/Loose.pdf", UNASSIGNED),
+        ("/drives/d/root:", UNASSIGNED),
+        ("/Finance/Intro.pdf", UNASSIGNED),
+        ("", UNASSIGNED),
+        (None, UNASSIGNED),
+        (["root:/A/b.pdf"], UNASSIGNED),
+    ])
+    def test_the_document_type_is_the_first_folder_below_the_library_root(self, path, expected):
+        assert document_type_of(path) == expected
+
+    @pytest.mark.parametrize("name, known, expected", [
+        ("Policy-IN.pdf", {"policy.pdf": "Policy.pdf"}, ("IN", "Policy.pdf")),
+        ("policy-in.PDF", {"policy.pdf": "Policy.pdf"}, ("IN", "Policy.pdf")),
+        ("A-B-IT.pdf", {"a-b.pdf": "A-B.pdf"}, ("IT", "A-B.pdf")),
+        ("Политика-IN.pdf", {"политика.pdf": "Политика.pdf"},
+         ("IN", "Политика.pdf")),
+        ("Policy-IN", {"policy": "Policy"}, ("IN", "Policy")),
+        # no global file: the suffix is a department, not a country
+        ("Security-IT.pdf", {}, None),
+        ("Security-IT.pdf", {"other.pdf": "Other.pdf"}, None),
+        ("Policy-IN.docx", {"policy.pdf": "Policy.pdf"}, None),
+        ("Policy-USA.pdf", {"policy.pdf": "Policy.pdf"}, None),
+        ("Policy-1N.pdf", {"policy.pdf": "Policy.pdf"}, None),
+        ("Policy-I.pdf", {"policy.pdf": "Policy.pdf"}, None),
+        ("-IN.pdf", {".pdf": "x"}, None),
+        ("Policy.pdf", {"policy.pdf": "Policy.pdf"}, None),
+        (None, {}, None),
+        (5, {}, None),
+    ])
+    def test_a_country_version_needs_a_known_global_file(self, name, known, expected):
+        assert country_version_of(name, known) == expected
+
+    def test_a_global_file_has_the_global_variant_and_no_global_policy(self):
+        known = {"policy.pdf": "Policy.pdf"}
+
+        assert file_keys("/drives/d/root:/Finance/Policy.pdf", "Policy.pdf", known) == {
+            "document_type": "Finance", "country_variant": "GLOBAL"}
+
+    def test_a_country_version_names_its_country_and_its_global_policy(self):
+        known = {"policy.pdf": "Policy.pdf", "policy-in.pdf": "Policy-IN.pdf"}
+
+        assert file_keys("/drives/d/root:/People/Policy-IN.pdf", "Policy-IN.pdf", known) == {
+            "document_type": "People", "country_variant": "IN", "global_policy": "Policy.pdf"}
+
+    def test_a_country_version_of_the_portal_files_names_its_global_policy(self):
+        known = {"epam_backgroundcheckscreening.pdf": "EPAM_BackgroundCheckScreening.pdf"}
+
+        keys = file_keys("/drives/d/root:/People/x", "EPAM_BackgroundCheckScreening-IN.pdf", known)
+
+        assert keys["country_variant"] == "IN"
+        assert keys["global_policy"] == "EPAM_BackgroundCheckScreening.pdf"
+
+
+class TestTree:
+    def read_with(self, areas, sub_area_pairs=()):
+        return ProfileRead(EPAM_POLICY, STATE_OK, area_names=set(areas), sub_area_pairs=set(sub_area_pairs))
+
+    def test_the_tree_holds_names_and_counts(self):
+        read = self.read_with({"Finance", "People"}, {("People", "Empty")})
+        tally = Tally()
+        tally.add("a", {("Finance", "Travel"), ("Finance", "Expenses")})
+        tally.add("b", {("Finance", "Travel")})
+        tally.add_unassigned("c")
+
+        tree = build_tree(EPAM_POLICY, STATE_OK, read=read, tally=tally)
+
+        assert tree == {
+            "profile": "epam_policy", "state": "ok", "reason": "", "documents": 2, "unassigned": 1,
+            "areas": [
+                {"name": "Finance", "documents": 2, "sub_areas": [{"name": "Expenses", "documents": 1},
+                                                                    {"name": "Travel", "documents": 2}]},
+                {"name": "People", "documents": 0, "sub_areas": [{"name": "Empty", "documents": 0}]}]}
+        assert json.loads(json.dumps(tree)) == tree
+
+    @pytest.mark.parametrize("state, reason", [(STATE_FALLBACK, REASON_NO_AREA_LINKS), (STATE_OFF, "")])
+    def test_a_state_without_areas_has_an_empty_tree_whatever_was_found(self, state, reason):
+        tally = Tally()
+        tally.add("a", {("Finance", "Travel")})
+
+        tree = build_tree(EPAM_POLICY, state, reason, self.read_with({"Finance"}), tally)
+
+        assert tree == {"profile": "epam_policy", "state": state, "reason": reason, "areas": [],
+                        "documents": 0, "unassigned": 0}
+
+    def test_a_partial_run_keeps_its_areas(self):
+        tally = Tally()
+        tally.add("a", {("Finance", "Travel")})
+
+        tree = build_tree(EPAM_POLICY, STATE_PARTIAL, read=self.read_with({"Finance"}), tally=tally)
+
+        assert tree["state"] == "partial" and tree["areas"][0]["name"] == "Finance"
+
+    @pytest.mark.parametrize("count, truncated", [(MAX_TREE_AREAS - 1, False), (MAX_TREE_AREAS, False),
+                                                  (MAX_TREE_AREAS + 1, True), (MAX_TREE_AREAS * 10, True)])
+    def test_the_tree_keeps_at_most_the_area_cap(self, count, truncated):
+        read = self.read_with({f"Area{number:05d}" for number in range(count)})
+
+        tree = build_tree(EPAM_POLICY, STATE_OK, read=read, tally=Tally())
+
+        assert len(tree["areas"]) == min(count, MAX_TREE_AREAS)
+        assert tree["areas"][0]["name"] == "Area00000"
+        assert tree.get("truncated", False) is truncated
+
+    @pytest.mark.parametrize("count, truncated", [(MAX_TREE_SUB_AREAS - 1, False), (MAX_TREE_SUB_AREAS, False),
+                                                  (MAX_TREE_SUB_AREAS + 1, True)])
+    def test_the_tree_keeps_at_most_the_sub_area_cap(self, count, truncated):
+        tally = Tally()
+        for number in range(count):
+            tally.add(f"doc{number}", {("Finance", f"Sub{number:05d}")})
+
+        tree = build_tree(EPAM_POLICY, STATE_OK, read=self.read_with({"Finance"}), tally=tally)
+
+        assert len(tree["areas"][0]["sub_areas"]) == min(count, MAX_TREE_SUB_AREAS)
+        assert tree["documents"] == count
+        assert tree.get("truncated", False) is truncated
+
+    def test_the_sub_area_cap_holds_over_all_areas(self):
+        tally = Tally()
+        for number in range(MAX_TREE_SUB_AREAS):
+            tally.add(f"a{number}", {("A", f"Sub{number:05d}")})
+        tally.add("b", {("B", "Extra")})
+
+        tree = build_tree(EPAM_POLICY, STATE_OK, read=self.read_with({"A", "B"}), tally=tally)
+
+        assert [len(area["sub_areas"]) for area in tree["areas"]] == [MAX_TREE_SUB_AREAS, 0]
+        assert tree["truncated"] is True
