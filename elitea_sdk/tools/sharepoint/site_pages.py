@@ -460,19 +460,16 @@ class SitePageListing:
     """The pages a run would read, from the page list alone (no page content is requested)."""
     pages: List[SitePage] = field(default_factory=list)
     gaps: List[str] = field(default_factory=list)
-    # False for an index that starts at one page: which pages the walk reaches depends on page content
-    listable: bool = True
 
 
 def list_site_pages(open_client: Callable[[], Any], site_url: str, settings: SitePagesSettings) -> SitePageListing:
     """The pages a walk with these settings starts from, for the change check.
 
-    Needs a folder start or none: the walk then reads the first pages of the list, sorted, up to the
-    page limit, and follows no link, so this list is what the run indexes. More pages than the limit
-    is no gap. A list that cannot be read is a gap.
+    The caller passes a folder start or none and checks `starts_at_page` itself: a start page makes the
+    walk follow links, so no list shows which pages it reaches. With a folder start or none the walk
+    reads the first pages of the list, sorted, up to the page limit, and follows no link, so this list
+    is what the run indexes. More pages than the limit is no gap. A list that cannot be read is a gap.
     """
-    if settings.starts_at_page:
-        return SitePageListing(listable=False)
     walk = _Walk(site_url, lambda _url: None, settings)
     try:
         client = open_client()

@@ -1,4 +1,5 @@
 """The walk over a site's pages: which pages are read, which linked documents are found, and what it reports."""
+import dataclasses
 import json
 from contextlib import contextmanager
 from urllib.parse import urlsplit
@@ -574,7 +575,7 @@ class TestListSitePages:
         result = listing(graph, start=f"{SITE}/SitePages/Policies/")
 
         assert [page.title for page in result.pages] == ["Policies/A", "Policies/B"]
-        assert result.gaps == [] and result.listable
+        assert result.gaps == []
         assert result.pages[0].modified == "2026-01-01T00:00:00Z" and result.pages[0].page_id == "id-Policies-A"
         assert not [url for url in graph.urls if "/pages/id-" in url]
 
@@ -587,17 +588,11 @@ class TestListSitePages:
         limited = listing(graph, limit=2)
 
         assert [page.title for page in limited.pages] == ["A", "B"]
-        assert limited.gaps == [] and limited.listable
+        assert limited.gaps == []
         assert [page.title for page in walk(graph, limit=2).pages] == [page.title for page in limited.pages]
 
-    def test_a_start_page_is_not_listable_and_nothing_is_requested(self):
-        graph = FakeGraph()
-        graph.page("Home")
-
-        result = listing(graph, start="/sites/x/SitePages/Home.aspx")
-
-        assert not result.listable and result.pages == [] and result.gaps == []
-        assert graph.requests == []
+    def test_the_listing_holds_pages_and_gaps_only(self):
+        assert [item.name for item in dataclasses.fields(site_pages.SitePageListing)] == ["pages", "gaps"]
 
     @pytest.mark.parametrize("start, gap", [
         ("/sites/x/SitePages/Missing", "No site pages found under /sites/x/SitePages/Missing"),
@@ -610,7 +605,7 @@ class TestListSitePages:
 
         result = listing(graph, start=start)
 
-        assert result.pages == [] and result.gaps == [gap] and result.listable
+        assert result.pages == [] and result.gaps == [gap]
 
     @pytest.mark.parametrize("answer", [
         Answer(403), Answer(500), {"value": [], "@odata.nextLink": "https://example.com/next"},
