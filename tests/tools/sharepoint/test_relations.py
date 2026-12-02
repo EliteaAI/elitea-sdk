@@ -68,6 +68,7 @@ class TestMatchMisses:
         "mailto:someone@contoso.com",
         f"{HOST}/sites/hr/_layouts/15/Doc.aspx?sourcedoc=not-an-id&file=x.docx",
         "http://contoso.sharepoint.com/sites/hr/Shared Documents/Policy.pdf",
+        "https://[abc",
     ])
     def test_a_link_to_no_file_is_a_not_a_file_url_miss_and_the_next_link_still_matches(self, catalog, url):
         match = catalog.match(url)
@@ -80,6 +81,12 @@ class TestMatchMisses:
 
     def test_a_not_a_file_url_still_matches_by_its_text(self, catalog):
         assert catalog.match(f"{HOST}/sites/hr/SitePages/NotIndexed.aspx", "POL-1").item_id == "f1"
+
+    def test_an_indexed_document_with_an_unparsable_link_does_not_stop_the_catalog(self):
+        bad = CatalogEntry("f9", "Bad.docx", "https://[abc?sourcedoc=%7B" + GUID + "%7D")
+        catalog = Catalog.build([bad] + entries())
+
+        assert catalog.match(f"{HOST}/sites/hr/Shared Documents/Policy.pdf").item_id == "f1"
 
     @pytest.mark.parametrize("url, text", [(None, None), ("", ""), (5, ["x"]), ("   ", "  ")])
     def test_empty_and_wrong_typed_input_matches_nothing(self, catalog, url, text):

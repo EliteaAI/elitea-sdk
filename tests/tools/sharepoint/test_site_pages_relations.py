@@ -8,6 +8,7 @@ from langchain_core.tools import ToolException
 from elitea_sdk.runtime.tools.vectorstore_base import VectorStoreWrapperBase
 from elitea_sdk.tools.base_indexer_toolkit import BaseIndexerToolkit, stored_metadata_form
 from elitea_sdk.tools.sharepoint import api_wrapper
+from elitea_sdk.tools.sharepoint import relations as rel
 from elitea_sdk.tools.sharepoint.api_wrapper import SharepointApiWrapper, read_related_sections
 from tests.tools.sharepoint.helpers import SITE, listed_file, toolkit_with
 from tests.tools.sharepoint.test_site_pages_index import (
@@ -142,6 +143,20 @@ class TestIndexRunRelations:
         _, rows = world.index()
 
         assert len(world.pdf_reads) == reads
+        assert rows["f4"]["related_docs"] == "f2"
+
+    def test_a_pdf_past_the_stored_link_cap_is_downloaded_again_and_keeps_its_edges(self, world, monkeypatch):
+        monkeypatch.setattr(rel, "MAX_STORED_PDF_LINKS", 1)
+        world.pdf_links = [(LISTED, "Linked")]
+        world.backend.files.append(listed_file("Another.pdf", file_id="f6"))
+        world.index()
+        reads = len(world.pdf_reads)
+
+        _, rows = world.index()
+
+        # the map kept the links of f4 only, so f6 is the one PDF read again
+        assert len(world.pdf_reads) == reads + 1
+        assert rows["f6"]["related_docs"] == "f2"
         assert rows["f4"]["related_docs"] == "f2"
 
     def test_a_target_added_later_matches_a_link_the_pdf_kept(self, world):

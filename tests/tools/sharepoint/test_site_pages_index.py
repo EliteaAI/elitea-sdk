@@ -417,11 +417,13 @@ class TestOptionOn:
         ({"include_onenote": True}, "OneNote pages are not checked",
          "OneNote pages are not checked, so changes there are not reported."),
         ({"include_site_pages": True}, "Files linked from site pages are not checked",
-         "Files linked from site pages are not checked, so changes there are not reported. OneNote pages left "
-         "in the index can be deleted by the next complete full run."),
+         "Files linked from site pages are not checked, so changes there are not reported. A changed page or "
+         "file may hold changed links. OneNote pages left in the index can be deleted by the next complete "
+         "full run."),
         ({"include_site_pages": True, "include_onenote": True},
          "OneNote pages and files linked from site pages are not checked",
-         "OneNote pages and files linked from site pages are not checked, so changes there are not reported."),
+         "OneNote pages and files linked from site pages are not checked, so changes there are not reported. "
+         "A changed page or file may hold changed links."),
         ({"include_site_pages": True, "site_pages_start": "/sites/x/SitePages/Home.aspx"},
          "Site pages are not checked",
          "Site pages are not checked, so changes there are not reported. OneNote pages left in the index "
@@ -627,7 +629,8 @@ class TestIndexRun:
 
     @pytest.mark.parametrize("settings, ending", [
         ({"include_site_pages": True},
-         "Files linked from site pages are not checked, so changes there are not reported."),
+         "Files linked from site pages are not checked, so changes there are not reported. "
+         "A changed page or file may hold changed links."),
         ({"include_site_pages": False, "include_onenote": True},
          "OneNote pages and site pages are not checked, so changes there are not reported. Site pages are left "
          "in the index although Include site pages is off."),

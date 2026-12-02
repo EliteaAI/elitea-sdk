@@ -146,6 +146,8 @@ class _RelationRun:
     # (page name, URL, text) of the page links that point at no file or page of the site
     unresolved: list = field(default_factory=list)
     index_name: Optional[str] = None
+    # The PDF links the last good run stored; read once, when the first unchanged PDF or the join needs them
+    previous_pdf_links: Optional[Dict[str, list]] = None
     related: Optional[Dict[str, list]] = None
     referenced: Optional[Dict[str, list]] = None
     encoded: Optional[Dict[str, Any]] = None
@@ -1339,7 +1341,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         self._relation_run = None
         if kwargs.get('include_site_pages'):
             names = read_related_sections(kwargs.get('related_sections'))
-            self._relation_run = _RelationRun(names=names, signature=_related_sections_signature(names))
+            self._relation_run = _RelationRun(names=names, signature=_related_sections_signature(names),
+                                              index_name=kwargs.get('index_name'))
         self._sync_backend_context()
         site = web_base(self.site_url)
         self._record_index_source(
@@ -1564,6 +1567,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         if index_configuration.get('include_site_pages'):
             if not onenote_on and 'onenote' not in kinds:
                 listing.unchecked_reason = f"{listing.unchecked_note}, so changes there are not reported."
+                if self._pages_are_checked(index_configuration):
+                    listing.unchecked_reason += " A changed page or file may hold changed links."
             if self._lists_no_files(index_configuration) and kinds - {'onenote', SITE_PAGE_SOURCE, SITE_PAGE_LINK_SOURCE}:
                 listing.unchecked_note = f"{listing.unchecked_note}, and so are the library files"
                 listing.unchecked_reason += (
@@ -1631,6 +1636,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 unchecked = "OneNote pages and site pages" if kwargs.get('include_onenote') else "Site pages"
             note = f"{unchecked} are not checked"
             reason = f"{note}, so changes there are not reported."
+            if pages_checked:
+                reason += " A changed page or file may hold changed links."
             if not kwargs.get('include_onenote'):
                 reason += " OneNote pages left in the index can be deleted by the next complete full run."
         else:
@@ -1814,14 +1821,11 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             for url, text in candidates:
                 follow(source_id, url, text)
         pdf_links: Dict[str, list] = {}
-        previous: Optional[Dict[str, list]] = None
         for source_id in sorted(run.pdf_ids):
             links = run.pdf_links.get(source_id)
             if links is None:
                 # Not downloaded in this run: its links are those the last good run read
-                if previous is None:
-                    previous = self._previous_pdf_links(index_name)
-                links = previous.get(source_id, [])
+                links = self._previous_pdf_links(run).get(source_id, [])
             pdf_links[source_id] = links
             for url, text in links:
                 follow(source_id, url, text)
@@ -1835,12 +1839,18 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         for warning in warnings:
             stats.add_source_warning(warning)
 
-    def _previous_pdf_links(self, index_name: Optional[str]) -> Dict[str, list]:
-        """The PDF section links the last good run recorded, by document id; none when no map is stored."""
-        meta = self.get_index_meta(index_name) if index_name else None
-        stored = self._stored_run_fact((meta or {}).get('metadata') or {}, 'relation_map')
-        decoded = decode_map(stored)
-        return decoded[1] if decoded else {}
+    def _previous_pdf_links(self, run: _RelationRun) -> Dict[str, list]:
+        """The PDF section links the last good run recorded, by document id; none when no map is stored.
+
+        Read once for the run: the unchanged-row check and the join both ask, from several threads.
+        """
+        with run.lock:
+            if run.previous_pdf_links is None:
+                meta = self.get_index_meta(run.index_name) if run.index_name else None
+                stored = self._stored_run_fact((meta or {}).get('metadata') or {}, 'relation_map')
+                decoded = decode_map(stored)
+                run.previous_pdf_links = decoded[1] if decoded else {}
+            return run.previous_pdf_links
 
     def _relation_map_to_record(self) -> Optional[Dict[str, Any]]:
         run = self._relation_run
@@ -1924,9 +1934,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 "depth": depth, "related": related, "truncated": truncated}
 
     # ------------------------------------------------------------------ #
-    #  OneNote helpers                                                 #
+    #  OneNote helpers                                                     #
     # ------------------------------------------------------------------ #
-
 
     def _library_join_context(self, library_lists=None, metadata_fields=None, categories=None):
         """(settings, index, counts) when the index_data call sets library_lists, else None.
@@ -2228,7 +2237,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
 
         The linked-file source type is compared in every run, the sections and linking pages only in a
         run with site pages. A PDF of such a run is stored again when its section links were read with
-        other section names, or never. The relation lists themselves never count: the stamp writes them.
+        other section names, or never, or when the stored map holds no links for it (the map keeps the
+        links of the first PDFs only). The relation lists themselves never count: the stamp writes them.
         """
         current = document.metadata
         stored = idx_data.get('metadata') or {}
@@ -2241,6 +2251,10 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         if (run is not None and run.names and current.get('id') in run.pdf_ids
                 and str(stored.get('related_sections_read') or '') != run.signature):
             # Its section links were read with other names, or never: download it again
+            return True
+        if (run is not None and run.names and current.get('id') in run.pdf_ids
+                and current.get('id') not in self._previous_pdf_links(run)):
+            # The stored map dropped this PDF at its cap: without its links the join would erase its edges
             return True
         if self._navigation_unreadable is None or 'section_path' not in current:
             return False

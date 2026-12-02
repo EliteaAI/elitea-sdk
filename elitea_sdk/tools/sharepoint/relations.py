@@ -71,7 +71,7 @@ def _guid_of(url: str) -> Optional[str]:
     """The sourcedoc document id of a viewer URL, in lower case, or None."""
     try:
         parsed = parse_sharepoint_file_url(url)
-    except ToolException:
+    except (ToolException, ValueError):
         return None
     return parsed.unique_id.casefold() if parsed.unique_id else None
 
@@ -123,7 +123,8 @@ class Catalog:
                 return Match(self.by_url[key])
             try:
                 parsed = parse_sharepoint_file_url(url)
-            except ToolException:
+            except (ToolException, ValueError):
+                # urlparse raises ValueError for a URL such as "https://[abc"; one bad link must not stop the join
                 reason = REASON_NOT_A_FILE_URL
             else:
                 if parsed.is_sharing_link:
@@ -218,7 +219,7 @@ def encode_map(related: dict[str, list[str]], pdf_links: dict[str, list[tuple[st
         budget -= len(stored_links[source])
     if count > MAX_STORED_PDF_LINKS:
         warnings.append(f"The relation map keeps the first {MAX_STORED_PDF_LINKS} of {count} links read "
-                        "from PDF sections; later PDFs are read again when they change")
+                        "from PDF sections; later PDFs are downloaded again by each run")
     return {"v": MAP_VERSION, "edges": kept_edges, "pdf_links": stored_links}, warnings
 
 
