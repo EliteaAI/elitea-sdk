@@ -31,6 +31,8 @@ MAX_LINKS_PER_PAGE = 200
 MAX_LINKED_DOCUMENTS = 2000
 MAX_PAGE_LIST_REQUESTS = 200
 MAX_LINKED_FROM = 20
+MAX_LINK_TEXT_CHARS = 120
+MAX_UNRESOLVED_LINKS = 200
 
 
 class SitePagesSettingError(ToolException):
@@ -73,12 +75,22 @@ class LinkedDocument:
     linked_from: Dict[str, None] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class UnresolvedLink:
+    """A page link that points at no file or page of the site: the page it is on, its URL and its text."""
+    source_url: str
+    url: str
+    text: str = ""
+
+
 @dataclass
 class SitePagesResult:
     pages: List[SitePage] = field(default_factory=list)
     documents: Dict[str, LinkedDocument] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
     complete: bool = True
+    # one entry for each page and link, the first MAX_UNRESOLVED_LINKS in walk order
+    unresolved_links: List[UnresolvedLink] = field(default_factory=list)
 
     def note(self, message: str) -> None:
         self.warnings.append(message)
@@ -138,13 +150,36 @@ def tenant_hosts_of(host: str) -> set:
 
 
 class _LinkCollector(HTMLParser):
+    """The links of an HTML text as (href, anchor text); the text is whitespace-normalized and bounded."""
+
     def __init__(self):
         super().__init__()
-        self.links: List[str] = []
+        self.links: List[tuple] = []
+        self._open: Optional[tuple] = None  # (href, text pieces) of the anchor being read
 
     def handle_starttag(self, tag, attrs):
         if tag == "a":
-            self.links.extend(value for name, value in attrs if name == "href" and value)
+            self._finish_anchor()
+            href = next((value for name, value in attrs if name == "href" and value), None)
+            self._open = (href, []) if href else None
+
+    def handle_data(self, data):
+        if self._open is not None:
+            self._open[1].append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "a":
+            self._finish_anchor()
+
+    def close(self):
+        super().close()
+        self._finish_anchor()
+
+    def _finish_anchor(self):
+        if self._open is not None:
+            href, pieces = self._open
+            self.links.append((href, " ".join("".join(pieces).split())[:MAX_LINK_TEXT_CHARS]))
+            self._open = None
 
 
 def _dicts(value: Any) -> List[dict]:
@@ -169,9 +204,9 @@ def _web_parts(layout: Any) -> List[dict]:
 
 
 def read_page_content(title: str, layout: Any) -> tuple:
-    """The HTML of the page's text web parts, and every link the page holds, as written."""
+    """The HTML of the page's text web parts, and every link the page holds as (href, anchor text), as written."""
     blocks = [f"<h1>{escape(title)}</h1>"]
-    links: List[str] = []
+    links: List[tuple] = []
     for part in _web_parts(layout):
         inner = _text(part.get("innerHtml"))
         if inner:
@@ -183,7 +218,7 @@ def read_page_content(title: str, layout: Any) -> tuple:
         data = part.get("data")
         content = data.get("serverProcessedContent") if isinstance(data, dict) else None
         if isinstance(content, dict):
-            links.extend(_text(entry.get("value")) for entry in _dicts(content.get("links")))
+            links.extend((_text(entry.get("value")), "") for entry in _dicts(content.get("links")))
     return "\n".join(blocks), links
 
 
@@ -287,16 +322,19 @@ class _Walk:
             self.result.gap(f"{_count(len(queue), 'page was', 'pages were')} not read: "
                             f"the page limit is {self.settings.limit}")
 
-    def _follow(self, page: SitePage, hrefs: List[str]) -> List[str]:
-        """Resolve the document links of one page and return the pages it links to."""
-        links: Dict[str, None] = {}
-        for href in hrefs:
+    def _follow(self, page: SitePage, hrefs: List[tuple]) -> List[str]:
+        """Resolve the document links of one page and return the pages it links to.
+
+        ``hrefs`` are (href, anchor text) pairs; a URL that appears twice keeps its first non-empty text.
+        """
+        links: Dict[str, str] = {}
+        for href, text in hrefs:
             try:
                 url = urljoin(page.url, href.strip()).split("#", 1)[0] if href.strip() else ""
             except ValueError:
                 url = ""
             if url and https_parts(url) is not None and url != page.url:
-                links[url] = None
+                links[url] = links.get(url) or text
         ordered = list(links)
         self.over_page_cap.update((page.url, url) for url in ordered[MAX_LINKS_PER_PAGE:])
         targets: List[str] = []
@@ -308,33 +346,41 @@ class _Walk:
                     self.page_links.append((page.url, path))
                     targets.append(path)
                 else:
-                    self.unresolved.add(url)
+                    self._note_unresolved(page, url, links[url])
             elif parts.hostname in self.tenant_hosts:
-                self._add_document(url, page)
+                if self._add_document(url, page):
+                    self._note_unresolved(page, url, links[url])
             else:
                 self.other_hosts.add(url)
         return targets
 
-    def _add_document(self, url: str, page: SitePage) -> None:
+    def _note_unresolved(self, page: SitePage, url: str, text: str) -> None:
+        self.unresolved.add(url)
+        if len(self.result.unresolved_links) < MAX_UNRESOLVED_LINKS:
+            self.result.unresolved_links.append(UnresolvedLink(page.url, url, text))
+
+    def _add_document(self, url: str, page: SitePage) -> bool:
+        """Link a document to the page; True when the link is known to point at no file."""
         item_id = self.resolved.get(url)
         if item_id is None:
             if url in self.unresolved or url in self.unchecked:
-                return
+                return url in self.unresolved
             if len(self.result.documents) >= MAX_LINKED_DOCUMENTS:
                 self.over_document_cap.add(url)
-                return
+                return False
             try:
                 listing = _listing_of(self.find_item(url))
             except Exception as exc:  # the file may exist, so the walk is not complete
                 logger.warning("[SP-site-pages] a page link could not be checked: %s", type(exc).__name__)
                 self.unchecked.add(url)
-                return
+                return False
             if listing is None:
                 self.unresolved.add(url)
-                return
+                return True
             item_id = self.resolved[url] = listing["id"]
             self.result.documents.setdefault(item_id, LinkedDocument(listing))
         self.result.documents[item_id].linked_from[page.url] = None
+        return False
 
     # -- the end of the walk -------------------------------------------------- #
     def finish(self) -> None:
@@ -395,12 +441,48 @@ def walk_site_pages(open_client: Callable[[], Any], site_url: str,
     try:
         base = walk.list_pages(client)
     except Exception as exc:  # the files of the site are indexed without its pages
-        logger.warning("[SP-site-pages] the page list could not be read: %s", type(exc).__name__)
-        reason = ("the Microsoft sign-in has expired" if isinstance(exc, McpAuthorizationRequired)
-                  else "Microsoft Graph did not return the page list. Check that the sign-in can read "
-                       "this site (permission Sites.Read.All)")
-        walk.result.gap(f"Site pages could not be read: {reason}")
+        walk.result.gap(f"Site pages could not be read: {_page_list_failure(exc)}")
         return walk.result
     walk.read_pages(client, base, walk.first_pages())
     walk.finish()
     return walk.result
+
+
+def _page_list_failure(exc: Exception) -> str:
+    logger.warning("[SP-site-pages] the page list could not be read: %s", type(exc).__name__)
+    return ("the Microsoft sign-in has expired" if isinstance(exc, McpAuthorizationRequired)
+            else "Microsoft Graph did not return the page list. Check that the sign-in can read "
+                 "this site (permission Sites.Read.All)")
+
+
+@dataclass
+class SitePageListing:
+    """The pages a run would read, from the page list alone (no page content is requested)."""
+    pages: List[SitePage] = field(default_factory=list)
+    gaps: List[str] = field(default_factory=list)
+    # False for an index that starts at one page: which pages the walk reaches depends on page content
+    listable: bool = True
+
+
+def list_site_pages(open_client: Callable[[], Any], site_url: str, settings: SitePagesSettings) -> SitePageListing:
+    """The pages a walk with these settings starts from, for the change check.
+
+    Needs a folder start or none: the walk then reads the first pages of the list, sorted, up to the
+    page limit, and follows no link, so this list is what the run indexes. More pages than the limit
+    is no gap. A list that cannot be read is a gap.
+    """
+    if settings.starts_at_page:
+        return SitePageListing(listable=False)
+    walk = _Walk(site_url, lambda _url: None, settings)
+    try:
+        client = open_client()
+    except ToolException:
+        return SitePageListing(gaps=[
+            "Site pages could not be listed: the site URL must be https and include a site path"])
+    try:
+        walk.list_pages(client)
+    except Exception as exc:  # a failed list must not read as a site with no pages
+        return SitePageListing(gaps=[f"Site pages could not be listed: {_page_list_failure(exc)}"])
+    keys = walk.first_pages()[:settings.limit]
+    gaps = [] if walk.result.complete else list(walk.result.warnings)
+    return SitePageListing(pages=[walk.listed[key] for key in keys], gaps=gaps)
