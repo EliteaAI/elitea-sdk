@@ -1277,8 +1277,10 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
             item = change.additional_properties.get("item") or {}
             if item.get("isFolder"):
                 continue
-            entry = {"path": item.get("path"), "change_type": change.additional_properties.get("changeType")}
             original_path = change.additional_properties.get("originalPath")
+            # A delete has no item path, only originalPath; the filters and the caller need the path (#7844)
+            entry = {"path": item.get("path") or original_path,
+                     "change_type": change.additional_properties.get("changeType")}
             if original_path:
                 entry["original_path"] = original_path
             all_files.append(entry)
