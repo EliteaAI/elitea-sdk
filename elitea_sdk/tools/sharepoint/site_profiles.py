@@ -113,8 +113,9 @@ def portal_site_url(url: Any) -> Any:
 
 
 def read_site_profile(value: Any) -> str:
-    """The `site_profile` setting: None or `auto` gives auto, `off` gives off, anything else raises."""
-    if value is None:
+    """The `site_profile` setting: None, a blank string or `auto` gives auto, `off` gives off, anything else raises."""
+    # A blank string is an unset field of the form, like a blank `site_pages_start`
+    if value is None or (isinstance(value, str) and not value.strip()):
         return SITE_PROFILE_AUTO
     if isinstance(value, str) and value in (SITE_PROFILE_AUTO, SITE_PROFILE_OFF):
         return value
@@ -302,8 +303,8 @@ def _classify(profile: SiteProfile, result: SitePagesResult) -> ProfileRead:
         read.warnings.append(
             f"The portal profile could not read {len(unread)} area page(s): "
             f"{shown}{f' and {more} more' if more > 0 else ''}. Their documents are Unassigned")
-    # An unread page also marks its parents as not followed: its own warning says it already
-    if unfollowed and not unread:
+    # `unfollowed` holds read pages only, so no title is named twice with the unread warning
+    if unfollowed:
         shown = ", ".join(unfollowed[:MAX_WARNING_TITLES])
         more = len(unfollowed) - MAX_WARNING_TITLES
         read.warnings.append(

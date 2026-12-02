@@ -140,11 +140,12 @@ class TestPortalSiteUrl:
 
 
 class TestReadSiteProfile:
-    @pytest.mark.parametrize("value, expected", [(None, "auto"), ("auto", "auto"), ("off", "off")])
-    def test_a_known_value_is_read(self, value, expected):
+    @pytest.mark.parametrize("value, expected", [(None, "auto"), ("auto", "auto"), ("off", "off"),
+                                                 ("", "auto"), ("  ", "auto"), ("\n\t", "auto")])
+    def test_a_known_or_blank_value_is_read(self, value, expected):
         assert read_site_profile(value) == expected
 
-    @pytest.mark.parametrize("value", ["on", "", "AUTO", " off", "Off", 1, 0, True, False, ["off"], {"off": 1}])
+    @pytest.mark.parametrize("value", ["on", "AUTO", " off", "Off", 1, 0, True, False, ["off"], {"off": 1}])
     def test_any_other_value_raises_a_setting_error(self, value):
         with pytest.raises(SitePagesSettingError) as raised:
             read_site_profile(value)
@@ -362,6 +363,20 @@ class TestPartialStructure:
         assert read.state == STATE_PARTIAL and read.tags_areas
         assert read.warnings == [f"The portal profile could not follow every link of 1 portal page(s): "
                                  f"{partial_name}. Some documents may be Unassigned"]
+
+    def test_an_unfollowed_page_is_named_beside_a_different_unread_page(self):
+        backend = PortalBackend()
+        backend.unreadable = {"People.aspx"}
+        result = walked(backend)
+        result.partial_pages.add(next(page.url for page in result.listed_pages if page.title == "Finance"))
+
+        read = classify(EPAM_POLICY, result)
+
+        assert read.state == STATE_PARTIAL
+        assert read.warnings == [
+            "The portal profile could not read 1 area page(s): People. Their documents are Unassigned",
+            "The portal profile could not follow every link of 1 portal page(s): Finance. "
+            "Some documents may be Unassigned"]
 
     def test_a_page_outside_the_structure_in_partial_pages_leaves_the_run_ok(self):
         result = walked()
