@@ -40,9 +40,11 @@ from elitea_sdk.runtime.tool_outcome import (
     ToolOutcome,
     ToolResultStatus,
     classify_tool_error,
+    credential_rejected,
     outcome_sink,
     record_outcome,
     retriable_for,
+    toolkit_identity,
 )
 from elitea_sdk.runtime.credential_slots import GovernedCredentialError
 from elitea_sdk.runtime.utils.mcp_oauth import (
@@ -127,6 +129,7 @@ def swarm_handle_tool_errors(error: Exception) -> str:
         retriable=retriable_for(error_class),
         exception_type=type(error).__name__,
         retry_after=getattr(error, 'retry_after', None),
+        credential_rejected=credential_rejected(error),
     )
     record_outcome(outcome)
     return outcome.message
@@ -530,6 +533,8 @@ When a tool fails with an error:
             exception_type=_str_or_none(context.metadata.get('exception_type')),
             toolkit_type=_str_or_none(tool_metadata.get('toolkit_type')),
             retry_after=context.metadata.get('retry_after'),
+            credential_rejected=credential_rejected(context.error),
+            **toolkit_identity(context.tool),
         )
         log_tool_result(
             logger, type(self).__name__, outcome.tool_name,

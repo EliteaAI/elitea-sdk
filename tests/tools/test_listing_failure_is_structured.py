@@ -17,8 +17,10 @@ error_class/retriable as fields.
 
 import pytest
 from github.GithubException import BadCredentialsException, GithubException, RateLimitExceededException
-from langchain_core.tools import ToolException
+from langchain_core.tools import StructuredTool, ToolException
 
+from elitea_sdk.runtime.middleware.strategies import LoggingStrategy
+from elitea_sdk.runtime.middleware.tool_exception_handler import ToolExceptionHandlerMiddleware
 from elitea_sdk.tools.base_indexer_toolkit import build_error_report, describe_failure_cause
 from elitea_sdk.tools.github.github_client import GitHubClient
 
@@ -119,18 +121,32 @@ class TestTheReportCarriesTheFields:
         assert "listing failed" in str(report.get("errors"))
 
 
-class TestTheAgentFacingContractIsUnchanged:
-    """get_files_from_directory documents 'List of file paths, or an error message', and
-    agents read text rather than catching. Mutation: let the raise escape it."""
+class TestTheAgentReadsTheMiddlewaresText:
+    """Agents read text rather than catching. Since #7832 the client raises with its cause, and the
+    tool-exception middleware every agent tool runs behind turns the raise into that text.
+    Mutation: let the client return its error text again."""
 
-    def test_an_agent_still_receives_a_string(self):
-        result = client_failing_with(RATE_LIMIT).get_files_from_directory("")
-        assert isinstance(result, str) and "Error" in result
+    def test_the_client_raises_with_its_cause(self):
+        with pytest.raises(ToolException) as raised:
+            client_failing_with(RATE_LIMIT).get_files_from_directory("")
+        assert describe_failure_cause(raised.value)["error_class"] == "infrastructure"
+
+    def test_an_agent_still_receives_text(self):
+        client = client_failing_with(RATE_LIMIT)
+
+        def get_files_from_directory(directory_path: str = "") -> list:
+            """The client's listing as an agent tool."""
+            return client.get_files_from_directory(directory_path)
+
+        tool = StructuredTool.from_function(func=get_files_from_directory, description="List files.")
+        result = ToolExceptionHandlerMiddleware(strategies=[LoggingStrategy()]).wrap_tool(tool).invoke(
+            {"directory_path": ""})
+        assert isinstance(result, str) and "rate limit" in result.lower()
 
 
 class TestTheLayerSplitIsWhatMakesBothContractsHold:
-    """The client is the agent's tool surface and returns text; the api_wrapper is the
-    indexer's adapter and raises. Collapsing the adapter back onto the client's
+    """The api_wrapper is the indexer's adapter and raises; since #7832 the client raises too, and
+    the middleware gives agents text (TestTheAgentReadsTheMiddlewaresText). Collapsing the adapter back onto the client's
     _get_files is the obvious 'simplification' that silently restores the old bug, so
     it is pinned here.
     Mutation: make api_wrapper._get_files call client._get_files instead."""
@@ -161,5 +177,7 @@ class TestTheLayerSplitIsWhatMakesBothContractsHold:
             self.wrapper_failing_with(RATE_LIMIT)._get_files("", "main")
         assert describe_failure_cause(raised.value)["error_class"] == "infrastructure"
 
-    def test_the_client_still_serves_agents_text(self):
-        assert isinstance(client_failing_with(RATE_LIMIT)._get_files("", "main"), str)
+    def test_the_client_raises_like_the_adapter(self):
+        with pytest.raises(ToolException) as raised:
+            client_failing_with(RATE_LIMIT)._get_files("", "main")
+        assert describe_failure_cause(raised.value)["error_class"] == "infrastructure"

@@ -519,12 +519,7 @@ class GitHubClient(BaseModel):
         Returns:
             List of file paths
         """
-        # Agent tools document "a plaintext report"; the indexer takes the raising path
-        # through the api_wrapper instead.
-        try:
-            return list(self._get_files_with_identity(directory_path, ref, repo_name))
-        except ToolException as e:
-            return f"Error: {e}"
+        return list(self._get_files_with_identity(directory_path, ref, repo_name))
 
     def _get_files_with_identity(self, directory_path: str, ref: str,
                                  repo_name: Optional[str] = None) -> Dict[str, str]:
@@ -606,10 +601,7 @@ class GitHubClient(BaseModel):
         Returns:
             str: List of file paths, or an error message.
         """
-        try:
-            branch = self._active_branch_for(repo_name)
-        except ToolException as e:
-            return f"Error: {e}"
+        branch = self._active_branch_for(repo_name)
         return self._get_files(directory_path, branch, repo_name)
 
     @tool_group('read')
@@ -700,7 +692,7 @@ class GitHubClient(BaseModel):
                 )
             return issue_data
         except Exception as e:
-            return f"Failed to get issue: {str(e)}"
+            raise ToolException(f"Failed to get issue: {str(e)}") from e
 
     def _read_comment_window(self, issue, window_start: int,
                              budget: int) -> Tuple[List[Dict[str, Any]], Optional[str], bool]:
@@ -772,10 +764,7 @@ class GitHubClient(BaseModel):
         Returns:
             str: A plaintext report containing the paths and names of the files.
         """
-        try:
-            branch = self._base_branch_for(repo_name)
-        except ToolException as e:
-            return f"Error: {e}"
+        branch = self._base_branch_for(repo_name)
         return self._get_files("", branch, repo_name)
 
     @tool_group('read')
@@ -789,10 +778,7 @@ class GitHubClient(BaseModel):
         Returns:
             str: A plaintext report containing the paths and names of the files.
         """
-        try:
-            branch = self._active_branch_for(repo_name)
-        except ToolException as e:
-            return f"Error: {e}"
+        branch = self._active_branch_for(repo_name)
         return self._get_files("", branch, repo_name)
 
     @tool_group('read')
@@ -856,8 +842,7 @@ class GitHubClient(BaseModel):
             return commit_list
 
         except Exception as e:
-            # Return error as JSON instead of plain text
-            return {"error": str(e), "message": f"Unable to retrieve commits due to error: {str(e)}"}
+            raise ToolException(f"Unable to retrieve commits due to error: {str(e)}") from e
 
     @tool_group('read')
     def get_commit_changes(self, sha: str, repo_name: Optional[str] = None) -> str:
@@ -912,8 +897,7 @@ class GitHubClient(BaseModel):
             return result
 
         except Exception as e:
-            # Return error as JSON instead of plain text
-            return {"error": str(e), "message": f"Unable to retrieve commit changes due to error: {str(e)}"}
+            raise ToolException(f"Unable to retrieve commit changes due to error: {str(e)}") from e
         
     @tool_group('read')
     def get_commits_diff(self, base_sha: str, head_sha: str, repo_name: Optional[str] = None) -> str:
@@ -1025,8 +1009,7 @@ class GitHubClient(BaseModel):
             return diff_info
 
         except Exception as e:
-            # Return error as JSON instead of plain text
-            return {"error": str(e), "message": f"Unable to retrieve diff between commits due to error: {str(e)}"}
+            raise ToolException(f"Unable to retrieve diff between commits due to error: {str(e)}") from e
         
     @tool_group('write')
     def apply_git_patch_from_file(self, bucket_name: str, file_name: str, branch: str, commit_message: Optional[str] = "Apply git patch", repo_name: Optional[str] = None) -> str:
@@ -1056,8 +1039,10 @@ class GitHubClient(BaseModel):
             
             # Apply the git patch using the content
             return self.apply_git_patch(patch_content, branch, commit_message, repo_name)
+        except ToolException:
+            raise
         except Exception as e:
-            return {"error": str(e), "message": f"Unable to download patch file: {str(e)}"}
+            raise ToolException(f"Unable to download patch file: {str(e)}") from e
 
     @tool_group('write')
     def apply_git_patch(self, patch_content: str, branch: str, commit_message: Optional[str] = "Apply git patch", repo_name: Optional[str] = None) -> str:
@@ -1200,10 +1185,7 @@ class GitHubClient(BaseModel):
             return result
 
         except Exception as e:
-            return {
-                "error": str(e),
-                "message": f"Unable to apply git patch due to error: {str(e)}"
-            }
+            raise ToolException(f"Unable to apply git patch due to error: {str(e)}") from e
 
     def _parse_git_patch(self, patch_content: str) -> List[Dict]:
         """
@@ -1516,7 +1498,7 @@ class GitHubClient(BaseModel):
             add_to_dict(response_dict, "commits", str(commits))
             return response_dict
         except Exception as e:
-            return f"Failed to get pull request: {str(e)}"
+            raise ToolException(f"Failed to get pull request: {str(e)}") from e
 
     @tool_group('read')
     def list_pull_request_diffs(self, pr_number: int, repo_name: Optional[str] = None) -> str:
@@ -1552,8 +1534,7 @@ class GitHubClient(BaseModel):
                 )
             return data
         except Exception as e:
-            # Return error as JSON instead of plain string
-            return {"error": str(e), "message": f"Failed to get pull request diffs: {str(e)}"}
+            raise ToolException(f"Failed to get pull request diffs: {str(e)}") from e
 
     @tool_group('write')
     def create_branch(self, proposed_branch_name: str, repo_name: Optional[str] = None) -> str:
@@ -1598,15 +1579,17 @@ class GitHubClient(BaseModel):
                         else:
                             new_branch_name = f"{proposed_branch_name}_v{i+1}"
                     else:
-                        return f"Unable to create branch due to error: {str(e)}"
+                        raise ToolException(f"Unable to create branch due to error: {str(e)}") from e
 
             return (
                 "Unable to create branch. "
                 "At least 1000 branches exist with named derived from "
                 f"proposed_branch_name: `{proposed_branch_name}`"
             )
+        except ToolException:
+            raise
         except Exception as e:
-            return f"Failed to create branch: {str(e)}"
+            raise ToolException(f"Failed to create branch: {str(e)}") from e
 
     @tool_group('delete')
     def delete_branch(self, branch_name: str, force: bool = False, repo_name: Optional[str] = None) -> str:
@@ -1672,13 +1655,13 @@ class GitHubClient(BaseModel):
 
         except GithubException as e:
             if e.status == 422:
-                return f"Cannot delete branch '{branch_name}': {e.data.get('message', str(e))}"
+                raise ToolException(f"Cannot delete branch '{branch_name}': {e.data.get('message', str(e))}") from e
             elif e.status == 404:
                 return f"Branch '{branch_name}' not found in the repository."
             else:
-                return f"Failed to delete branch '{branch_name}': {str(e)}"
+                raise ToolException(f"Failed to delete branch '{branch_name}': {str(e)}") from e
         except Exception as e:
-            return f"Failed to delete branch '{branch_name}': {str(e)}"
+            raise ToolException(f"Failed to delete branch '{branch_name}': {str(e)}") from e
 
     @tool_group('write')
     def create_file(self, file_path: str, branch: str, repo_name: Optional[str] = None, file_contents: str = None, filepath: str = None) -> str:
@@ -1739,7 +1722,7 @@ class GitHubClient(BaseModel):
                     file_contents, _ = artifact_client.get_raw_content_by_filepath(filepath)
                     # Use the tuple but only need the bytes, filename comes from file_path parameter
                 except Exception as e:
-                    return f"Failed to retrieve artifact '{filepath}': {str(e)}"
+                    raise ToolException(f"Failed to retrieve artifact '{filepath}': {str(e)}") from e
 
             repo.create_file(
                 path=file_path,
@@ -1748,6 +1731,8 @@ class GitHubClient(BaseModel):
                 branch=branch,
             )
             return f"Created file {file_path}" + (" (copied from artifact)" if filepath else "")
+        except ToolException:
+            raise
         except Exception as e:
             raise ToolException(f"Unable to create file due to error:\n{str(e)}")
 
@@ -1805,7 +1790,7 @@ class GitHubClient(BaseModel):
                 repo_name=repo_name,
             )
         except Exception as e:
-            return f"Unable to update file due to error:\n{str(e)}"
+            raise ToolException(f"Unable to update file due to error:\n{str(e)}") from e
 
     @tool_group('delete')
     def delete_file(self, file_path: str, branch: str, repo_name: Optional[str] = None) -> str:
@@ -1834,7 +1819,7 @@ class GitHubClient(BaseModel):
                 if not file:
                     return f"File {file_path} not found."
             except Exception as e:
-                return f"File {file_path} not found. Error: {str(e)}"
+                raise ToolException(f"File {file_path} not found. Error: {str(e)}") from e
 
             repo.delete_file(
                 path=file_path,
@@ -1843,8 +1828,10 @@ class GitHubClient(BaseModel):
                 branch=branch,
             )
             return f"Deleted file {file_path}"
+        except ToolException:
+            raise
         except Exception as e:
-            return f"Unable to delete file due to error:\n{str(e)}"
+            raise ToolException(f"Unable to delete file due to error:\n{str(e)}") from e
 
     def validate_search_query(self, query: str) -> bool:
         """
@@ -1929,7 +1916,7 @@ class GitHubClient(BaseModel):
 
             return matching_issues
         except Exception as e:
-            return f"An error occurred while searching issues:\n{str(e)}"
+            raise ToolException(f"An error occurred while searching issues:\n{str(e)}") from e
 
     @tool_group('write')
     def create_issue(self, title: str, body: Optional[str] = None, repo_name: Optional[str] = None,
@@ -1962,7 +1949,7 @@ class GitHubClient(BaseModel):
 
             return f"Issue created successfully! ID:{issue.number}, URL: {issue.html_url}"
         except Exception as e:
-            return f"An error occurred while creating the issue: {str(e)}"
+            raise ToolException(f"An error occurred while creating the issue: {str(e)}") from e
 
     @tool_group('write')
     def update_issue(self, issue_id: int, title: Optional[str] = None,
@@ -2018,7 +2005,7 @@ class GitHubClient(BaseModel):
 
             return f"Issue updated successfully! Updated details: ID: {issue.number}, URL: {issue.html_url}"
         except Exception as e:
-            return f"An error occurred while updating the issue: {str(e)}"
+            raise ToolException(f"An error occurred while updating the issue: {str(e)}") from e
 
     def _file_commit_hash(self, file_path: str, branch: str, repo_name: Optional[str] = None) -> str:
         """
@@ -2255,7 +2242,7 @@ class GitHubClient(BaseModel):
             from ..chunkers.code.codeparser import parse_code_files_for_db
             return parse_code_files_for_db(file_content_generator())
         except ImportError as e:
-            return f"Error processing code files: {str(e)}"
+            raise ToolException(f"Error processing code files: {str(e)}") from e
 
     @tool_group('read')
     def list_branches_in_repo(self, repo_name: Optional[str] = None, max_count: Optional[int] = 100) -> str:
@@ -2284,7 +2271,7 @@ class GitHubClient(BaseModel):
             
             return branch_list
         except Exception as e:
-            return f"Failed to list branches: {str(e)}"
+            raise ToolException(f"Failed to list branches: {str(e)}") from e
 
     @tool_group('write')
     def set_active_branch(self, branch_name: str, repo_name: Optional[str] = None) -> str:
@@ -2302,13 +2289,17 @@ class GitHubClient(BaseModel):
             repo = self._get_repo(repo_name)
             try:
                 repo.get_branch(branch_name)
-            except Exception:
-                return f"Branch '{branch_name}' not found in repository {repo.full_name}"
+            except Exception as e:
+                if _means_ref_is_absent(e):
+                    raise ToolException(f"Branch '{branch_name}' not found in repository {repo.full_name}") from e
+                raise ToolException(f"Failed to set active branch: {str(e)}") from e
             # Recorded per repository, so switching one repository leaves the others alone.
             self._record_active_branch(branch_name, repo_name)
             return f"Active branch of {repo.full_name} set to '{branch_name}'"
+        except ToolException:
+            raise
         except Exception as e:
-            return f"Failed to set active branch: {str(e)}"
+            raise ToolException(f"Failed to set active branch: {str(e)}") from e
 
     @tool_group('execute')
     def trigger_workflow(self, workflow_id: str, ref: str, inputs: Optional[Dict[str, Any]] = None, repo_name: Optional[str] = None) -> str:
@@ -2331,14 +2322,13 @@ class GitHubClient(BaseModel):
             # First try to get the workflow by its filename
             try:
                 workflow = repo.get_workflow(workflow_id)
-            except Exception:
+            except Exception as e:
                 # If that fails, try by ID
                 workflow = next((wf for wf in repo.get_workflows() if str(wf.id) == str(workflow_id)), None)
                 if workflow is None:
-                    return {
-                        "error": True,
-                        "message": f"Workflow with ID or filename '{workflow_id}' not found in repository {repo.full_name}",
-                    }
+                    raise ToolException(
+                        f"Workflow with ID or filename '{workflow_id}' not found in repository {repo.full_name}"
+                    ) from e
 
             triggered_at = datetime.now(timezone.utc).replace(microsecond=0)
             # PyGithub's create_dispatch returns False on a rejected dispatch and drops GitHub's reason
@@ -2363,11 +2353,10 @@ class GitHubClient(BaseModel):
                 result["note"] = ("The run hasn't appeared yet. Call get_workflow_runs with this workflow_id "
                                   "and branch to find its run_id.")
             return result
+        except ToolException:
+            raise
         except Exception as e:
-            return {
-                "error": True,
-                "message": f"An error occurred while triggering workflow: {str(e)}"
-            }
+            raise ToolException(f"An error occurred while triggering workflow: {str(e)}") from e
 
     @staticmethod
     def _find_dispatched_run(workflow, ref: str, triggered_at: datetime):
@@ -2444,11 +2433,7 @@ class GitHubClient(BaseModel):
 
             return result
         except Exception as e:
-            # Return error as JSON instead of plain text
-            return {
-                "error": True,
-                "message": _workflow_run_error("getting workflow status", e)
-            }
+            raise ToolException(_workflow_run_error("getting workflow status", e)) from e
 
     @tool_group('read')
     def get_workflow_runs(
@@ -2479,13 +2464,12 @@ class GitHubClient(BaseModel):
             if workflow_id:
                 try:
                     workflow = repo.get_workflow(workflow_id)
-                except Exception:
+                except Exception as e:
                     workflow = next((wf for wf in repo.get_workflows() if str(wf.id) == str(workflow_id)), None)
                     if workflow is None:
-                        return {
-                            "error": True,
-                            "message": f"Workflow with ID or filename '{workflow_id}' not found in repository {repo.full_name}",
-                        }
+                        raise ToolException(
+                            f"Workflow with ID or filename '{workflow_id}' not found in repository {repo.full_name}"
+                        ) from e
                 paginated = workflow.get_runs(**filters)
             else:
                 paginated = repo.get_workflow_runs(**filters)
@@ -2510,11 +2494,10 @@ class GitHubClient(BaseModel):
                 })
 
             return {"repository": repo.full_name, "count": len(runs), "runs": runs}
+        except ToolException:
+            raise
         except Exception as e:
-            return {
-                "error": True,
-                "message": f"An error occurred while getting workflow runs: {str(e)}"
-            }
+            raise ToolException(f"An error occurred while getting workflow runs: {str(e)}") from e
 
     def _get_access_token(self) -> Optional[str]:
         """Get access token from auth_config for direct API calls."""
@@ -2731,7 +2714,7 @@ class GitHubClient(BaseModel):
                 return result
 
         except Exception as e:
-            return _workflow_run_error("getting workflow logs", e)
+            raise ToolException(_workflow_run_error("getting workflow logs", e)) from e
 
     @tool_group('write')
     def comment_on_issue(self, issue_number: str, comment: str, repo_name: Optional[str] = None) -> str:
@@ -2753,7 +2736,7 @@ class GitHubClient(BaseModel):
 
             return f"Comment added successfully! URL: {new_comment.html_url}"
         except Exception as e:
-            return f"Failed to add comment: {str(e)}"
+            raise ToolException(f"Failed to add comment: {str(e)}") from e
 
     @tool_group('write')
     def create_pull_request(self, title: str, body: str, head: str,
@@ -2784,7 +2767,7 @@ class GitHubClient(BaseModel):
 
             return f"Pull request created successfully! PR #{pr.number}, URL: {pr.html_url}"
         except Exception as e:
-            return f"Failed to create pull request: {str(e)}"
+            raise ToolException(f"Failed to create pull request: {str(e)}") from e
 
     @tool_group('read')
     def get_issues(self, state: str = "open", repo_name: Optional[str] = None) -> List[dict]:
@@ -2819,7 +2802,7 @@ class GitHubClient(BaseModel):
 
             return issue_list
         except Exception as e:
-            return f"Failed to get issues: {str(e)}"
+            raise ToolException(f"Failed to get issues: {str(e)}") from e
 
     @tool_group('read')
     def list_open_pull_requests(self, repo_name: Optional[str] = None, max_count: Optional[int] = 100) -> str:
@@ -2859,7 +2842,7 @@ class GitHubClient(BaseModel):
 
             return pr_list
         except Exception as e:
-            return f"Failed to list open pull requests: {str(e)}"
+            raise ToolException(f"Failed to list open pull requests: {str(e)}") from e
 
     @tool_group('execute')
     def generic_github_api_call(self, method: str, method_kwargs: Optional[Dict[str, Any]] = None,
