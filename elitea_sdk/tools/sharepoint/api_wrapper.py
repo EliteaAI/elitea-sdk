@@ -1889,8 +1889,9 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         short = 0
         for values, row_ids in groups.items():
             written = self.vector_adapter.stamp_source_target(self, row_ids, dict(zip(RELATION_KEYS, values)))
-            # An adapter without the stamp returns 0 for every call, which is no failure
-            if 0 < written < len(row_ids):
+            # The adapter catches every batch error and returns the rows it wrote, so zero is a failed
+            # stamp too; an adapter without the stamp also returns zero, and its links are not written
+            if written < len(row_ids):
                 short += 1
         return short
 

@@ -30,10 +30,14 @@ class StampingAdapter(StagedAdapter):
         super().__init__()
         self.stamps = []
         self.fail_with = None
+        # The row count the adapter reports when it caught every batch error and wrote nothing
+        self.report_written = None
 
     def stamp_source_target(self, vectorstore_wrapper, row_ids, source_target):
         if self.fail_with:
             raise self.fail_with
+        if self.report_written is not None:
+            return self.report_written
         self.stamps.append((list(row_ids), dict(source_target)))
         for row_id in row_ids:
             vectorstore_wrapper.vectorstore.rows[row_id]["metadata"].update(source_target)
@@ -288,6 +292,16 @@ class TestRelationFailures:
         report, rows = world.index()
 
         assert base_ran == [True]
+        assert sorted(rows) == ["f1", "f2", "f3", "f4", "p1", "p2"]
+        assert report["status"] == "ok"
+        warnings = [w for w in report["warnings"] if w.startswith("Links between documents could not be written")]
+        assert len(warnings) == 1
+
+    def test_a_stamp_that_wrote_no_row_warns_once_and_keeps_the_run_complete(self, world):
+        world.adapter.report_written = 0
+
+        report, rows = world.index()
+
         assert sorted(rows) == ["f1", "f2", "f3", "f4", "p1", "p2"]
         assert report["status"] == "ok"
         warnings = [w for w in report["warnings"] if w.startswith("Links between documents could not be written")]
