@@ -197,3 +197,24 @@ def test_tool_schema_exposes_the_new_parameters():  # AC-12
     assert {"include_diff", "include_patterns", "exclude_patterns", "change_types",
             "max_files", "offset", "max_diff_lines"} <= set(props)
     assert "include_diff: false" in tool["description"]
+
+
+def test_deleted_files_take_their_original_path_and_match_patterns():  # #7844
+    # ADO sends item.path = null for a delete; only originalPath names the file
+    changes = [_change(None, "delete", original_path=f"/gone/del_{i}.txt") for i in range(3)] + [
+        _change("/keep/a.txt", "edit"), _change(None, "delete", original_path="/other/x.md")]
+    wrapper, client = _wrapper(changes)
+
+    deleted = _run(wrapper, include_diff=False, change_types=["delete"])["files"]
+    assert deleted[0] == {"path": "/gone/del_0.txt", "change_type": "delete", "original_path": "/gone/del_0.txt"}
+    assert all(f["path"] for f in deleted)
+
+    included = _run(wrapper, include_diff=False, include_patterns=["gone/**"], change_types=["delete"])
+    assert [f["path"] for f in included["files"]] == ["/gone/del_0.txt", "/gone/del_1.txt", "/gone/del_2.txt"]
+
+    excluded = _run(wrapper, include_diff=False, exclude_patterns=["gone/**"])
+    assert [f["path"] for f in excluded["files"]] == ["/keep/a.txt", "/other/x.md"]
+
+    with_diff = _run(wrapper, include_patterns=["other/**"])
+    assert with_diff["files"][0]["diff"] == "Change Type: delete" and with_diff["errors"] == []
+    assert client.get_item_text.call_count == 0
