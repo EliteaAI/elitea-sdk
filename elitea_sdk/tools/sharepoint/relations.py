@@ -219,7 +219,7 @@ def stored_edges(rows: dict[str, dict[str, Any]], map_edges: dict[str, list[str]
 
 def merge_links(current: Iterable[tuple[str, str]], stored: Iterable[tuple[str, str]], run_ids: set,
                 full_pages: set, partial_pages: set, indexed_ids: set) -> set[tuple[str, str]]:
-    """The links of this run plus the stored links it could not judge.
+    """The links of this run plus the stored links it could not judge; a link whose end has no row drops.
 
     A stored link whose two ends still have a row stays when its source was not read in this run or is
     a partial page, or when its target is not in the run and its source is not a page read in full:
@@ -227,7 +227,10 @@ def merge_links(current: Iterable[tuple[str, str]], stored: Iterable[tuple[str, 
     unknown, not unlinked. A page read in full resolves every link it holds, so a stored link of it
     that the run did not see is gone. Every other stored link that the run did not see is dropped.
     """
-    merged = {(source, target) for source, target in current}
+    # A link of the run to a document that ends with no row (an unsupported file, a failed download)
+    # is dropped like a stored one, so it is not written again at each run
+    merged = {(source, target) for source, target in current
+              if source in indexed_ids and target in indexed_ids}
     for source, target in stored:
         if source == target or source not in indexed_ids or target not in indexed_ids:
             continue
@@ -239,7 +242,10 @@ def merge_links(current: Iterable[tuple[str, str]], stored: Iterable[tuple[str, 
 
 def encode_map(related: dict[str, list[str]], pdf_links: dict[str, list[tuple[str, str]]]
                ) -> tuple[dict[str, Any], list[str]]:
-    """The map as recorded in the run history, and one warning for each cap that cut it."""
+    """The map as recorded in the run history, and one warning for each cap that cut it.
+
+    A PDF with no link is not kept; the count of PDF links in the warning is the count of links only.
+    """
     warnings = []
     total = sum(len(targets) for targets in related.values())
     kept_edges: dict[str, list[str]] = {}
@@ -257,9 +263,11 @@ def encode_map(related: dict[str, list[str]], pdf_links: dict[str, list[tuple[st
     count = sum(len(links) for links in pdf_links.values())
     budget = MAX_STORED_PDF_LINKS
     for source in sorted(pdf_links):
+        # A PDF with no link takes no room in the map: its row records that it was read with none
+        # (`related_sections_links`), so the map stays bounded by the link budget, not by the PDF count.
         # A PDF is kept whole or not at all: a cut list would pass for the full one, and the next run
         # would not download the PDF again to find the links the cut dropped
-        if len(pdf_links[source]) > budget:
+        if not pdf_links[source] or len(pdf_links[source]) > budget:
             continue
         stored_links[source] = [[url, text] for url, text in pdf_links[source]]
         budget -= len(stored_links[source])

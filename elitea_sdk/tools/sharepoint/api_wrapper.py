@@ -1778,7 +1778,7 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             run.pdf_ids.add(entry.item_id)
 
     def _read_pdf_sections(self, document: Document, content: bytes) -> None:
-        """Keep the links of the related section of a PDF that this run downloaded."""
+        """Keep the links of the related section of a PDF that this run downloaded, and their count on its row."""
         run = self._relation_run
         item_id = document.metadata.get('id')
         if run is None or not run.active or item_id not in run.pdf_ids:
@@ -1793,6 +1793,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         # The mark and the links are set only after a good read, so a PDF that failed is read again by
         # the next run and keeps the links of the last good one
         document.metadata['related_sections_read'] = run.signature
+        # The map keeps no entry for a PDF with no link; this count tells that PDF from one the map cut
+        document.metadata['related_sections_links'] = len(links)
         with run.lock:
             run.pdf_links[item_id] = links
 
@@ -1898,7 +1900,9 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         The links of the run first meet the links the rows hold: the ones the run could not judge stay
         (`merge_links`), and the map the run records is the merged one. Every row of the index gets the
         merged pair, the rows of documents this run did not read too. The stamp merges keys, so a document
-        that lost its last link gets an empty string. When the rows cannot be read or merged the run
+        that lost its last link gets an empty string. The row that stands for each document is written
+        after the other chunks of its group, and a group whose other chunks fell short leaves it as it
+        was, so the next run writes the group again. When the rows cannot be read or merged the run
         records no map, so the last one stays.
         """
         try:
@@ -1907,21 +1911,35 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         except Exception:
             run.encoded = None
             raise
-        groups: Dict[tuple, List[str]] = {}
+        # The change check reads the row that stands for the document (`entry['id']`) only. That row is
+        # written last, after every other chunk of its group, so a batch that failed leaves it with the old
+        # values and the next run writes the group again
+        groups: Dict[tuple, tuple] = {}
         for key, entry in indexed.items():
             stored = entry.get('metadata') or {}
             wanted = (stored_form(run.related.get(key, ())), stored_form(run.referenced.get(key, ())))
             if wanted != tuple(str(stored.get(name) or '') for name in RELATION_KEYS):
-                groups.setdefault(wanted, []).extend(str(row) for row in entry.get('all_chunks') or [])
+                chunks = [str(row) for row in entry.get('all_chunks') or []]
+                lead = str(entry['id']) if entry.get('id') is not None else (chunks[0] if chunks else None)
+                if lead is None:
+                    continue
+                rest, leads = groups.setdefault(wanted, ([], []))
+                rest.extend(row for row in chunks if row != lead)
+                leads.append(lead)
         # An adapter that keeps the base stamp writes nothing by design, so a short count there is no
         # failure and the next run would not write the links either
         has_stamp = type(self.vector_adapter).stamp_source_target is not VectorStoreAdapter.stamp_source_target
         short = 0
-        for values, row_ids in groups.items():
-            written = self.vector_adapter.stamp_source_target(self, row_ids, dict(zip(RELATION_KEYS, values)))
+        for values, (rest, leads) in groups.items():
+            metadata = dict(zip(RELATION_KEYS, values))
             # The adapter catches every batch error and returns the rows it wrote, so zero is a failed
             # stamp too
-            if has_stamp and written < len(row_ids):
+            written = self.vector_adapter.stamp_source_target(self, rest, metadata) if rest else 0
+            if has_stamp and written < len(rest):
+                short += 1
+                continue
+            written = self.vector_adapter.stamp_source_target(self, leads, metadata)
+            if has_stamp and written < len(leads):
                 short += 1
         return short
 
@@ -1975,11 +1993,14 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         # The rows hold every link of a document and the map at most MAX_MAP_EDGES, so the map is read only
         # for a row without the key, and a cut map can hide links only there
         edges, used_map = stored_edges(rows, decoded.edges)
+        # An id with no row is not an answer, so it must not count toward the cap of the walk
+        edges = {source: [target for target in targets if target in rows]
+                 for source, targets in edges.items() if source in rows}
         found, truncated = related_of(edges, start, depth)
         truncated = truncated or bool(decoded.capped and used_map)
         related = [{"id": item_id, "name": rows[item_id].get('Name', ''), "url": rows[item_id].get('Link', ''),
                     "section_path": rows[item_id].get('section_path', ''), "depth": level, "direction": direction}
-                   for item_id, level, direction in found if item_id in rows]
+                   for item_id, level, direction in found]
         return {"document": {"id": start, "name": rows.get(start, {}).get('Name', '')},
                 "depth": depth, "related": related, "truncated": truncated}
 
@@ -2287,8 +2308,9 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
 
         The linked-file source type is compared in every run, the sections and linking pages only in a
         run with site pages. A PDF of such a run is stored again when its section links were read with
-        other section names, or never, or when the stored map holds no links for it (the map keeps the
-        links of the first PDFs only). The relation lists themselves never count: the stamp writes them.
+        other section names, or never, or when the stored map holds no links for it although its row
+        counts some (the map keeps the links of the first PDFs only). The relation lists themselves never
+        count: the stamp writes them.
         """
         current = document.metadata
         stored = idx_data.get('metadata') or {}
@@ -2303,8 +2325,10 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             # Its section links were read with other names, or never: download it again
             return True
         if (run is not None and run.names and current.get('id') in run.pdf_ids
-                and current.get('id') not in self._previous_pdf_links(run)):
-            # The stored map dropped this PDF at its cap: without its links the join would erase its edges
+                and current.get('id') not in self._previous_pdf_links(run)
+                and str(stored.get('related_sections_links')) != '0'):
+            # The stored map dropped this PDF at its cap: without its links the join would erase its edges.
+            # A PDF the last read found no link in has no map entry by design and stays as it is
             return True
         if self._navigation_unreadable is None or 'section_path' not in current:
             return False

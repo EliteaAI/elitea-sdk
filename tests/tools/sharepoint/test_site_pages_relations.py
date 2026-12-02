@@ -34,6 +34,10 @@ class StampingAdapter(StagedAdapter):
         self.fail_with = None
         # The row count the adapter reports when it caught every batch error and wrote nothing
         self.report_written = None
+        # Cut a call into batches of this size, as the real adapter does, and let the batches listed in
+        # `failed_batches` (by position) write nothing
+        self.batch_size = None
+        self.failed_batches = set()
 
     def stamp_source_target(self, vectorstore_wrapper, row_ids, source_target):
         if self.fail_with:
@@ -41,9 +45,15 @@ class StampingAdapter(StagedAdapter):
         if self.report_written is not None:
             return self.report_written
         self.stamps.append((list(row_ids), dict(source_target)))
-        for row_id in row_ids:
-            vectorstore_wrapper.vectorstore.rows[row_id]["metadata"].update(source_target)
-        return len(row_ids)
+        size = self.batch_size or max(len(row_ids), 1)
+        written = 0
+        for position, start in enumerate(range(0, len(row_ids), size)):
+            if position in self.failed_batches:
+                continue
+            for row_id in row_ids[start:start + size]:
+                vectorstore_wrapper.vectorstore.rows[row_id]["metadata"].update(source_target)
+                written += 1
+        return written
 
 
 def pdf_bytes():
@@ -265,6 +275,28 @@ class TestIndexRunRelations:
 
         assert len(reads) == 2
         assert "related_sections_read" not in rows["f4"]
+
+    def test_a_pdf_with_no_section_link_has_no_map_entry_and_is_not_downloaded_again(self, world):
+        world.pdf_links = []
+        world.index()
+        reads = len(world.pdf_reads)
+
+        _, rows = world.index()
+
+        assert rows["f4"]["related_sections_links"] == 0
+        assert api_wrapper.decode_map(recorded_map(world)).pdf_links == {}
+        assert len(world.pdf_reads) == reads
+
+    def test_a_pdf_with_no_map_entry_and_no_stored_count_is_downloaded_again(self, world):
+        world.pdf_links = []
+        world.index()
+        for row in world.store.data_rows():
+            row["metadata"].pop("related_sections_links", None)
+        reads = len(world.pdf_reads)
+
+        world.index()
+
+        assert len(world.pdf_reads) == reads + 1
 
     def test_an_empty_section_list_reads_no_pdf_section(self, world):
         _, rows = world.index(related_sections=[])
@@ -505,6 +537,63 @@ class TestGapsKeepStoredLinks:
         assert rows["f1"]["related_docs"] == "f2"
         assert rows["f4"]["related_docs"] == "f2"
         assert ids(rows["f2"]["referenced_by"]) == {"p1", "f1", "f4"}
+
+
+class TestLinksToDocumentsWithNoRow:
+    def test_a_link_to_a_file_that_ends_with_no_row_is_not_stamped_or_recorded(self, world, monkeypatch):
+        world.backend.files.append(listed_file("broken.txt", file_id="f7"))
+        read_text_file = world.backend.load_file_content_in_bytes
+
+        def read(path):
+            if path.endswith("broken.txt"):
+                raise RuntimeError("download failed")
+            return read_text_file(path)
+
+        monkeypatch.setattr(world.backend, "load_file_content_in_bytes", read)
+        world.pdf_links = [(LISTED, "Linked"), (f"{SITE}/Lib/broken.txt", "Broken")]
+
+        _, rows = world.index()
+
+        assert "f7" not in rows
+        assert rows["f4"]["related_docs"] == "f2"
+        assert "f7" not in json.dumps(map_edges(world))
+        assert "f7" not in tool_ids(world, "f4")[0]
+
+    def test_ids_with_no_row_do_not_count_toward_the_tool_cap(self, world):
+        world.index()
+        stale = "; ".join(f"gone-{number}" for number in range(rel.MAX_RELATED_RESULTS + 50))
+        for row in world.store.data_rows():
+            if row["metadata"]["id"] == "f1":
+                row["metadata"]["related_docs"] = f"f2; {stale}"
+
+        found, result = tool_ids(world, "f1")
+
+        assert found == {"f2"} and result["truncated"] is False
+
+
+class TestStampBatches:
+    def test_a_failed_later_batch_leaves_the_lead_row_unstamped_and_the_next_run_writes_the_group(
+            self, world, monkeypatch):
+        world.index()
+        lead = world.store.chunks_of("f4")[0]
+        for number in range(501):
+            world.store.rows[f"f4-chunk-{number}"] = {
+                "content": "more", "metadata": {**lead["metadata"], "chunk_id": f"c{number}"}}
+        world.backend.files.append(listed_file("later.txt", file_id="f5"))
+        world.adapter.batch_size = 500
+        world.adapter.failed_batches = {1}
+
+        report, _ = world.index()
+
+        # the PDF keeps its links, so its group has the new target; the second batch of its chunks failed
+        assert lead["metadata"]["related_docs"] == "f2"
+        assert world.store.rows["f4-chunk-0"]["metadata"]["related_docs"] == "f2; f5"
+        assert [w for w in report["warnings"] if w.startswith("Links between documents could not be written")]
+
+        world.adapter.failed_batches = set()
+        world.index()
+
+        assert {row["metadata"]["related_docs"] for row in world.store.chunks_of("f4")} == {"f2; f5"}
 
 
 class TestMapCap:

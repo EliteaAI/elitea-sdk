@@ -1,4 +1,6 @@
 """The relation matcher, the map and the walk over it. No request is made: the run catalog is all it reads."""
+import json
+
 import pytest
 
 from elitea_sdk.tools.sharepoint import relations as rel
@@ -182,6 +184,16 @@ class TestMap:
         stored, _ = rel.encode_map({}, links)
         assert stored["pdf_links"] == {"a": [["u1", "1"]], "c": [["u4", "4"]]}
 
+    def test_a_pdf_without_a_link_takes_no_room_in_the_map(self):
+        links = {f"p{i:05d}": [] for i in range(10000)}
+        links["p00007"] = [("https://x/y", "Y")]
+        related = {f"s{i:04d}": [f"t{i:04d}"] for i in range(rel.MAX_MAP_EDGES)}
+
+        stored, warnings = rel.encode_map(related, links)
+
+        assert stored["pdf_links"] == {"p00007": [["https://x/y", "Y"]]} and warnings == []
+        assert len(json.dumps(stored)) < 400_000
+
     @pytest.mark.parametrize("raw", [
         None, [], "x", {}, {"v": 2, "edges": {}, "pdf_links": {}}, {"v": 1, "edges": [], "pdf_links": {}},
         {"v": 1, "edges": {}, "pdf_links": None},
@@ -267,6 +279,9 @@ class TestMergeLinks:
         stored = [("p2", "gone"), ("gone", "f1"), ("p2", "f1")]
 
         assert self.merge(stored) == {("p2", "f1")}
+
+    def test_a_link_of_the_run_to_or_from_a_document_with_no_row_is_dropped(self):
+        assert self.merge([], current=[("p1", "gone"), ("gone", "f1"), ("p1", "f1")]) == {("p1", "f1")}
 
     def test_the_links_of_the_run_stay_and_a_self_link_of_the_store_is_dropped(self):
         assert self.merge([("p2", "p2"), ("p2", "f1")], current=[("p1", "f1")]) == {("p1", "f1"), ("p2", "f1")}
