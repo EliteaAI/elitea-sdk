@@ -249,6 +249,8 @@ class _Walk:
         self.unread = 0
         # True when the page list stopped at the request cap, so a link to an unlisted page may be live
         self.list_cut = False
+        # The keys the walk reads from the start: a folder start never queues a page outside this set
+        self.scope: set = set()
 
     # -- the page list -------------------------------------------------------- #
     def list_pages(self, client) -> str:
@@ -307,6 +309,7 @@ class _Walk:
     def read_pages(self, client, base: str, first: List[str]) -> None:
         queue = deque(first)
         queued = set(first)
+        self.scope = set(first)
         attempts = 0
         while queue and attempts < self.settings.limit:
             page = self.listed[queue.popleft()]
@@ -403,8 +406,9 @@ class _Walk:
         read = {page.url for page in self.result.pages}
         for source, target in self.page_links:
             self.listed[target].linked_from[source] = None
-            if self.listed[target].url not in read:
-                # The target page was past the page limit or could not be read, so this link is not followed
+            if self.listed[target].url not in read and (self.settings.starts_at_page or target in self.scope):
+                # The walk meant to read the target but it was past the page limit or could not be read, so
+                # this link is not followed. A page outside a folder start is never meant to be read.
                 self.result.partial_pages.add(source)
         if self.unread:
             self.result.gap(f"{_count(self.unread, 'page', 'pages')} could not be read")

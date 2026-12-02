@@ -694,6 +694,28 @@ class TestPartialPages:
         assert [page.title for page in result.pages] == ["A"]
         assert result.partial_pages == {page_url("A")}
 
+    def test_a_folder_start_page_that_links_a_page_outside_the_folder_is_not_partial(self):
+        graph = FakeGraph()
+        graph.page("Policies/One", text_part(page_url("Home"), "/sites/x/Shared%20Documents/a.pdf"))
+        graph.page("Home")
+        graph.item("docs", "a.pdf", "f1")
+
+        result = walk(graph, start=f"{SITE}/SitePages/Policies/")
+
+        assert [page.title for page in result.pages] == ["Policies/One"]
+        assert result.partial_pages == set()
+
+    def test_a_folder_start_page_that_links_a_page_in_the_folder_past_the_limit_is_partial(self):
+        graph = FakeGraph()
+        graph.page("Policies/A", text_part(page_url("Policies/B"), page_url("Home")))
+        graph.page("Policies/B")
+        graph.page("Home")
+
+        result = walk(graph, start=f"{SITE}/SitePages/Policies/", limit=1)
+
+        assert [page.title for page in result.pages] == ["Policies/A"]
+        assert result.partial_pages == {page_url("Policies/A")}
+
     def test_a_page_that_links_a_page_that_cannot_be_read_is_partial(self):
         graph = FakeGraph()
         graph.page("A", text_part(page_url("B")))
