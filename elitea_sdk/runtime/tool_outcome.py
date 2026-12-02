@@ -5,6 +5,7 @@ fields instead of each re-deriving them by substring-matching an error string.
 """
 import contextvars
 import re
+import threading
 from contextlib import contextmanager
 from enum import Enum
 from typing import Any, Dict, Iterator, List, Optional, Union
@@ -116,6 +117,7 @@ _MAX_ERROR_REASON_CHARS = 200
 _HOLDER_ERROR_KEY = 'error'
 HOLDER_CREDENTIAL_KEY = 'credential_rejected'
 _HOLDER_CREDENTIAL_LIST_KEY = 'credential_rejections'
+_CREDENTIAL_RECORD_LOCK = threading.Lock()
 
 
 @contextmanager
@@ -158,8 +160,9 @@ def note_run_error(outcome: ToolOutcome) -> None:
 
 def _hold_credential_rejection(holder: Dict[str, Any], rejection: Dict[str, Any]) -> None:
     """Keep every toolkit's rejection, so clearing one never hides another; the run reads the first still held."""
-    holder.setdefault(_HOLDER_CREDENTIAL_LIST_KEY, []).append(rejection)
-    holder.setdefault(HOLDER_CREDENTIAL_KEY, rejection)
+    with _CREDENTIAL_RECORD_LOCK:
+        holder.setdefault(_HOLDER_CREDENTIAL_LIST_KEY, []).append(rejection)
+        holder.setdefault(HOLDER_CREDENTIAL_KEY, rejection)
 
 
 def _is_other_toolkit(held_id: Optional[Union[int, str]], toolkit_id: Optional[Union[int, str]]) -> bool:
@@ -169,16 +172,17 @@ def _is_other_toolkit(held_id: Optional[Union[int, str]], toolkit_id: Optional[U
 
 def _resolve_credential_rejection(holder: Dict[str, Any], tool_name: str, toolkit_id: Optional[Union[int, str]]) -> None:
     """A later success of the same toolkit's tool shows the credential works; another toolkit's never does."""
-    rejections = holder.get(_HOLDER_CREDENTIAL_LIST_KEY) or []
-    remaining = [held for held in rejections if not _is_same_toolkit_tool(held, tool_name, toolkit_id)]
-    if len(remaining) == len(rejections):
-        return
-    if remaining:
-        holder[_HOLDER_CREDENTIAL_LIST_KEY] = remaining
-        holder[HOLDER_CREDENTIAL_KEY] = remaining[0]
-    else:
-        holder.pop(_HOLDER_CREDENTIAL_LIST_KEY, None)
-        holder.pop(HOLDER_CREDENTIAL_KEY, None)
+    with _CREDENTIAL_RECORD_LOCK:
+        rejections = holder.get(_HOLDER_CREDENTIAL_LIST_KEY) or []
+        remaining = [held for held in rejections if not _is_same_toolkit_tool(held, tool_name, toolkit_id)]
+        if len(remaining) == len(rejections):
+            return
+        if remaining:
+            holder[_HOLDER_CREDENTIAL_LIST_KEY] = remaining
+            holder[HOLDER_CREDENTIAL_KEY] = remaining[0]
+        else:
+            holder.pop(_HOLDER_CREDENTIAL_LIST_KEY, None)
+            holder.pop(HOLDER_CREDENTIAL_KEY, None)
 
 
 def _is_same_toolkit_tool(held: Dict[str, Any], tool_name: str, toolkit_id: Optional[Union[int, str]]) -> bool:

@@ -30,6 +30,7 @@ from elitea_sdk.runtime.tool_outcome import (
     resolve_run_error,
     run_error_flag,
 )
+from elitea_sdk.runtime import tool_outcome
 from elitea_sdk.runtime.toolkits import security
 from elitea_sdk.runtime.tools.code_mode import BridgeDispatcher, CodeModeStubs, read_code_mode_limits
 from elitea_sdk.runtime.tools.function import FunctionTool
@@ -469,3 +470,92 @@ def test_clearing_every_held_rejection_leaves_none():
         resolve_run_error("get_issue", "github", 1)
 
     assert HOLDER_CREDENTIAL_KEY not in holder
+
+
+class _RecordingLock:
+    """Stands in for the record lock and snapshots the holder when it is taken and when it is released."""
+
+    def __init__(self, holder):
+        self.holder = holder
+        self.held = False
+        self.on_enter = []
+        self.on_exit = []
+
+    def __enter__(self):
+        self.on_enter.append(dict(self.holder))
+        self.held = True
+        return self
+
+    def __exit__(self, *exc):
+        self.held = False
+        self.on_exit.append(dict(self.holder))
+        return False
+
+
+REJECTIONS_KEY = "credential_rejections"
+
+
+def test_holding_and_clearing_a_rejection_both_run_under_the_record_lock(monkeypatch):
+    with run_error_flag() as holder:
+        lock = _RecordingLock(holder)
+        monkeypatch.setattr(tool_outcome, "_CREDENTIAL_RECORD_LOCK", lock)
+        note_run_error(_rejection(tool="get_issue", toolkit_id=1))
+        resolve_run_error("get_issue", "github", 1)
+
+    hold_enter, clear_enter = lock.on_enter
+    hold_exit, clear_exit = lock.on_exit
+    assert REJECTIONS_KEY not in hold_enter and HOLDER_CREDENTIAL_KEY not in hold_enter
+    assert REJECTIONS_KEY in hold_exit and HOLDER_CREDENTIAL_KEY in hold_exit
+    assert REJECTIONS_KEY in clear_enter and HOLDER_CREDENTIAL_KEY in clear_enter
+    assert REJECTIONS_KEY not in clear_exit and HOLDER_CREDENTIAL_KEY not in clear_exit
+
+
+def test_clearing_one_of_two_rejections_rewrites_the_record_under_the_lock(monkeypatch):
+    with run_error_flag() as holder:
+        lock = _RecordingLock(holder)
+        monkeypatch.setattr(tool_outcome, "_CREDENTIAL_RECORD_LOCK", lock)
+        note_run_error(_rejection(tool="get_issue", toolkit_id=1))
+        note_run_error(_rejection(tool="get_issue", toolkit_id=2))
+        resolve_run_error("get_issue", "github", 1)
+
+    clear_exit = lock.on_exit[-1]
+    assert [held["toolkit_id"] for held in clear_exit[REJECTIONS_KEY]] == [2]
+    assert clear_exit[HOLDER_CREDENTIAL_KEY]["toolkit_id"] == 2
+
+
+class _WatchedHolder(dict):
+    """A run-error record that notes, for each read of the rejection list, whether the record lock was held."""
+
+    def __init__(self):
+        super().__init__()
+        self.lock = None
+        self.list_reads_under_lock = []
+
+    def get(self, key, default=None):
+        """Note the lock state on a read of the rejection list."""
+        if key == REJECTIONS_KEY:
+            self.list_reads_under_lock.append(self.lock.held)
+        return super().get(key, default)
+
+
+def test_clearing_reads_the_rejection_list_under_the_lock(monkeypatch):
+    holder = _WatchedHolder()
+    holder.lock = _RecordingLock(holder)
+    monkeypatch.setattr(tool_outcome, "_CREDENTIAL_RECORD_LOCK", holder.lock)
+    token = tool_outcome._RUN_ERROR_FLAG.set(holder)
+    try:
+        note_run_error(_rejection(tool="get_issue", toolkit_id=1))
+        resolve_run_error("get_issue", "github", 1)
+    finally:
+        tool_outcome._RUN_ERROR_FLAG.reset(token)
+
+    assert holder.list_reads_under_lock == [True]
+
+
+def test_after_a_clear_the_run_reads_the_first_rejection_still_held():
+    with run_error_flag() as holder:
+        for toolkit_id in (1, 2, 3):
+            note_run_error(_rejection(tool="get_issue", toolkit_id=toolkit_id))
+        resolve_run_error("get_issue", "github", 1)
+
+    assert holder[HOLDER_CREDENTIAL_KEY]["toolkit_id"] == 2
