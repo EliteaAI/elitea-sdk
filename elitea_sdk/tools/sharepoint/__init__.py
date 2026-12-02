@@ -6,6 +6,7 @@ from langchain_core.tools import BaseToolkit, BaseTool, ToolException
 from pydantic import create_model, BaseModel, ConfigDict, Field
 
 from .api_wrapper import SharepointApiWrapper
+from .site_profiles import portal_site_url
 from ..base.tool import BaseAction
 from ..elitea_base import filter_missconfigured_index_tools
 from ...configurations.pgvector import PgVectorConfiguration
@@ -225,6 +226,10 @@ class SharepointToolkit(BaseToolkit):
             )
             raise exc
 
+        # After the checks above: the token lookup and the sign-in prompt keep the URL the user typed, while
+        # every request goes to the real site
+        if 'site_url' in wrapper_payload:
+            wrapper_payload['site_url'] = portal_site_url(wrapper_payload['site_url'])
         sharepoint_api_wrapper = SharepointApiWrapper(**wrapper_payload)
         available_tools = sharepoint_api_wrapper.get_available_tools()
         tools = []
