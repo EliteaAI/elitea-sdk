@@ -105,6 +105,8 @@ class _ProfileRun:
     tally: Tally = field(default_factory=Tally)
     # casefolded file name -> file name, of every file the run knows: a country version needs its global file
     known_names: Dict[str, str] = field(default_factory=dict)
+    # The page list could not be read: no document has linking pages in this run, so none of them is compared
+    page_list_failed: bool = False
 
     def know(self, listings: Iterable[Dict[str, Any]]) -> None:
         for entry in listings:
@@ -1775,6 +1777,7 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         """Classify the walk: the run's profile state, its warnings and the area names of the report."""
         run = self._profile_run
         run.know(document.listing for document in walk.documents.values())
+        run.page_list_failed = not walk.complete and not walk.listed_pages
         run.read = classify(run.profile, walk)
         run.state = run.read.state
         for warning in run.read.warnings:
@@ -2437,7 +2440,7 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
 
         On a profile site the profile keys count too, by the state of the run: `ok` compares them, `partial`
         does for a document with an area (one it leaves Unassigned is never stored again), `fallback` compares
-        only the linking pages, and `off` stores a row
+        only the linking pages (none when the page list failed), and `off` stores a row
         again that still holds the profile's country_variant.
         """
         current = document.metadata
@@ -2466,6 +2469,10 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         if self._navigation_unreadable is None or 'section_path' not in current:
             return False
         state = profile.state if profile is not None else None
+        if state == STATE_FALLBACK and profile.page_list_failed:
+            # Every linking page is missing from this run, so a compare would store each tagged file again
+            # without its area keys
+            return False
         tagged = state in (STATE_OK, STATE_PARTIAL) and current.get('area') != UNASSIGNED
         # A fallback keeps the tags of the last good run, and so does a partial run for a document it leaves
         # Unassigned: that document may sit on the area page it could not read, so even its linking pages

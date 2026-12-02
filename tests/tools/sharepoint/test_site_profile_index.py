@@ -201,6 +201,19 @@ class TestRunsOnOneIndex:
         assert changed(toolkit, documents, stored) == set()
         assert stored["d-travel"]["metadata"]["area"] == "Finance"
 
+    def test_a_run_with_a_failed_page_list_keeps_the_tags_of_the_good_run(self):
+        stored = self.first_run()
+        backend = PortalBackend()
+        backend.list_fails = True
+        toolkit = portal_toolkit(backend)
+
+        documents = run(toolkit)
+
+        assert toolkit._profile_run.page_list_failed
+        assert files_of(documents) and not any("area" in d.metadata for d in documents.values())
+        assert changed(toolkit, documents, stored) == set()
+        assert stored["d-travel"]["metadata"]["area"] == "Finance"
+
     def test_a_good_run_stores_again_a_file_whose_area_changed(self):
         stored = self.first_run()
         stored["d-intro"]["metadata"]["area"] = "Old"

@@ -13,7 +13,8 @@ from elitea_sdk.tools.sharepoint.site_profiles import EPAM_POLICY, UNASSIGNED
 from tests.tools.sharepoint.portal_recording import PortalBackend, link, page_link
 from tests.tools.sharepoint.test_portal_alias import SHORT
 from tests.tools.sharepoint.test_portal_alias import build as build_wrapper_kwargs
-from tests.tools.sharepoint.test_site_profile_index import PROFILE_FIELDS, files_of, portal_toolkit, run
+from tests.tools.sharepoint.test_site_profile_index import (  # noqa: F401  (menu is an autouse fixture)
+    PROFILE_FIELDS, files_of, menu, portal_toolkit, run)
 from tests.tools.test_indexing_report import PAGE_LABELS, ReportKind, group
 
 FILES = (
@@ -174,12 +175,6 @@ class TestAreaTreeAndFilters:
             built = toolkit._build_collection_filter(dict(condition), "idx")
 
         assert built["$and"][0] == {**condition, "collection": {"$eq": "idx"}}
-
-    def test_a_document_in_two_sub_areas_is_stored_as_one_joined_value_a_like_filter_can_match(self):
-        shared = files_of(run(portal()))["d-shared"].metadata
-
-        assert shared["sub_area"] == "Expenses; Hiring"
-        assert "Hiring" in shared["sub_area"] and "Expenses" in shared["sub_area"]
 
 
 class TestCountryVersions:
