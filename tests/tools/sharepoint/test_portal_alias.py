@@ -41,10 +41,10 @@ def test_the_token_stored_under_the_real_site_url_is_found_for_the_typed_short_h
     assert kwargs["token"] == "t2" and kwargs["site_url"] == real
 
 
-def test_the_typed_url_token_wins_over_the_real_site_url_token():
+def test_the_real_site_url_token_wins_over_the_typed_url_token():
     tokens = {SHORT: {"access_token": "typed"}, EPAM_POLICY.site_url: {"access_token": "real"}}
 
-    assert build(OAUTH, site_url=SHORT, tokens=tokens)["token"] == "typed"
+    assert build(OAUTH, site_url=SHORT, tokens=tokens)["token"] == "real"
 
 
 def test_the_sign_in_prompt_names_the_typed_url():

@@ -183,11 +183,12 @@ class SharepointToolkit(BaseToolkit):
             if token is None:
                 site_url_key = sp_config.get('site_url', '')
                 if site_url_key:
-                    token = kwargs['tokens'].get(site_url_key)
                     # The 401 prompt of the wrapper names the real site, so a re-sign-in stores the token
-                    # under that URL, not under the short portal host the user typed
+                    # under that URL, not under the short portal host the user typed. It is the fresher
+                    # one, so it comes first; an older token under the typed URL is the fallback
+                    token = kwargs['tokens'].get(portal_site_url(site_url_key))
                     if token is None:
-                        token = kwargs['tokens'].get(portal_site_url(site_url_key))
+                        token = kwargs['tokens'].get(site_url_key)
             if token is not None:
                 wrapper_payload['token'] = token.get('access_token') if isinstance(token, dict) else token
                 # Phase 2: pass refresh_token and oauth_token_endpoint for reactive 401 retry

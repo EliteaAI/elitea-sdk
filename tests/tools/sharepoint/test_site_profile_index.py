@@ -209,8 +209,20 @@ class TestRunsOnOneIndex:
 
         documents = run(toolkit)
 
-        assert toolkit._profile_run.page_list_failed
+        assert toolkit._profile_run.walk_incomplete
         assert files_of(documents) and not any("area" in d.metadata for d in documents.values())
+        assert changed(toolkit, documents, stored) == set()
+        assert stored["d-travel"]["metadata"]["area"] == "Finance"
+
+    def test_a_run_with_every_area_page_unreadable_keeps_the_tags_of_the_good_run(self):
+        stored = self.first_run()
+        backend = PortalBackend()
+        backend.unreadable = {"Finance.aspx", "People.aspx"}
+        toolkit = portal_toolkit(backend)
+
+        documents = run(toolkit)
+
+        assert toolkit._profile_run.walk_incomplete
         assert changed(toolkit, documents, stored) == set()
         assert stored["d-travel"]["metadata"]["area"] == "Finance"
 
