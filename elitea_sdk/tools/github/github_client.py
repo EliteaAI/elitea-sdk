@@ -2458,7 +2458,8 @@ class GitHubClient(BaseModel):
         """
         try:
             limit = max(1, min(int(limit), 100))
-            repo = self.github_api.get_repo(repo_name) if repo_name else self.github_repo_instance
+            # The shared lookup names the missing repository instead of failing on None (#7867)
+            repo = self._get_repo(repo_name)
             filters = {k: v for k, v in (("branch", branch), ("status", status), ("event", event)) if v}
 
             if workflow_id:
