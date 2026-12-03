@@ -67,7 +67,8 @@ def _resolve_sharepoint_site_url(sp_config: dict, site_path: Optional[str]) -> d
     parsed_site_url = urlparse(site_url)
     tenant_url = f"{parsed_site_url.scheme}://{parsed_site_url.netloc}"
     resolved_config['site_url'] = f"{tenant_url}/{normalized_path}"
-    logger.debug(f"[SP site_path] Resolved site_url: {tenant_url} + {normalized_path} → {resolved_config['site_url']}")
+    # the config can hold credentials (even in the URL), so the line names only the path
+    logger.debug("[SP site_path] Resolved site_url for path %s", normalized_path)
     return resolved_config
 
 

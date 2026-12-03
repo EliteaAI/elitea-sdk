@@ -91,6 +91,19 @@ class TestToolkitSitePath:
 
         assert call_kwargs["site_url"] == "https://tenant.sharepoint.com/teams/new-team"
 
+    def test_resolve_logs_the_path_and_never_the_site_url(self, caplog):
+        """The debug line names the path only: the URL of the config can carry a secret."""
+        from elitea_sdk.tools.sharepoint import _resolve_sharepoint_site_url
+
+        with caplog.at_level("DEBUG", logger="elitea_sdk.tools.sharepoint"):
+            resolved = _resolve_sharepoint_site_url(
+                {"site_url": "https://user:s3cret-pw@tenant.sharepoint.com"}, "sites/my-site")
+
+        assert resolved["site_url"] == "https://user:s3cret-pw@tenant.sharepoint.com/sites/my-site"
+        assert "sites/my-site" in caplog.text
+        assert "s3cret-pw" not in caplog.text
+        assert "tenant.sharepoint.com" not in caplog.text
+
     @pytest.mark.parametrize("site_path", [
         "team/my-team",
         "https://tenant.sharepoint.com/teams/my-team",
