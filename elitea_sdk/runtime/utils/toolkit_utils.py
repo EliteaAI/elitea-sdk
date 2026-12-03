@@ -66,7 +66,8 @@ def instantiate_toolkit_with_client(toolkit_config: Dict[str, Any],
             'type': toolkit_config.get('type', toolkit_type),
             'settings': settings,
             'name': toolkit_name,  # Always pass name for provider toolkits
-            'toolkit_name': toolkit_name if (use_prefix or toolkit_type == 'mcp') else None
+            'toolkit_name': toolkit_name if (use_prefix or toolkit_type == 'mcp') else None,
+            'meta': toolkit_config.get('meta', {}),
         }
 
         tools = get_tools([tool_config], elitea_client, llm_client, mcp_context=mcp_context)

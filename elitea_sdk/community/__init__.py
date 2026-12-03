@@ -93,18 +93,19 @@ def get_toolkits():
     
     return toolkits
 
+
+COMMUNITY_TOOLKIT_CLASSES = {
+    'analyse_jira': 'AnalyseJira',
+    'analyse_ado': 'AnalyseAdo',
+    'analyse_gitlab': 'AnalyseGitLab',
+    'analyse_github': 'AnalyseGithub',
+    'inventory': 'InventoryToolkit'
+}
+
+
 def get_tools(tools_list: list, elitea_client, llm) -> list:
     """Get community tools based on the tools list configuration."""
     tools = []
-
-    # Tool type to class mapping
-    _tool_mapping = {
-        'analyse_jira': 'AnalyseJira',
-        'analyse_ado': 'AnalyseAdo',
-        'analyse_gitlab': 'AnalyseGitLab',
-        'analyse_github': 'AnalyseGithub',
-        'inventory': 'InventoryToolkit'
-    }
 
     for tool in tools_list:
         if isinstance(tool, dict):
@@ -112,7 +113,7 @@ def get_tools(tools_list: list, elitea_client, llm) -> list:
         else:
             logger.error(f"Community tools received non-dict tool of type: {type(tool).__name__}")
             continue
-        class_name = _tool_mapping.get(tool_type)
+        class_name = COMMUNITY_TOOLKIT_CLASSES.get(tool_type)
         
         if class_name and class_name in globals():
             try:

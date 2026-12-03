@@ -33,6 +33,7 @@ from ..middleware.sensitive_tool_guard import normalize_auto_approve
 from ..utils.mcp_oauth import McpAuthorizationRequired
 from ..credential_slots import REASON_CODE_RE, GovernedCredentialError
 from ..utils.internal_run_auth import is_run_token_bearer, run_not_live_code
+from ..utils.toolkit_identity import is_local_mcp
 from ..exceptions import AgentAccessDeniedError, SkillBodyUnavailable, SkillFileUnavailable, budget_exceeded_from
 from ..tool_outcome import ToolOutcome, ToolResultStatus, classify_tool_error, retriable_for
 from ...tools import get_available_toolkit_models, instantiate_toolkit
@@ -2238,7 +2239,8 @@ class EliteAClient:
     def _validate_toolkit_config(self, toolkit_config: dict) -> dict:
         toolkit_config_type = toolkit_config.get('type') or toolkit_config.get('toolkit_name')
         try:
-            available_toolkit_models = get_available_toolkit_models().get(toolkit_config_type)
+            available_toolkit_models = None if is_local_mcp(toolkit_config.get('meta')) \
+                else get_available_toolkit_models().get(toolkit_config_type)
             toolkit_config_parsed_json = deepcopy(toolkit_config)
             if available_toolkit_models:
                 toolkit_class = available_toolkit_models['toolkit_class']
