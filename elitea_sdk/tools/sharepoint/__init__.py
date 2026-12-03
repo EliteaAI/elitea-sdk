@@ -6,6 +6,7 @@ from langchain_core.tools import BaseToolkit, BaseTool, ToolException
 from pydantic import create_model, BaseModel, ConfigDict, Field
 
 from .api_wrapper import SharepointApiWrapper
+from .site_profiles import portal_site_url
 from ..base.tool import BaseAction
 from ..elitea_base import filter_missconfigured_index_tools
 from ...configurations.pgvector import PgVectorConfiguration
@@ -66,7 +67,8 @@ def _resolve_sharepoint_site_url(sp_config: dict, site_path: Optional[str]) -> d
     parsed_site_url = urlparse(site_url)
     tenant_url = f"{parsed_site_url.scheme}://{parsed_site_url.netloc}"
     resolved_config['site_url'] = f"{tenant_url}/{normalized_path}"
-    logger.debug(f"[SP site_path] Resolved site_url: {tenant_url} + {normalized_path} → {resolved_config['site_url']}")
+    # the config can hold credentials (even in the URL), so the line names only the path
+    logger.debug("[SP site_path] Resolved site_url for path %s", normalized_path)
     return resolved_config
 
 
@@ -182,7 +184,12 @@ class SharepointToolkit(BaseToolkit):
             if token is None:
                 site_url_key = sp_config.get('site_url', '')
                 if site_url_key:
-                    token = kwargs['tokens'].get(site_url_key)
+                    # The 401 prompt of the wrapper names the real site, so a re-sign-in stores the token
+                    # under that URL, not under the short portal host the user typed. It is the fresher
+                    # one, so it comes first; an older token under the typed URL is the fallback
+                    token = kwargs['tokens'].get(portal_site_url(site_url_key))
+                    if token is None:
+                        token = kwargs['tokens'].get(site_url_key)
             if token is not None:
                 wrapper_payload['token'] = token.get('access_token') if isinstance(token, dict) else token
                 # Phase 2: pass refresh_token and oauth_token_endpoint for reactive 401 retry
@@ -225,6 +232,10 @@ class SharepointToolkit(BaseToolkit):
             )
             raise exc
 
+        # After the checks above: the token lookup and the sign-in prompt keep the URL the user typed, while
+        # every request goes to the real site
+        if 'site_url' in wrapper_payload:
+            wrapper_payload['site_url'] = portal_site_url(wrapper_payload['site_url'])
         sharepoint_api_wrapper = SharepointApiWrapper(**wrapper_payload)
         available_tools = sharepoint_api_wrapper.get_available_tools()
         tools = []

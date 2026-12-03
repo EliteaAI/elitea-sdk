@@ -1,0 +1,397 @@
+"""Known portals: tag each document with the area and sub-area its portal gives it.
+
+A profile is chosen by the exact host and path of the site URL. The area structure is read from pages
+the page walk already read; nothing here sends a request. A profile never fails a run: when the portal
+structure cannot be read, `classify` returns a fallback with its reason and the run uses the generic
+portal mode.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import re
+from dataclasses import dataclass, field
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
+from urllib.parse import unquote
+
+from .site_navigation import SECTION_SEPARATOR
+from .site_pages import (
+    MAX_LINK_TEXT_CHARS,
+    SitePage,
+    SitePagesResult,
+    SitePagesSettingError,
+    _LinkCollector,
+    https_parts,
+    link_url,
+)
+
+logger = logging.getLogger(__name__)
+
+SITE_PROFILE_AUTO = "auto"
+SITE_PROFILE_OFF = "off"
+UNASSIGNED = "Unassigned"
+GLOBAL_VARIANT = "GLOBAL"
+
+STATE_OK = "ok"
+STATE_PARTIAL = "partial"
+STATE_FALLBACK = "fallback"
+STATE_OFF = "off"
+
+# The tree is copied into the index history, so it stays small: names and counts only.
+MAX_TREE_AREAS = 200
+MAX_TREE_SUB_AREAS = 1000
+MAX_WARNING_TITLES = 5
+
+# What a profile writes on a document of the profile site; the re-store check compares these.
+AREA_KEYS = ("area", "sub_area")
+FILE_KEYS = ("document_type", "country_variant", "global_policy")
+PROFILE_KEYS = (*AREA_KEYS, *FILE_KEYS)
+
+REASON_PAGE_LIST_EMPTY = "page_list_empty"
+REASON_LANDING_NOT_LISTED = "landing_not_listed"
+REASON_LANDING_NOT_READ = "landing_not_read"
+REASON_NO_AREA_LINKS = "no_area_links"
+REASON_NO_DOCUMENT_TAGGED = "no_document_tagged"
+REASON_STRUCTURE_UNREADABLE = "structure_unreadable"
+
+_FALLBACK_WARNINGS = {
+    REASON_LANDING_NOT_LISTED: "The portal profile was not used: the Areas page is not on the site",
+    REASON_LANDING_NOT_READ: "The portal profile was not used: the Areas page could not be read",
+    REASON_NO_AREA_LINKS: "The portal profile was not used: the Areas page links to no site page",
+    REASON_NO_DOCUMENT_TAGGED: "The portal profile was not used: the expected page elements are missing, "
+                               "no document is linked from an area page",
+    REASON_STRUCTURE_UNREADABLE: "The portal profile was not used: the portal structure could not be read",
+}
+
+
+@dataclass(frozen=True)
+class SiteProfile:
+    name: str
+    host: str
+    path: str
+    short_host: str
+    landing_title: str
+    landing_file: str
+
+    @property
+    def site_url(self) -> str:
+        return f"https://{self.host}{self.path}"
+
+
+EPAM_POLICY = SiteProfile(
+    name="epam_policy", host="epam.sharepoint.com", path="/sites/policy", short_host="policy.epam.com",
+    landing_title="Areas", landing_file="Areas.aspx")
+PROFILES: Tuple[SiteProfile, ...] = (EPAM_POLICY,)
+
+
+def match_profile(site_url: Any) -> Optional[SiteProfile]:
+    """The profile of a site URL, or None. Exact host and path; never a substring or a prefix."""
+    if not isinstance(site_url, str):
+        return None
+    parts = https_parts(site_url.strip())
+    if parts is None or parts.query or parts.fragment:
+        return None
+    # lower(), not casefold(): casefold maps a letter such as the long s to a plain one, which is another URL
+    path = parts.path.lower().removesuffix("/")
+    for profile in PROFILES:
+        if parts.hostname == profile.host and path == profile.path:
+            return profile
+    return None
+
+
+def portal_site_url(url: Any) -> Any:
+    """The site URL a typed portal URL stands for: the short host with no path gives the site URL, else unchanged."""
+    if not isinstance(url, str):
+        return url
+    parts = https_parts(url.strip())
+    if parts is None or parts.query or parts.fragment or parts.path not in ("", "/"):
+        return url
+    for profile in PROFILES:
+        if parts.hostname == profile.short_host:
+            return profile.site_url
+    return url
+
+
+def read_site_profile(value: Any) -> str:
+    """The `site_profile` setting: None, a blank string or `auto` gives auto, `off` gives off, anything else raises."""
+    # A blank string is an unset field of the form, like a blank `site_pages_start`
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return SITE_PROFILE_AUTO
+    if isinstance(value, str) and value in (SITE_PROFILE_AUTO, SITE_PROFILE_OFF):
+        return value
+    raise SitePagesSettingError(f"site_profile must be '{SITE_PROFILE_AUTO}' or '{SITE_PROFILE_OFF}'.")
+
+
+def choose_landing_page(profile: SiteProfile, pages: Iterable[SitePage]) -> Optional[SitePage]:
+    """The page of the list that is the area landing page: by title or by file name."""
+    title, file_name = profile.landing_title.casefold(), profile.landing_file.casefold()
+    for page in pages:
+        if page.title.casefold() == title or page.path.rsplit("/", 1)[-1].casefold() == file_name:
+            return page
+    return None
+
+
+class _HeadingLinks(_LinkCollector):
+    """Links as (href, anchor text, the nearest h2 to h4 text above the link); "" when no heading is above."""
+
+    HEADINGS = ("h2", "h3", "h4")
+
+    def __init__(self):
+        super().__init__()
+        self.heading = ""
+        self._heading_tag: Optional[str] = None
+        self._heading_pieces: List[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.HEADINGS:
+            self._heading_tag, self._heading_pieces = tag, []
+        super().handle_starttag(tag, attrs)
+
+    def handle_data(self, data):
+        if self._heading_tag is not None:
+            self._heading_pieces.append(data)
+        super().handle_data(data)
+
+    def handle_endtag(self, tag):
+        if tag == self._heading_tag:
+            # A blank heading (used for spacing) keeps the one above
+            text = " ".join("".join(self._heading_pieces).split())[:MAX_LINK_TEXT_CHARS]
+            self.heading = text or self.heading
+            self._heading_tag = None
+        super().handle_endtag(tag)
+
+    def _finish_anchor(self):
+        before = len(self.links)
+        super()._finish_anchor()
+        if len(self.links) > before:
+            href, text = self.links[-1]
+            self.links[-1] = (href, text, self.heading)
+
+
+def _links_with_headings(html: str) -> List[tuple]:
+    collector = _HeadingLinks()
+    collector.feed(html or "")
+    collector.close()
+    return collector.links
+
+
+Pairs = FrozenSet[Tuple[str, str]]
+
+
+def tag_values(pairs: Iterable[Tuple[str, str]]) -> Dict[str, str]:
+    """The chunk keys of a set of (area, sub-area) pairs: sorted names joined with "; "."""
+    pairs = set(pairs)
+    sub_areas = "; ".join(sorted({sub for _, sub in pairs}))
+    return {"area": "; ".join(sorted({area for area, _ in pairs})),
+            "sub_area": sub_areas,
+            "section_path": "; ".join(sorted(f"{area}{SECTION_SEPARATOR}{sub}" for area, sub in pairs)),
+            "section": sub_areas}
+
+
+@dataclass
+class ProfileRead:
+    """What the profile found in one walk: the tags by drive item id and by page id, and the run's state."""
+
+    profile: SiteProfile
+    state: str
+    reason: str = ""
+    warnings: List[str] = field(default_factory=list)
+    file_pairs: Dict[str, Pairs] = field(default_factory=dict)
+    page_pairs: Dict[str, Pairs] = field(default_factory=dict)
+    area_names: set = field(default_factory=set)
+    sub_area_pairs: set = field(default_factory=set)
+
+    @property
+    def tags_areas(self) -> bool:
+        return self.state in (STATE_OK, STATE_PARTIAL)
+
+    def file_tags(self, item_id: Any) -> Dict[str, str]:
+        """The area keys of a file; `Unassigned` for a file no area page links."""
+        pairs = self.file_pairs.get(item_id)
+        if not pairs:
+            return {key: UNASSIGNED for key in AREA_KEYS}
+        return tag_values(pairs)
+
+    def page_tags(self, page_id: Any) -> Dict[str, str]:
+        pairs = self.page_pairs.get(page_id)
+        if not pairs:
+            return {key: UNASSIGNED for key in AREA_KEYS}
+        return tag_values(pairs)
+
+
+def _fallback(profile: SiteProfile, reason: str, warn: bool = True) -> ProfileRead:
+    return ProfileRead(profile, STATE_FALLBACK, reason, [_FALLBACK_WARNINGS[reason]] if warn else [])
+
+
+def classify(profile: SiteProfile, result: SitePagesResult) -> ProfileRead:
+    """Read the area structure from a finished walk. Never raises: a failure is a fallback."""
+    try:
+        return _classify(profile, result)
+    except Exception as exc:  # noqa: BLE001 - a profile must never fail the run
+        # The class name only: a message may hold page text
+        logger.warning("[SP-profile] the portal structure could not be read: %s", type(exc).__name__)
+        return _fallback(profile, REASON_STRUCTURE_UNREADABLE)
+
+
+def _classify(profile: SiteProfile, result: SitePagesResult) -> ProfileRead:
+    listed = list(result.listed_pages)
+    if not listed:
+        # The walk has said why: its page list failed or the site has no pages
+        return _fallback(profile, REASON_PAGE_LIST_EMPTY, warn=False)
+    landing = choose_landing_page(profile, listed)
+    if landing is None:
+        return _fallback(profile, REASON_LANDING_NOT_LISTED)
+    read_urls = {page.url for page in result.pages}
+    if landing.url not in read_urls:
+        return _fallback(profile, REASON_LANDING_NOT_READ)
+    areas = [page for page in listed if page.url != landing.url and landing.url in page.linked_from]
+    if not areas:
+        return _fallback(profile, REASON_NO_AREA_LINKS)
+    area_by_url = {page.url: page for page in areas}
+    sub_pages: Dict[str, Tuple[SitePage, List[SitePage]]] = {}
+    for page in listed:
+        if page.url == landing.url or page.url in area_by_url:
+            continue
+        parents = [area for area in areas if area.url in page.linked_from]
+        if parents:
+            sub_pages[page.url] = (page, parents)
+
+    headings: Dict[Tuple[str, str], set] = {}
+    for area in areas:
+        if area.url not in read_urls:
+            continue
+        for href, _text, heading in _links_with_headings(area.html):
+            item_id = result.link_items.get(link_url(area.url, href))
+            if item_id:
+                headings.setdefault((area.url, item_id), set()).add(heading or area.title)
+    file_pairs: Dict[str, set] = {}
+    for item_id, document in result.documents.items():
+        for source in document.linked_from:
+            if source in area_by_url:
+                area = area_by_url[source]
+                for sub_area in headings.get((source, item_id), {area.title}):
+                    file_pairs.setdefault(item_id, set()).add((area.title, sub_area))
+            elif source in sub_pages:
+                page, parents = sub_pages[source]
+                file_pairs.setdefault(item_id, set()).update((parent.title, page.title) for parent in parents)
+    if not file_pairs:
+        return _fallback(profile, REASON_NO_DOCUMENT_TAGGED)
+
+    page_pairs: Dict[str, set] = {}
+    for area in areas:
+        if area.url in read_urls:
+            page_pairs[area.page_id] = {(area.title, area.title)}
+    for page, parents in sub_pages.values():
+        if page.url in read_urls:
+            page_pairs[page.page_id] = {(parent.title, page.title) for parent in parents}
+    structure_pages = (landing, *areas, *(page for page, _ in sub_pages.values()))
+    unread_pages = [page for page in structure_pages[1:] if page.url not in read_urls]
+    unread = [page.title for page in unread_pages]
+    # The walk marks the parents of an unread page as not followed: the unread warning already says it
+    explained = {url for page in unread_pages for url in page.linked_from}
+    # A structure page whose links the walk did not all follow (a failed check, a link or document cap) may
+    # hide a document's area just as an unread page does
+    unfollowed = [page.title for page in structure_pages
+                  if page.url in read_urls and page.url in result.partial_pages and page.url not in explained]
+    read = ProfileRead(
+        profile, STATE_PARTIAL if unread or unfollowed else STATE_OK,
+        file_pairs={key: frozenset(value) for key, value in file_pairs.items()},
+        page_pairs={key: frozenset(value) for key, value in page_pairs.items()},
+        area_names={area.title for area in areas},
+        sub_area_pairs={pair for value in file_pairs.values() for pair in value}
+        | {pair for value in page_pairs.values() for pair in value if pair[0] != pair[1]})
+    if unread:
+        shown = ", ".join(unread[:MAX_WARNING_TITLES])
+        more = len(unread) - MAX_WARNING_TITLES
+        read.warnings.append(
+            f"The portal profile could not read {len(unread)} area page(s): "
+            f"{shown}{f' and {more} more' if more > 0 else ''}. Their documents are Unassigned")
+    # Never skipped for an unread page: it names other pages than the unread warning does
+    if unfollowed:
+        shown = ", ".join(unfollowed[:MAX_WARNING_TITLES])
+        more = len(unfollowed) - MAX_WARNING_TITLES
+        read.warnings.append(
+            f"The portal profile could not follow every link of {len(unfollowed)} portal page(s): "
+            f"{shown}{f' and {more} more' if more > 0 else ''}. Some documents may be Unassigned")
+    return read
+
+
+def document_type_of(path: Any) -> str:
+    """The first folder below the library root; `Unassigned` for a file at the root or an unknown path."""
+    text = path if isinstance(path, str) else ""
+    _, marker, below = text.partition("root:")
+    parts = [unquote(part) for part in below.split("/") if part] if marker else []
+    return parts[0] if len(parts) > 1 else UNASSIGNED
+
+
+_COUNTRY_SUFFIX = re.compile(r"(.+)-([A-Za-z]{2})")
+
+
+def country_version_of(name: Any, known_names: Dict[str, str]) -> Optional[Tuple[str, str]]:
+    """(country code, global file name) when `name` is `<stem>-XX.<ext>` and the run knows `<stem>.<ext>`.
+
+    `known_names` maps each casefolded file name of the run to its name. With no global file the suffix
+    is no country: `-IT` is often a department.
+    """
+    if not isinstance(name, str):
+        return None
+    stem, extension = os.path.splitext(name)
+    found = _COUNTRY_SUFFIX.fullmatch(stem)
+    if found is None:
+        return None
+    global_name = known_names.get(f"{found.group(1)}{extension}".casefold())
+    return (found.group(2).upper(), global_name) if global_name else None
+
+
+def file_keys(path: Any, name: Any, known_names: Dict[str, str]) -> Dict[str, str]:
+    """The keys of a file that come from its name and folder: type, country variant and global policy."""
+    keys = {"document_type": document_type_of(path)}
+    version = country_version_of(name, known_names)
+    if version is None:
+        keys["country_variant"] = GLOBAL_VARIANT
+    else:
+        keys["country_variant"], keys["global_policy"] = version
+    return keys
+
+
+class Tally:
+    """The files of one run by area and sub-area, for the tree."""
+
+    def __init__(self):
+        self.areas: Dict[str, Dict[str, set]] = {}
+        self.documents: set = set()
+        self.unassigned: set = set()
+
+    def add(self, key: Any, pairs: Iterable[Tuple[str, str]]) -> None:
+        self.documents.add(key)
+        for area, sub_area in pairs:
+            self.areas.setdefault(area, {}).setdefault(sub_area, set()).add(key)
+
+    def add_unassigned(self, key: Any) -> None:
+        self.unassigned.add(key)
+
+
+def build_tree(profile: SiteProfile, state: str, reason: str = "", read: Optional[ProfileRead] = None,
+               tally: Optional[Tally] = None) -> Dict[str, Any]:
+    """The area tree of a run: names and counts only. Only `ok` and `partial` carry areas."""
+    tree: Dict[str, Any] = {"profile": profile.name, "state": state, "reason": reason, "areas": [],
+                            "documents": 0, "unassigned": 0}
+    if state not in (STATE_OK, STATE_PARTIAL) or read is None or tally is None:
+        return tree
+    names = sorted(set(read.area_names) | set(tally.areas))
+    budget = MAX_TREE_SUB_AREAS
+    cut = len(names) > MAX_TREE_AREAS
+    for area in names[:MAX_TREE_AREAS]:
+        files_by_sub = tally.areas.get(area, {})
+        sub_names = sorted({sub for owner, sub in read.sub_area_pairs if owner == area} | set(files_by_sub))
+        kept = sub_names[:budget]
+        cut = cut or len(kept) < len(sub_names)
+        budget -= len(kept)
+        tree["areas"].append({
+            "name": area, "documents": len(set().union(*files_by_sub.values())),
+            "sub_areas": [{"name": sub, "documents": len(files_by_sub.get(sub, ()))} for sub in kept]})
+    if cut:
+        tree["truncated"] = True
+    tree["documents"] = len(tally.documents)
+    tree["unassigned"] = len(tally.unassigned)
+    return tree

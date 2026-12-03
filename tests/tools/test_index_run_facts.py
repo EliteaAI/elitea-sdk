@@ -148,6 +148,29 @@ class TestIndexDataRecordsRunFacts:
         assert outcome["status"] == IndexingStatus.OK.value
         assert final["relation_map"] == recorded
 
+    def test_a_toolkit_that_builds_no_run_facts_hands_over_none(self, monkeypatch):
+        _, _, final = self.run(monkeypatch, save_with(count=2, docs_count=2, failed_docs=0))
+
+        assert final["run_facts"] is None
+
+    def test_a_completed_run_hands_over_the_facts_its_toolkit_built(self, monkeypatch):
+        facts = {"site_profile_tree": {"state": "ok"}}
+        monkeypatch.setattr(ListingToolkit, "_run_facts_to_record", lambda self: facts)
+
+        _, _, final = self.run(monkeypatch, save_with(count=2, docs_count=2, failed_docs=0))
+
+        assert final["run_facts"] == facts
+
+    def test_a_failed_run_hands_over_no_run_facts(self, monkeypatch):
+        monkeypatch.setattr(ListingToolkit, "_run_facts_to_record",
+                            lambda self: {"site_profile_tree": {"state": "ok"}})
+        failing_save = save_with(failed_keys=("d1", "d2"), count=0, docs_count=0, failed_docs=2)
+
+        _, outcome, final = self.run(monkeypatch, failing_save)
+
+        assert outcome["status"] == IndexingStatus.ERROR.value
+        assert final["run_facts"] is None
+
     def test_a_failed_run_hands_over_no_map(self, monkeypatch):
         monkeypatch.setattr(ListingToolkit, "_relation_map_to_record",
                             lambda self: {"v": 1, "edges": {}, "pdf_links": {}})
@@ -363,6 +386,58 @@ class TestScopeSurvivesTheDispatchReset:
         self.finish_with_map(toolkit, None)
 
         assert "relation_map" not in json.loads(toolkit.store["meta"]["metadata"]["history"])[-1]
+
+    def finish_with_facts(self, toolkit, run_facts, state="completed"):
+        toolkit.index_meta_update("x", state, 3, run_facts=run_facts)
+
+    def test_a_run_fact_is_stored_once_in_the_history_and_not_in_the_row(self, toolkit):
+        tree = {"profile": "p", "state": "ok", "areas": []}
+        self.start_run(toolkit, "r1")
+        self.finish_with_facts(toolkit, {"site_profile_tree": tree})
+        metadata = toolkit.store["meta"]["metadata"]
+
+        assert metadata["site_profile_tree"] is None
+        assert json.loads(metadata["history"])[-1]["site_profile_tree"] == tree
+        assert toolkit._stored_run_fact(metadata, "site_profile_tree") == tree
+
+    def test_only_the_newest_history_entry_keeps_the_run_fact(self, toolkit):
+        self.start_run(toolkit, "r1")
+        self.finish_with_facts(toolkit, {"site_profile_tree": {"state": "ok", "areas": ["old"]}})
+        self.reset(toolkit)
+        self.start_run(toolkit, "r2")
+        self.finish_with_facts(toolkit, {"site_profile_tree": {"state": "ok", "areas": ["new"]}})
+
+        history = json.loads(toolkit.store["meta"]["metadata"]["history"])
+
+        assert [entry["site_profile_tree"]["areas"] for entry in history if entry.get("site_profile_tree")] == [["new"]]
+
+    def test_a_failed_run_keeps_the_run_fact_of_the_last_good_run(self, toolkit):
+        tree = {"state": "ok", "areas": ["kept"]}
+        self.start_run(toolkit, "r1")
+        self.finish_with_facts(toolkit, {"site_profile_tree": tree})
+        self.reset(toolkit)
+        self.start_run(toolkit, "r2")
+        self.finish_with_facts(toolkit, None, state="failed")
+        self.reset(toolkit)
+
+        assert toolkit._stored_run_fact(toolkit.store["meta"]["metadata"], "site_profile_tree") == tree
+
+    def test_a_run_fact_with_an_unknown_key_is_dropped(self, toolkit):
+        self.start_run(toolkit, "r1")
+        self.finish_with_facts(toolkit, {"unknown_key": {"a": 1}, "site_profile_tree": {"state": "off"}})
+        metadata = toolkit.store["meta"]["metadata"]
+        entry = json.loads(metadata["history"])[-1]
+
+        assert "unknown_key" not in metadata
+        assert "unknown_key" not in entry
+        assert entry["site_profile_tree"] == {"state": "off"}
+
+    @pytest.mark.parametrize("facts", [None, {}, {"site_profile_tree": None}])
+    def test_no_run_fact_leaves_the_entry_without_the_key(self, toolkit, facts):
+        self.start_run(toolkit, "r1")
+        self.finish_with_facts(toolkit, facts)
+
+        assert "site_profile_tree" not in json.loads(toolkit.store["meta"]["metadata"]["history"])[-1]
 
     def test_a_row_the_platform_created_for_a_first_run_counts_as_a_legacy_row(self, toolkit):
         created = {"state": "in_progress", "index_configuration": self.CONFIG, "created_on": 5.0}

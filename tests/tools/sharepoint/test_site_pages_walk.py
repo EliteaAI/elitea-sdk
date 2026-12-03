@@ -306,6 +306,77 @@ class TestLinkedDocuments:
         assert "download.ashx" not in caplog.text
 
 
+class TestWalkFacts:
+    """What a source profile reads from the result: page links, resolved documents and listed pages."""
+
+    def test_a_walk_with_no_start_records_the_page_links_without_following_them(self):
+        graph = FakeGraph()
+        graph.page("Areas", text_part("Finance.aspx"))
+        graph.page("Finance", text_part("Travel.aspx"))
+        graph.page("Travel")
+
+        result = walk(graph)
+
+        by_title = {page.title: list(page.linked_from) for page in result.pages}
+        assert by_title == {"Areas": [], "Finance": [page_url("Areas")], "Travel": [page_url("Finance")]}
+
+    def test_link_items_map_each_resolved_link_to_its_drive_item(self):
+        graph = FakeGraph()
+        policy = "/sites/x/Shared%20Documents/HR/Rules.pdf"
+        missing = "/sites/x/Shared%20Documents/HR/Missing.pdf"
+        graph.page("Home", text_part(policy, f"{HOST}{policy}#page=2", missing))
+        graph.item("docs", "HR/Rules.pdf", "f1")
+
+        result = walk(graph)
+
+        assert result.link_items == {f"{HOST}{policy}": "f1"}
+
+    def test_every_listed_page_is_kept_with_its_links_also_when_it_was_not_read(self):
+        graph = FakeGraph()
+        graph.page("Areas", text_part("Finance.aspx"))
+        graph.page("Finance")
+        graph.routes[f"{GRAPH}/sites/site-id/pages/id-Finance/microsoft.graph.sitePage"] = Answer(500)
+
+        result = walk(graph)
+
+        assert [page.title for page in result.pages] == ["Areas"]
+        listed = {page.title: list(page.linked_from) for page in result.listed_pages}
+        assert listed == {"Areas": [], "Finance": [page_url("Areas")]}
+
+    def test_a_walk_that_ends_early_has_no_link_items_and_no_listed_pages(self):
+        graph = FakeGraph()
+        graph.routes[PAGE_LIST] = Answer(403)
+
+        result = walk(graph)
+
+        assert result.link_items == {} and result.listed_pages == []
+        assert not result.complete
+
+    @pytest.mark.parametrize("href, expected", [
+        ("Child.aspx", f"{SITE}/SitePages/Child.aspx"),
+        ("/sites/x/SitePages/Child.aspx", f"{SITE}/SitePages/Child.aspx"),
+        ("  Child.aspx#top ", f"{SITE}/SitePages/Child.aspx"),
+        (f"{HOST}/sites/x/Lib/a%20b.pdf#page=2", f"{HOST}/sites/x/Lib/a%20b.pdf"),
+        ("", ""),
+        ("   ", ""),
+        ("http://[::1", ""),
+        ("Règles.pdf", f"{SITE}/SitePages/Règles.pdf"),
+    ])
+    def test_the_link_url_helper_joins_strips_and_drops_the_fragment(self, href, expected):
+        assert site_pages.link_url(page_url("Home"), href) == expected
+
+    def test_the_walk_follows_a_link_through_the_shared_helper(self):
+        graph = FakeGraph()
+        graph.page("Home", text_part("Child.aspx#section", "http://[::1"))
+        graph.page("Child")
+
+        result = walk(graph)
+
+        child = next(page for page in result.pages if page.title == "Child")
+        assert list(child.linked_from) == [page_url("Home")]
+        assert result.warnings == []
+
+
 class TestPagesFromAStart:
     def test_relative_links_are_joined_and_followed_and_unlinked_pages_are_not_read(self):
         graph = FakeGraph()

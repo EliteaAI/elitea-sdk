@@ -14,7 +14,7 @@ import os
 import re
 import threading
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Optional, Generator, List, Any
+from typing import Callable, Dict, Iterable, Literal, Optional, Generator, List, Any
 
 from langchain_core.documents import Document
 from langchain_core.tools import ToolException
@@ -43,6 +43,23 @@ from .site_pages import (
     read_settings,
     walk_site_pages,
 )
+from .site_profiles import (
+    PROFILE_KEYS,
+    SITE_PROFILE_AUTO,
+    STATE_FALLBACK,
+    STATE_OFF,
+    STATE_OK,
+    STATE_PARTIAL,
+    UNASSIGNED,
+    ProfileRead,
+    SiteProfile,
+    Tally,
+    build_tree,
+    classify,
+    file_keys,
+    match_profile,
+    read_site_profile,
+)
 from .library_metadata import (
     CATEGORY_MAPPING_HINT, LIBRARY_LISTING_LIMIT, STATUS_AMBIGUOUS, STATUS_OK, JoinCounts, LibraryIndex,
     LibraryMetadataError, LibrarySettings, apply_library_metadata, build_index, category_values,
@@ -53,7 +70,7 @@ from ..utils.file_metadata import bound_read_result, describe_requested_range
 from .read_guidance import build_excel_over_limit_response
 from ...runtime.langchain.document_loaders.EliteAExcelLoader import ExcelReadLimitExceeded
 from ...runtime.utils.utils import IndexerKeywords
-from ..base_indexer_toolkit import DEPENDENT_DOC_META_KEY
+from ..base_indexer_toolkit import DEPENDENT_DOC_META_KEY, stored_metadata_form
 from ..vector_adapters.VectorStoreAdapter import VectorStoreAdapter
 from .. import index_change_check
 from ..utils.tool_groups import tool_group, with_tool_groups
@@ -76,6 +93,27 @@ class _SiteRead:
     walk: SitePagesResult
     # sections of the documents the navigation links to, by drive item id
     document_sections: Dict[str, tuple]
+
+
+@dataclass
+class _ProfileRun:
+    """The portal profile of one run on a profile site: its state, what it read and what it tagged."""
+
+    profile: SiteProfile
+    state: str = STATE_OFF
+    read: Optional[ProfileRead] = None
+    tally: Tally = field(default_factory=Tally)
+    # casefolded file name -> file name, of every file the run knows: a country version needs its global file
+    known_names: Dict[str, str] = field(default_factory=dict)
+    # The walk missed a page (or the whole page list): some documents lack their linking pages in this run,
+    # so a fallback run compares none of them
+    walk_incomplete: bool = False
+
+    def know(self, listings: Iterable[Dict[str, Any]]) -> None:
+        for entry in listings:
+            name = entry.get('Name')
+            if isinstance(name, str):
+                self.known_names.setdefault(name.casefold(), name)
 
 
 def _section_metadata(section: tuple, linked_from) -> Dict[str, str]:
@@ -646,6 +684,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
     _navigation_unreadable: Optional[bool] = PrivateAttr(default=None)
     # The links between the documents of the current run; None for a run without site pages
     _relation_run: Optional[_RelationRun] = PrivateAttr(default=None)
+    # The portal profile of the current run; None for another site and for a sign-in that is not Graph
+    _profile_run: Optional[_ProfileRun] = PrivateAttr(default=None)
 
     @model_validator(mode='after')
     def build_backend(self):
@@ -1337,6 +1377,11 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                             "document gets related_docs and referenced_by. Leave unset for \"Related "
                             "artifacts\" and \"Related documents\"; an empty list reads no PDF section.",
                 default=None)),
+            "site_profile": (Optional[Literal['auto', 'off']], Field(
+                description="A known portal gets its own metadata. auto (default) turns it on for the "
+                            "portal site: every document gets area, sub_area, document_type and "
+                            "country_variant, and the site pages are read. off keeps the generic metadata.",
+                default=SITE_PROFILE_AUTO)),
         }
 
     def _chunk_source_location(self, metadata: Dict[str, Any]) -> Optional[str]:
@@ -1345,7 +1390,41 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
     def _chunk_source_url(self, metadata: Dict[str, Any]) -> Optional[str]:
         return reuse_url(metadata.get('Link'), self.site_url, kept_query=('sourcedoc', 'file', 'action'))
 
+    def _site_profile_of(self) -> Optional[SiteProfile]:
+        """The profile of this toolkit's site; None for another site and for a sign-in that is not Graph.
+
+        A sign-in that is not Graph cannot read pages, so a profile there would only add a warning, a scope
+        and a change-check blocker to every run.
+        """
+        # getattr: a toolkit built without its validator (a scope test) has no backend yet
+        backend = getattr(self, '_backend', None)
+        return match_profile(self.site_url) if isinstance(backend, SharepointGraphWrapper) else None
+
+    def _with_site_profile(self, configuration, strict: bool = False):
+        """The settings of a run, with site pages on for the whole site when the portal profile is on.
+
+        Only the loader is strict: a bad saved `site_profile` is treated as `off` everywhere else, so the
+        scope and the change check of a saved index never raise.
+        """
+        profile = self._site_profile_of()
+        if profile is None and not strict:
+            return configuration
+        try:
+            mode = read_site_profile((configuration or {}).get('site_profile'))
+        except SitePagesSettingError:
+            if strict:
+                raise
+            return configuration
+        if profile is None or mode != SITE_PROFILE_AUTO:
+            return configuration
+        # A whole-site walk: the profile reads the area graph from every page of the site
+        return {**(configuration or {}), 'include_site_pages': True, 'site_pages_start': None,
+                'site_profile': profile.name}
+
     def _base_loader(self, **kwargs) -> Generator[Document, None, None]:
+        kwargs = self._with_site_profile(kwargs, strict=True)
+        profile = self._site_profile_of()
+        self._profile_run = _ProfileRun(profile) if profile is not None else None
         # A fresh object for every run, checked before any read: the links of an earlier run never carry over
         self._relation_run = None
         if kwargs.get('include_site_pages'):
@@ -1386,6 +1465,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         full_listing = None
         if limit_files > 0:
             all_files, library, list_limit, gaps = self._list_files_for_index(kwargs, track_skipped=True)
+            if self._profile_run is not None:
+                self._profile_run.know(all_files)
 
             kept = 0
             for file in all_files:
@@ -1482,12 +1563,15 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             # `0 in (..., False)` is true, so a plain membership test would turn limit_files 0 into None.
             unset = value is None or value is False or (isinstance(value, (str, list, dict)) and not value)
             scope[key] = None if unset else value
-        configuration = index_configuration or {}
+        configuration = self._with_site_profile(index_configuration) or {}
         # Added only with the option on, so the stored scope of every other index stays comparable
         if configuration.get('include_site_pages'):
             start = configuration.get('site_pages_start')
             limit = configuration.get('site_pages_limit')
             scope['include_site_pages'] = True
+            profile = self._site_profile_of()
+            if profile is not None and configuration.get('site_profile') == profile.name:
+                scope['site_profile'] = profile.name
             scope['site_pages_start'] = (start.strip() or None) if isinstance(start, str) else start
             scope['site_pages_limit'] = DEFAULT_PAGE_LIMIT if limit is None else limit
             try:
@@ -1565,12 +1649,14 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
 
         A pages-only index lists no file, so the check cannot say which library rows are gone.
         """
+        index_configuration = self._with_site_profile(index_configuration)
         kind = (entry.get('metadata') or {}).get('source_type')
         if kind == SITE_PAGE_SOURCE and self._pages_are_checked(index_configuration):
             return False
         return kind in ('onenote', SITE_PAGE_SOURCE, SITE_PAGE_LINK_SOURCE) or self._lists_no_files(index_configuration)
 
     def _describe_unchecked_rows(self, listing, index_configuration, rows) -> None:
+        index_configuration = self._with_site_profile(index_configuration)
         kinds = {(row.get('metadata') or {}).get('source_type') for row in rows}
         onenote_on = index_configuration.get('include_onenote')
         if index_configuration.get('include_site_pages'):
@@ -1600,7 +1686,7 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
 
     def _list_source_items(self, index_configuration):
         self._sync_backend_context()
-        kwargs = dict(index_configuration)
+        kwargs = dict(self._with_site_profile(index_configuration))
         limit_files = kwargs.get('limit_files', 10000)
         items = []
         gaps = []
@@ -1684,30 +1770,68 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 stats.add_source_warning(warning)
         self._navigation_unreadable = not navigation.readable
         self._site_pages_html = {page.page_id: page.html for page in walk.pages}
+        if self._profile_run is not None and kwargs.get('site_profile') == self._profile_run.profile.name:
+            self._read_portal_profile(walk, stats)
         return _SiteRead(navigation, walk, sections)
+
+    def _read_portal_profile(self, walk: SitePagesResult, stats) -> None:
+        """Classify the walk: the run's profile state, its warnings and the area names of the report."""
+        run = self._profile_run
+        run.know(document.listing for document in walk.documents.values())
+        run.walk_incomplete = not walk.complete
+        run.read = classify(run.profile, walk)
+        run.state = run.read.state
+        for warning in run.read.warnings:
+            stats.add_source_warning(warning)
+        stats.profile_areas.update(run.read.area_names)
+        stats.profile_sub_areas.update(f"{area} / {sub_area}" for area, sub_area in run.read.sub_area_pairs)
+
+    @staticmethod
+    def _report_name(metadata: dict[str, Any]) -> str:
+        name = report_label(metadata)
+        # Office files share one viewer path, which would count them as one. Two libraries can hold
+        # the same folder and name, so the item id tells such files apart
+        if '/_layouts/' in name:
+            name = f"{metadata['Path'].split('/root:', 1)[-1]} ({metadata['id']})"
+        return name
+
+    def _profile_file_fields(self, metadata: dict[str, Any], run: _ProfileRun) -> Dict[str, str]:
+        """The keys the portal profile gives a file: from its name and folder, and from its area pages."""
+        fields = file_keys(metadata.get('Path'), metadata.get('Name'), run.known_names)
+        if run.read is not None and run.read.tags_areas:
+            item_id = metadata.get('id')
+            stats = self.get_indexing_stats() or self._init_indexing_stats()
+            fields.update(run.read.file_tags(item_id))
+            if run.read.file_pairs.get(item_id):
+                run.tally.add(item_id, run.read.file_pairs[item_id])
+                stats.profile_documents.add(self._report_name(metadata))
+            else:
+                run.tally.add_unassigned(item_id)
+                stats.profile_unassigned.add(self._report_name(metadata))
+        return fields
 
     def _add_section(self, metadata: dict[str, Any], site_read: _SiteRead) -> None:
         """Give a file its section and linking pages; the section of a navigation link to the file wins.
 
-        A library list value stored under one of these names moves to its `list_` name.
+        On a profile site the file also gets the profile keys, and an area overrides its section. A library
+        list value stored under one of these names moves to its `list_` name.
         """
         item_id = metadata.get('id')
         document = site_read.walk.documents.get(item_id)
         pages = list(document.linked_from) if document else []
         section = site_read.document_sections.get(item_id) or site_read.navigation.first_section(pages)
         site_fields = _section_metadata(section, pages)
-        for key in (*site_fields, *RELATION_KEYS):
+        run = self._profile_run
+        profile_on = run is not None and run.state != STATE_OFF
+        for key in (*site_fields, *RELATION_KEYS, *(PROFILE_KEYS if profile_on else ())):
             if key in metadata:
                 metadata[f"list_{key}"] = metadata.pop(key)
         metadata.update(site_fields)
+        if profile_on:
+            metadata.update(self._profile_file_fields(metadata, run))
         if document:
             stats = self.get_indexing_stats() or self._init_indexing_stats()
-            name = report_label(metadata)
-            # Office files share one viewer path, which would count them as one. Two libraries can hold
-            # the same folder and name, so the item id tells such files apart
-            if '/_layouts/' in name:
-                name = f"{metadata['Path'].split('/root:', 1)[-1]} ({metadata['id']})"
-            stats.documents_from_site_pages.add(name)
+            stats.documents_from_site_pages.add(self._report_name(metadata))
 
     def _site_page_documents(self, kwargs: dict[str, Any], site_read: _SiteRead, library,
                              listed_ids: set) -> Generator[Document, None, None]:
@@ -1724,6 +1848,9 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 'Name': page.path.rsplit('/', 1)[-1], 'Path': page.path, 'Link': page.url,
                 'updated_on': page.modified,
                 **_section_metadata(site_read.navigation.first_section([page.url]), page.linked_from)}
+            run = self._profile_run
+            if run is not None and run.read is not None and run.read.tags_areas:
+                metadata.update(run.read.page_tags(page.page_id))
             self._note_relation_document(metadata)
             yield Document(page_content="", metadata=metadata)
         include = normalize_extension_filters(kwargs.get('include_extensions'))
@@ -2311,6 +2438,11 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         other section names, or never, or when the stored map holds no links for it although its row
         counts some (the map keeps the links of the first PDFs only). The relation lists themselves never
         count: the stamp writes them.
+
+        On a profile site the profile keys count too, by the state of the run: `ok` compares them, `partial`
+        does for a document with an area (one it leaves Unassigned is never stored again), `fallback` compares
+        only the linking pages (none when the walk was incomplete), and `off` stores a row
+        again that still holds the profile's country_variant.
         """
         current = document.metadata
         stored = idx_data.get('metadata') or {}
@@ -2330,13 +2462,39 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             # The stored map dropped this PDF at its cap: without its links the join would erase its edges.
             # A PDF the last read found no link in has no map entry by design and stays as it is
             return True
+        profile = self._profile_run
+        if (profile is not None and profile.state == STATE_OFF
+                and stored.get('country_variant') and not current.get('country_variant')):
+            # The profile was turned off: only the profile writes country_variant, and the area keys must go
+            return True
         if self._navigation_unreadable is None or 'section_path' not in current:
             return False
-        keys = ['linked_from']
-        # An unreadable navigation must not replace the sections an earlier run stored
-        if not self._navigation_unreadable or 'section_path' not in stored:
-            keys += ['section_path', 'section']
-        return any(str(stored.get(key) or '') != current.get(key) for key in keys)
+        state = profile.state if profile is not None else None
+        if state == STATE_FALLBACK and profile.walk_incomplete:
+            # A page that could not be read leaves its files without that linking page in this run, so a
+            # compare would store each tagged file again without its area keys
+            return False
+        tagged = state in (STATE_OK, STATE_PARTIAL) and current.get('area') != UNASSIGNED
+        # A fallback keeps the tags of the last good run, and so does a partial run for a document it leaves
+        # Unassigned: that document may sit on the area page it could not read, so even its linking pages
+        # (which lack that page) must not store it again
+        keys = [] if state == STATE_PARTIAL and not tagged else ['linked_from']
+        if state != STATE_FALLBACK and (tagged or state != STATE_PARTIAL):
+            if state in (STATE_OK, STATE_PARTIAL):
+                keys += PROFILE_KEYS
+            # An unreadable navigation must not replace the sections an earlier run stored
+            if tagged or not self._navigation_unreadable or 'section_path' not in stored:
+                keys += ['section_path', 'section']
+        current = stored_metadata_form(current)
+        return any(str(stored.get(key) or '') != str(current.get(key) or '') for key in keys)
+
+    def _run_facts_to_record(self) -> Optional[Dict[str, Any]]:
+        """The area tree of a run on a profile site; None for any other site, so the stored tree stays."""
+        run = self._profile_run
+        if run is None:
+            return None
+        return {'site_profile_tree': build_tree(
+            run.profile, run.state, run.read.reason if run.read else '', run.read, run.tally)}
 
     def _dependents_diverged(self, document: Document, idx_data) -> bool:
         if self._site_metadata_diverged(document, idx_data):

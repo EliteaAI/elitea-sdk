@@ -176,6 +176,13 @@ class IndexingStats:
     documents_from_site_pages: Set[str] = field(default_factory=set)
     # Links of a document that matched no indexed document: "source: text (reason)". Informational.
     related_links_unmatched: Set[str] = field(default_factory=set)
+    # What a source profile found in the portal structure: the area names, the area / sub-area
+    # pairs, the documents with an area and the documents without one. Informational: none of
+    # these enters total_skipped.
+    profile_areas: Set[str] = field(default_factory=set)
+    profile_sub_areas: Set[str] = field(default_factory=set)
+    profile_documents: Set[str] = field(default_factory=set)
+    profile_unassigned: Set[str] = field(default_factory=set)
     source_warnings: List[str] = field(default_factory=list)
 
     def add_source_warning(self, message: str) -> None:
@@ -554,6 +561,10 @@ _METADATA_NOTE_SPECS: Tuple[Tuple[str, str, str], ...] = (
     ("site_pages_read", "Site pages read", "site_pages_read"),
     ("found_through_site_pages", "Documents found through site pages", "documents_from_site_pages"),
     ("related_links_unmatched", "Related links not matched", "related_links_unmatched"),
+    ("profile_areas", "Areas found", "profile_areas"),
+    ("profile_sub_areas", "Sub-areas found", "profile_sub_areas"),
+    ("profile_documents", "Documents with an area", "profile_documents"),
+    ("profile_unassigned", "Unassigned documents", "profile_unassigned"),
 )
 
 _DEPENDENT_GROUP_SPECS: Tuple[Tuple[ReportKind, str, str, str, Optional[Tuple[str, str]]], ...] = (
@@ -872,12 +883,15 @@ DEFAULT_CUT_OFF = 0.1
 SDK_OWNED_META_KEYS = (
     "indexed_chunks", "updated", "state", "updated_on",
     "error", "report", "skipped", "total", "indexed", "history",
-    "last_run_scope", "unindexed_items", "relation_map",
+    "last_run_scope", "unindexed_items", "relation_map", "site_profile_tree",
 )
 # Describe the latest successful run only. The row keeps no copy in a history entry
 # built from it; the one entry of the last successful run gets them in index_meta_update,
 # and every older entry loses them, so the history holds one copy of each.
-LATEST_RUN_META_KEYS = ("last_run_scope", "unindexed_items", "relation_map")
+LATEST_RUN_META_KEYS = ("last_run_scope", "unindexed_items", "relation_map", "site_profile_tree")
+# The keys a toolkit hands over in the `run_facts` dict of index_meta_update. The three
+# other latest-run keys have their own parameters.
+RUN_FACT_META_KEYS = ("site_profile_tree",)
 # The history is copied into each indexes-list read, so the one stored copy stays small:
 # about 100 bytes an entry, 200 KB at the cap. The relation map is the other large copy: its
 # caps (3000 edges, 500 PDF links, and no entry for a PDF without a link) hold it to about 550 KB
@@ -1301,6 +1315,10 @@ class BaseIndexerToolkit(VectorStoreWrapperBase):
         """The relation map of this run for the meta row; None for a toolkit that builds none."""
         return None
 
+    def _run_facts_to_record(self) -> dict[str, Any] | None:
+        """Other facts of this run for the meta row, `{key: value}`; None for a toolkit with none."""
+        return None
+
     def _track_document_left_empty_by_error(self, document: Document):
         if document.page_content or document.metadata.get(IndexerKeywords.CONTENT_IN_BYTES.value):
             return
@@ -1639,6 +1657,7 @@ class BaseIndexerToolkit(VectorStoreWrapperBase):
                 unindexed_items=(self._unindexed_items_to_record()
                                  if record_run_facts and self._has_source_listing() else None),
                 relation_map=self._relation_map_to_record() if record_run_facts else None,
+                run_facts=self._run_facts_to_record() if record_run_facts else None,
             )
             self._emit_index_event(index_name,
                                    error=message if status is not IndexingStatus.OK else None,
@@ -3744,7 +3763,8 @@ class BaseIndexerToolkit(VectorStoreWrapperBase):
                           report: dict | None = None,
                           last_run_scope: dict[str, Any] | None = None,
                           unindexed_items: dict[str, str] | None = None,
-                          relation_map: dict[str, Any] | None = None):
+                          relation_map: dict[str, Any] | None = None,
+                          run_facts: dict[str, Any] | None = None):
         """Patch the SDK-owned keys of the `index_meta` document.
 
         Mid-run progress no longer comes through here — it rides the run
@@ -3766,7 +3786,15 @@ class BaseIndexerToolkit(VectorStoreWrapperBase):
                     `{key: marker}`; None leaves the stored value alone.
             relation_map: Links between the documents of a successful run, as the toolkit
                     built them; None leaves the stored value alone.
+            run_facts: Other facts of a successful run, `{key: value}`, stored like the
+                    relation map. Only the keys of `RUN_FACT_META_KEYS` are kept.
         """
+        accepted_facts = {}
+        for name, value in (run_facts or {}).items():
+            if name in RUN_FACT_META_KEYS and value is not None:
+                accepted_facts[name] = value
+            elif name not in RUN_FACT_META_KEYS:
+                logger.warning("A run fact with an unknown key was dropped")
         self._ensure_vectorstore_initialized()
         index_meta_raw = super().get_index_meta(index_name)
         from ..runtime.langchain.interfaces.llm_processor import add_documents
@@ -3819,6 +3847,9 @@ class BaseIndexerToolkit(VectorStoreWrapperBase):
             if relation_map is not None:
                 # Same reason: the history entry holds the one copy, and it can be large.
                 metadata["relation_map"] = None
+            for name in accepted_facts:
+                # The history entry holds the one copy, as for the relation map.
+                metadata[name] = None
             # Only a sample of each name list is persisted: this blob is copied into
             # every history entry and re-shipped by every indexes-list read. The counts
             # beside it stay exact.
@@ -3882,7 +3913,7 @@ class BaseIndexerToolkit(VectorStoreWrapperBase):
                 # The dispatch reset of the platform drops the row keys but keeps the
                 # history, so the successful run's entry is where the facts survive.
                 recorded = {"last_run_scope": last_run_scope, "unindexed_items": unindexed_items,
-                            "relation_map": relation_map}
+                            "relation_map": relation_map, **accepted_facts}
                 recorded = {name: value for name, value in recorded.items() if value is not None}
                 entry.update(recorded)
                 if history and isinstance(history, list):

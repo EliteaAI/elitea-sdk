@@ -94,6 +94,11 @@ class SitePagesResult:
     # URLs of the read pages whose links were not all followed, checked or read: a stored link of such a
     # page may still be live, so a run must not take it as removed
     partial_pages: set = field(default_factory=set)
+    # link URL -> drive item id of each document link the walk resolved; empty when the walk ended early
+    link_items: Dict[str, str] = field(default_factory=dict)
+    # Every page of the page list, read or not, with `linked_from` filled: a source profile has to tell a
+    # page the site lacks from a page the walk did not read. Empty when the walk ended early.
+    listed_pages: List[SitePage] = field(default_factory=list)
 
     def note(self, message: str) -> None:
         self.warnings.append(message)
@@ -141,6 +146,17 @@ def https_parts(url: str):
     if parts.scheme != "https" or not parts.hostname or "@" in parts.netloc or port not in (None, 443):
         return None
     return parts
+
+
+def link_url(page_url: str, href: str) -> str:
+    """The absolute URL of a link on a page, with no fragment; "" for a blank or unreadable href.
+
+    The walk and a source profile both turn a written href into a URL, so one function keeps them equal.
+    """
+    try:
+        return urljoin(page_url, href.strip()).split("#", 1)[0] if href.strip() else ""
+    except ValueError:
+        return ""
 
 
 def tenant_hosts_of(host: str) -> set:
@@ -338,10 +354,7 @@ class _Walk:
         """
         links: Dict[str, str] = {}
         for href, text in hrefs:
-            try:
-                url = urljoin(page.url, href.strip()).split("#", 1)[0] if href.strip() else ""
-            except ValueError:
-                url = ""
+            url = link_url(page.url, href)
             if url and https_parts(url) is not None and url != page.url:
                 links[url] = links.get(url) or text
         ordered = list(links)
@@ -404,6 +417,8 @@ class _Walk:
     # -- the end of the walk -------------------------------------------------- #
     def finish(self) -> None:
         read = {page.url for page in self.result.pages}
+        self.result.link_items = dict(self.resolved)
+        self.result.listed_pages = [self.listed[key] for key in sorted(self.listed)]
         for source, target in self.page_links:
             self.listed[target].linked_from[source] = None
             if self.listed[target].url not in read and (self.settings.starts_at_page or target in self.scope):

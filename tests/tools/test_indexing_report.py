@@ -205,6 +205,37 @@ class TestSourceNotes:
         assert category(report, ReportKind.INDEXED)["count"] == 3
         assert report["totals"]["total"] == 3
 
+    def test_profile_notes_are_indexed_groups_that_never_count_as_skipped(self):
+        stats = build_stats(
+            profile_areas={"Finance", "Sécurité"},
+            profile_sub_areas={"Finance / Travel", "Sécurité / Accès"},
+            profile_documents={"a.pdf", "b.pdf", "c.pdf"},
+            profile_unassigned={"loose.pdf"},
+        )
+
+        report = make_report(stats, indexed_count=4)
+
+        expected = {
+            "profile_areas": ("Areas found", 2),
+            "profile_sub_areas": ("Sub-areas found", 2),
+            "profile_documents": ("Documents with an area", 3),
+            "profile_unassigned": ("Unassigned documents", 1),
+        }
+        for reason, (label, count) in expected.items():
+            entry = group(report, ReportKind.INDEXED, reason)
+            assert (entry["label"], entry["count"], entry["counted"]) == (label, count, False)
+        assert group(report, ReportKind.INDEXED, "profile_areas")["items"] == ["Finance", "Sécurité"]
+        assert category(report, ReportKind.INDEXED)["count"] == 4
+        assert report["totals"]["total"] == 4
+        assert report["totals"].get("skipped", 0) == 0
+        assert build_stats(profile_unassigned={"loose.pdf"}).total_skipped == 0
+
+    def test_empty_profile_sets_show_no_profile_group(self):
+        report = make_report(build_stats(site_pages_read={"Home.aspx"}))
+
+        reasons = [entry["reason"] for entry in category(report, ReportKind.INDEXED)["groups"]]
+        assert not [reason for reason in reasons if reason.startswith("profile_")]
+
     def test_empty_related_link_stats_give_the_report_of_a_run_without_them(self):
         report = make_report(build_stats(site_pages_read={"Home.aspx"}))
 
