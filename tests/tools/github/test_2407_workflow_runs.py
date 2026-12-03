@@ -84,3 +84,26 @@ def test_tool_is_registered_and_read_only_group():
     tools = {t["name"]: t for t in _client(FakeRepo()).get_available_tools()}
     assert "get_workflow_runs" in tools
     assert tools["get_workflow_runs"]["args_schema"].model_json_schema()["properties"]["limit"]["maximum"] == 100
+
+
+def test_no_repository_configured_or_passed_gives_the_shared_message():  # #7867
+    from elitea_sdk.tools.github.github_client import NO_REPOSITORY_MESSAGE
+    client = GitHubClient.model_construct(
+        github_repository=None, active_branch="main", github_base_branch="main",
+        github_api=SimpleNamespace(get_repo=lambda name: FakeRepo()), elitea=None,
+    )
+    import pytest
+    from langchain_core.tools import ToolException
+    with pytest.raises(ToolException) as error:
+        client.get_workflow_runs()
+    assert str(error.value) == NO_REPOSITORY_MESSAGE
+
+
+def test_a_passed_repository_is_used_when_none_is_configured():  # #7867
+    repo = FakeRepo()
+    client = GitHubClient.model_construct(
+        github_repository=None, active_branch="main", github_base_branch="main",
+        github_api=SimpleNamespace(get_repo=lambda name: repo), elitea=None,
+    )
+    out = client.get_workflow_runs(repo_name="o/other", limit=1)
+    assert out["count"] == 1
