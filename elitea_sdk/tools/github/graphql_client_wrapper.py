@@ -107,7 +107,7 @@ class GraphQLClientWrapper(BaseModel):
             else:
                 return {'error': False, 'data': response_data.get('data', {})}
         except Exception as e:
-            return {'error': True, 'details': str(e)}
+            raise ToolException(f"GitHub GraphQL request failed: {str(e)}") from e
     
     def get_project(self, owner: str, repo_name: str, project_title: str) -> Dict[str, Any]:
         """Retrieves project details from a GitHub repository using GraphQL.
@@ -424,8 +424,10 @@ class GraphQLClientWrapper(BaseModel):
             result = self._run_graphql_query(query, variables=query_variables)
             if result['error']:
                 return f"Error occurred: {result['details']}"
+        except ToolException:
+            raise
         except Exception as e:
-            return f"Update Title and Body Issue mutation failed. Error: {str(e)}"
+            raise ToolException(f"Update Title and Body Issue mutation failed. Error: {str(e)}") from e
 
         return result
     
@@ -539,6 +541,9 @@ class GraphQLClientWrapper(BaseModel):
                 
                 if result:
                     updated_fields.append(field.get("field_title"))
+            except ToolException as e:
+                failed_fields.append(field.get("field_title"))
+                return f"Error occurred: {e}"
             except Exception:
                 failed_fields.append(field.get("field_title"))
                 continue
@@ -597,8 +602,10 @@ class GraphQLClientWrapper(BaseModel):
                 items_count=items_count
             )
             
+        except ToolException:
+            raise
         except Exception as e:
-            return f"An error occurred while listing project issues: {str(e)}"
+            raise ToolException(f"An error occurred while listing project issues: {str(e)}") from e
     
     def _list_project_issues_internal(self, owner: str, repo_name: str, project_number: int, items_count: int = 100) -> Union[Dict[str, Any], str]:
         all_items = []
@@ -644,16 +651,19 @@ class GraphQLClientWrapper(BaseModel):
             if fetch_count <= 0:
                 break # Reached the desired items_count
 
-            page_result = self._run_graphql_query(
-                query=GraphQLTemplates.QUERY_LIST_PROJECT_ISSUES_PAGINATED.value.template, # Use a paginated query
-                variables={
-                    "owner": owner,
-                    "repo_name": repo_name,
-                    "project_number": project_number,
-                    "items_count": fetch_count,
-                    "after_cursor": after_cursor
-                }
-            )
+            try:
+                page_result = self._run_graphql_query(
+                    query=GraphQLTemplates.QUERY_LIST_PROJECT_ISSUES_PAGINATED.value.template,
+                    variables={
+                        "owner": owner,
+                        "repo_name": repo_name,
+                        "project_number": project_number,
+                        "items_count": fetch_count,
+                        "after_cursor": after_cursor
+                    }
+                )
+            except ToolException as e:
+                page_result = {'error': True, 'details': str(e)}
 
             if page_result['error']:
                 # If an error occurs during pagination, return what we have so far with an error message
@@ -737,8 +747,10 @@ class GraphQLClientWrapper(BaseModel):
         except ValueError as e:
             # Re-raise ValueError for the invalid parameter tests to catch
             raise e
+        except ToolException:
+            raise
         except Exception as e:
-            return f"An error occurred while searching project issues: {str(e)}"
+            raise ToolException(f"An error occurred while searching project issues: {str(e)}") from e
     
     # Rename the duplicate method to an internal implementation method
     def _search_project_issues_internal(self, owner: str, repo_name: str, project_number: int, 
@@ -794,7 +806,7 @@ class GraphQLClientWrapper(BaseModel):
         try:
             owner_name, repo_name = self._parse_repo(board_repo)
         except Exception as e:
-            return f"Invalid repository format: {str(e)}"
+            raise ToolException(f"Invalid repository format: {str(e)}") from e
         
         try:
             return self._get_project_views_internal(
@@ -805,8 +817,10 @@ class GraphQLClientWrapper(BaseModel):
                 after=after
             )
             
+        except ToolException:
+            raise
         except Exception as e:
-            return f"Failed to list project views: {str(e)}"
+            raise ToolException(f"Failed to list project views: {str(e)}") from e
     
     def get_project_items_by_view(self, board_repo: str, project_number: int, view_number: int,
                                   first: int = 100, after: Optional[str] = None,
@@ -828,7 +842,7 @@ class GraphQLClientWrapper(BaseModel):
         try:
             owner_name, repo_name = self._parse_repo(board_repo)
         except ValueError as e:
-            return f"Invalid repository format: {str(e)}"
+            raise ToolException(f"Invalid repository format: {str(e)}") from e
             
         try:
             # Get project ID first
@@ -906,8 +920,10 @@ class GraphQLClientWrapper(BaseModel):
                 
             return formatted_result
             
+        except ToolException:
+            raise
         except Exception as e:
-            return f"Failed to get project items by view: {str(e)}"
+            raise ToolException(f"Failed to get project items by view: {str(e)}") from e
     
     def _get_project_items_by_view_internal(self, view_id: str, items_count: int = 100, 
                                 after_cursor: Optional[str] = None,
@@ -977,10 +993,15 @@ class GraphQLClientWrapper(BaseModel):
                 "view_number": view_number
             }
             
-            result = self._run_graphql_query(
-                query=GraphQLTemplates.QUERY_PROJECT_ITEMS_BY_VIEW.value.template,
-                variables=variables
-            )
+            try:
+                result = self._run_graphql_query(
+                    query=GraphQLTemplates.QUERY_PROJECT_ITEMS_BY_VIEW.value.template,
+                    variables=variables
+                )
+            except ToolException as e:
+                if not all_items:
+                    raise
+                result = {'error': True, 'details': str(e)}
             
             if result['error']:
                 graphql_errors = result.get('details', [])

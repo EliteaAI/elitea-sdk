@@ -20,10 +20,12 @@ from ..tool_outcome import (
     ToolOutcome,
     ToolResultStatus,
     classify_tool_error,
+    credential_rejected,
     outcome_sink,
     record_outcome,
     retriable_for,
     run_failure_message,
+    toolkit_identity,
 )
 from ..utils.mcp_oauth import McpAuthorizationRequired
 from typing import Any, Optional, Union
@@ -727,6 +729,8 @@ alita_state = elitea_state.copy()
                 retriable=retriable_for(error_class),
                 exception_type=type(e).__name__,
                 retry_after=getattr(e, 'retry_after', None),
+                credential_rejected=credential_rejected(e),
+                **toolkit_identity(self.tool),
             ))
             logger.error("FunctionTool %s failed", self.tool.name, exc_info=True)
             return {"messages": [

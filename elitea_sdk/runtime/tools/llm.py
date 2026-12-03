@@ -61,10 +61,12 @@ from ..tool_outcome import (
     RUN_FAILURE_NOTICE_KEY,
     ToolOutcome,
     ToolResultStatus,
+    credential_rejected,
     note_run_error,
     outcome_sink,
     record_outcome,
     resolve_run_error,
+    toolkit_identity,
 )
 from ..toolkits.security import normalize_tool_name, qualified_tool_identity
 from ...tools.utils.serialization import serialize_tool_result
@@ -4694,8 +4696,9 @@ class LLMNode(BaseTool):
                         if not any(o.status is ToolResultStatus.ERROR for o in recorded):
                             # A retry that worked: the error held for the run no longer counts
                             resolve_run_error(
-                                tool_name,
+                                getattr(tool_to_execute, 'name', None) or tool_name,
                                 (getattr(tool_to_execute, 'metadata', None) or {}).get('toolkit_type'),
+                                toolkit_identity(tool_to_execute)['toolkit_id'],
                             )
                         new_messages.append(_stamp_error_status(tool_message, recorded))
 
@@ -4759,9 +4762,11 @@ class LLMNode(BaseTool):
                         record_outcome(ToolOutcome(
                             status=ToolResultStatus.ERROR,
                             message=f"Error executing {tool_name}: {e}",
-                            tool_name=tool_name,
+                            tool_name=getattr(tool_to_execute, 'name', None) or tool_name,
                             toolkit_type=(getattr(tool_to_execute, 'metadata', None) or {}).get('toolkit_type'),
                             exception_type=type(e).__name__,
+                            credential_rejected=credential_rejected(e),
+                            **toolkit_identity(tool_to_execute),
                         ))
                         new_messages.append(tool_message)
                 else:

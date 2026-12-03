@@ -2,6 +2,9 @@
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import pytest
+from langchain_core.tools import ToolException
+
 from elitea_sdk.tools.github.github_client import GitHubClient
 
 
@@ -69,8 +72,8 @@ def test_workflow_by_file_name_or_numeric_id():
 
 
 def test_unknown_workflow_is_a_readable_error():
-    out = _client(FakeRepo()).get_workflow_runs(workflow_id="nope.yml")
-    assert out["error"] is True and "nope.yml" in out["message"]
+    with pytest.raises(ToolException, match="Workflow with ID or filename 'nope.yml' not found in repository o/r"):
+        _client(FakeRepo()).get_workflow_runs(workflow_id="nope.yml")
 
 
 def test_limit_is_clamped():
@@ -89,9 +92,10 @@ def test_no_repository_configured_or_passed_gives_the_shared_message():  # #7867
         github_repository=None, active_branch="main", github_base_branch="main",
         github_api=SimpleNamespace(get_repo=lambda name: FakeRepo()), elitea=None,
     )
-    out = client.get_workflow_runs()
-    assert out == {"error": True, "message": NO_REPOSITORY_MESSAGE}
-    assert "NoneType" not in out["message"]
+    with pytest.raises(ToolException) as raised:
+        client.get_workflow_runs()
+    assert str(raised.value) == NO_REPOSITORY_MESSAGE
+    assert "NoneType" not in str(raised.value)
 
 
 def test_a_passed_repository_is_used_when_none_is_configured():  # #7867
