@@ -86,7 +86,10 @@ nodes:
           1. Content field must be present
           2. Image descriptions should be contextual (e.g., describing laptop, workspace, desk)
           3. Images should NOT be raw attachment URLs - they should be processed descriptions
-          4. Content should match the pattern: ![image.png](descriptive text about the image)
+          4. The processed image must have an image label followed by its descriptive text,
+             for example: **Image: image.png** followed by a description.
+
+          Set test_passed to true if and only if all eight checks below are true.
 
           Return JSON test_results:
           {{
