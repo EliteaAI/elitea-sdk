@@ -72,6 +72,23 @@ def _strip_image_size_suffix(url: str) -> str:
     return _IMAGE_SIZE_SUFFIX_RE.sub("", url.strip()) if url else url
 
 
+def _image_file_name(url: str, default: str = "image.png") -> str:
+    """File name of an image URL, for picking the parser: the alt text is only a label (#7850).
+
+    The last path segment, without the ADO size suffix, query or fragment; `default` when it has
+    no image extension, so the parser never gets an empty or misleading name.
+    """
+    path = _strip_image_size_suffix(url or "").split("?", 1)[0].split("#", 1)[0]
+    name = unquote(path.rstrip("/").rsplit("/", 1)[-1])
+    return name if name.lower().endswith(_IMAGE_EXTENSIONS) else default
+
+
+def _image_description_markdown(alt: str, url: str, description: str) -> str:
+    """The block that replaces a whole `![alt](url)` node: a label line, then the description (#7850)."""
+    label = alt.strip() or _image_file_name(url, default="") or "image"
+    return f"**Image: {label}**\n\n{description}"
+
+
 _MAX_FAILURE_REASON_CHARS = 300
 
 
@@ -690,7 +707,7 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
                 try:
                     description = self.process_attachment(
                         attachment_url=source_url,
-                        attachment_name=image_name,
+                        attachment_name=_image_file_name(source_url),
                         image_description_prompt=image_description_prompt,
                         repos_wrapper=repos_wrapper,
                         wiki_identified=wiki_identified,
@@ -713,7 +730,7 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
                     file_content = response.content
                     description = parse_file_content(
                         file_content=file_content,
-                        file_name="image.png",
+                        file_name=_image_file_name(source_url),
                         llm=self.llm,
                         prompt=image_description_prompt,
                         image_cache=self._image_cache,
@@ -761,8 +778,8 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
                     reasons.append(error)
                 continue
             attempted += 1
-            new_image_markdown = f"![{image_name}]({description})"
-            page_content = page_content.replace(f"![{image_name}]({image_url})", new_image_markdown)
+            page_content = page_content.replace(
+                f"![{image_name}]({image_url})", _image_description_markdown(image_name, image_url, description))
         if reasons and report_failures:
             page_content += f"\n\n{_image_failure_note(len(reasons), attempted, reasons)}"
         return page_content

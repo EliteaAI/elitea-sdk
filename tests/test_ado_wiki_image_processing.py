@@ -93,7 +93,7 @@ class TestProcessImagesAttachmentClassification:
 
         result = AzureDevOpsApiWrapper._process_images(stub, content, "wiki-1")
 
-        assert result == "![screen.png](A screenshot of the login page)"
+        assert result == "**Image: screen.png**\n\nA screenshot of the login page"
         stub.process_attachment.assert_called_once()
 
     def test_tool_exception_raise_is_not_spliced_into_markdown(self):
@@ -122,7 +122,7 @@ class TestProcessImagesAttachmentClassification:
 
         result = AzureDevOpsApiWrapper._process_images(stub, content, "wiki-1")
 
-        assert "![screen.png](Login screenshot)" in result
+        assert "**Image: screen.png**\n\nLogin screenshot" in result
         # PDF markdown is untouched.
         assert "![invoice.pdf](/.attachments/def.pdf)" in result
         # Only ONE call to process_attachment (for the image, not the PDF).
@@ -212,7 +212,7 @@ class TestCodeWikiImages:
     def test_code_wiki_on_main_describes_attachments(self):
         result, repos, _ = self._run(
             _wiki("codeWiki", ["main"], "/"), "Intro\n![image.png](/.attachments/image-1.png)\n")
-        assert result == "Intro\n![image.png](A diagram)\n"
+        assert result == "Intro\n**Image: image.png**\n\nA diagram\n"
         repos.download_file.assert_called_once_with(path=".attachments/image-1.png")
 
     @pytest.mark.parametrize("mapped_path", ["/docs", "docs/", "/docs/"])
@@ -228,7 +228,7 @@ class TestCodeWikiImages:
     def test_size_suffix_is_described_and_removed(self, suffix):
         content = f"![image.png](/.attachments/image-1.png{suffix})"
         result, repos, _ = self._run(_wiki("codeWiki", ["main"], "/"), content)
-        assert result == "![image.png](A diagram)"
+        assert result == "**Image: image.png**\n\nA diagram"
         repos.download_file.assert_called_once_with(path=".attachments/image-1.png")
 
 
@@ -252,7 +252,7 @@ class TestImageFailureNote:
 
         result = AzureDevOpsApiWrapper._process_images(stub, content, "wiki-1")
 
-        assert result == "![a](Described)\n![b](/.attachments/b.png)\n\n[1 of 2 images not described: LLM error: 429]"
+        assert result == "**Image: a**\n\nDescribed\n![b](/.attachments/b.png)\n\n[1 of 2 images not described: LLM error: 429]"
 
     def test_non_image_attachments_are_not_counted(self):
         stub = _make_stub_wrapper(process_attachment_return="unused")
@@ -306,3 +306,62 @@ class TestIncludeAttachmentsPath:
 ])
 def test_strip_image_size_suffix(url, clean):
     assert _strip_image_size_suffix(url) == clean
+
+
+# --- #7850: the parser's file name comes from the attachment URL, not the alt text -------------------------
+
+from elitea_sdk.tools.ado.wiki.ado_wrapper import _image_file_name  # noqa: E402
+
+PNG_URL = "/.attachments/2025-10-02_15h05_19-a7080810-3dbf-4518-81c2-1b428bbafe7f.png"
+
+
+@pytest.mark.parametrize("url, name", [
+    (PNG_URL, "2025-10-02_15h05_19-a7080810-3dbf-4518-81c2-1b428bbafe7f.png"),
+    ("/.attachments/a.PNG =250x", "a.PNG"),
+    ("/.attachments/a.jpg =x300", "a.jpg"),
+    ("/.attachments/a%20b.gif =250x300", "a b.gif"),
+    ("https://host/img/x.webp?raw=true#top", "x.webp"),
+    ("https://host/render?id=5", "image.png"),
+    ("", "image.png"),
+])
+def test_image_file_name_from_url(url, name):  # AC-1, AC-3, AC-4
+    assert _image_file_name(url) == name
+
+
+class TestAltTextDoesNotPickTheParser:
+
+    def _run(self, content, wiki_type="codeWiki", branch="main"):
+        wrapper = _real_wrapper(_wiki(wiki_type, [branch], "/"))
+        repos = MagicMock()
+        repos.download_file.return_value = b"\x89PNG\r\n"
+        with patch.object(wiki_module, "ReposApiWrapper", return_value=repos), \
+                patch.object(wiki_module, "parse_file_content", return_value="A screenshot") as parse:
+            result = wrapper._process_images(content, wiki_identified="w")
+        return result, parse
+
+    @pytest.mark.parametrize("wiki_type, branch", [("codeWiki", "main"), ("projectWiki", "wikiMaster")])  # AC-6
+    def test_all_alt_text_variants_are_described_as_the_same_png(self, wiki_type, branch):  # AC-2, AC-7
+        content = "\n".join(f"![{alt}]({PNG_URL})" for alt in ("2025-10-02_15h05_19.png", "diagram", "notes.txt", ""))
+        result, parse = self._run(content, wiki_type, branch)
+
+        names = [call.kwargs["file_name"] for call in parse.call_args_list]
+        assert names == ["2025-10-02_15h05_19-a7080810-3dbf-4518-81c2-1b428bbafe7f.png"] * 4
+        assert "images not described" not in result
+        assert PNG_URL not in result and result.count("A screenshot") == 4
+
+    def test_description_replaces_the_whole_image_node(self):  # AC-5
+        result, _ = self._run(f"Before\n![notes.txt]({PNG_URL} =250x)\nAfter")
+        assert result == "Before\n**Image: notes.txt**\n\nA screenshot\nAfter"
+        assert "](" not in result
+
+    def test_empty_alt_text_is_labelled_with_the_file_name(self):  # AC-4
+        result, _ = self._run(f"![]({PNG_URL})")
+        assert result.startswith("**Image: 2025-10-02_15h05_19-a7080810-3dbf-4518-81c2-1b428bbafe7f.png**")
+
+    def test_external_image_uses_the_url_name(self):
+        wrapper = _real_wrapper(_wiki("codeWiki", ["main"], "/"))
+        response = MagicMock(content=b"GIF89a")
+        with patch.object(wiki_module.requests, "get", return_value=response), \
+                patch.object(wiki_module, "parse_file_content", return_value="A gif") as parse:
+            wrapper._process_images("![notes.txt](https://host/a/anim.gif)", wiki_identified="w")
+        assert parse.call_args.kwargs["file_name"] == "anim.gif"

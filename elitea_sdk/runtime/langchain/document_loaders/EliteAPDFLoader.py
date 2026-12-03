@@ -98,6 +98,33 @@ def _join_short_parts(pages: list[list[_Part]]) -> None:
             last.tail, first.absorbed = first, True
 
 
+def page_links(page) -> list[tuple['fitz.Rect', str, str]]:
+    """The hyperlinks of a page as (area, URI, text); the text is empty when no word lies in the area.
+
+    The area is the one the PDF stores. The words are matched in the area widened by one point:
+    a word inside it, or one that crosses it on the same line.
+    """
+    words = page.get_text("words")  # Words with their coordinates
+    found = []
+    for link in page.get_links():
+        if "uri" not in link:  # Other link kinds point inside the document
+            continue
+        area = link["from"]
+        # Widen the area slightly to account for inaccuracies
+        wide = fitz.Rect(area.x0 - 1, area.y0 - 1, area.x1 + 1, area.y1 + 1)
+        link_text = []
+        for word in words:
+            word_rect = fitz.Rect(word[:4])
+            if wide.contains(word_rect):
+                link_text.append(word[4])
+            elif wide.intersects(word_rect):
+                # A word that crosses the area counts only on the same line as the link
+                if abs(wide.y0 - word_rect.y0) < 2 and abs(wide.y1 - word_rect.y1) < 2:
+                    link_text.append(word[4])
+        found.append((area, link["uri"], " ".join(link_text)))
+    return found
+
+
 class EliteAPDFLoader:
 
     @classmethod
@@ -179,50 +206,20 @@ class EliteAPDFLoader:
     def read_pdf_page(self, report, page, index):
         # Extract text in block format (to more accurately match hyperlinks to text)
         text_blocks = page.get_text("blocks")  # Returns a list of text blocks
-        words = page.get_text("words")  # Returns words with their coordinates
-
-        # Extract hyperlinks
-        links = page.get_links()
+        links = page_links(page)
 
         # Create a list to store the modified text
         modified_text = []
 
         for block in text_blocks:
-            block_rect = fitz.Rect(block[:4])  # Coordinates of the text block
             block_text = block[4]  # The actual text of the block
 
-            # Check if there are hyperlinks intersecting with this text block
-            for link in links:
-                if "uri" in link:  # Ensure this is a hyperlink
-                    link_rect = link["from"]  # Coordinates of the hyperlink area
-                    link_uri = link["uri"]  # The URL of the hyperlink
+            for _, link_uri, link_text in links:
+                full_text = link_text or "No text"
+                hyperlink = f"[{full_text}]({link_uri})"
 
-                    # Expand the hyperlink area slightly to account for inaccuracies
-                    link_rect = fitz.Rect(
-                        link_rect.x0 - 1, link_rect.y0 - 1, link_rect.x1 + 1, link_rect.y1 + 1
-                    )
-
-                    # Find words that are inside the hyperlink area
-                    link_text = []
-                    for word in words:
-                        word_rect = fitz.Rect(word[:4])  # Coordinates of the word
-                        word_text = word[4]
-
-                        # Check if the word rectangle is fully inside the hyperlink rectangle
-                        if link_rect.contains(word_rect):
-                            link_text.append(word_text)
-                        # If the word partially intersects, check vertical alignment
-                        elif link_rect.intersects(word_rect):
-                            # Condition: The word must be on the same line as the hyperlink
-                            if abs(link_rect.y0 - word_rect.y0) < 2 and abs(link_rect.y1 - word_rect.y1) < 2:
-                                link_text.append(word_text)
-
-                    # Format the hyperlink in Markdown
-                    full_text = " ".join(link_text) if link_text else "No text"
-                    hyperlink = f"[{full_text}]({link_uri})"
-
-                    # Replace the hyperlink text in the block with the formatted hyperlink
-                    block_text = block_text.replace(full_text, hyperlink)
+                # Replace the hyperlink text in the block with the formatted hyperlink
+                block_text = block_text.replace(full_text, hyperlink)
 
             # Add the processed text block to the result
             modified_text.append(block_text)

@@ -134,6 +134,30 @@ class TestIndexDataRecordsRunFacts:
         assert calls[-1]["unindexed_items"] is None
         assert calls[-1]["last_run_scope"] is None
 
+    def test_a_toolkit_that_builds_no_relation_map_hands_over_none(self, monkeypatch):
+        _, _, final = self.run(monkeypatch, save_with(count=2, docs_count=2, failed_docs=0))
+
+        assert final["relation_map"] is None
+
+    def test_a_completed_run_hands_over_the_map_its_toolkit_built(self, monkeypatch):
+        recorded = {"v": 1, "edges": {"a": ["b"]}, "pdf_links": {}}
+        monkeypatch.setattr(ListingToolkit, "_relation_map_to_record", lambda self: recorded)
+
+        _, outcome, final = self.run(monkeypatch, save_with(count=2, docs_count=2, failed_docs=0))
+
+        assert outcome["status"] == IndexingStatus.OK.value
+        assert final["relation_map"] == recorded
+
+    def test_a_failed_run_hands_over_no_map(self, monkeypatch):
+        monkeypatch.setattr(ListingToolkit, "_relation_map_to_record",
+                            lambda self: {"v": 1, "edges": {}, "pdf_links": {}})
+        failing_save = save_with(failed_keys=("d1", "d2"), count=0, docs_count=0, failed_docs=2)
+
+        _, outcome, final = self.run(monkeypatch, failing_save)
+
+        assert outcome["status"] == IndexingStatus.ERROR.value
+        assert final["relation_map"] is None
+
 
 def test_a_toolkit_with_its_own_index_scope_helper_still_gets_the_base_scope_hook():
     from elitea_sdk.tools.confluence.api_wrapper import ConfluenceAPIWrapper
@@ -298,6 +322,47 @@ class TestScopeSurvivesTheDispatchReset:
         history = json.loads(toolkit.store["meta"]["metadata"]["history"])
 
         assert [entry.get("unindexed_items") for entry in history if entry.get("unindexed_items")] == [{"b": "2"}]
+
+    def finish_with_map(self, toolkit, relation_map, state="completed"):
+        toolkit.index_meta_update("x", state, 3, relation_map=relation_map)
+
+    def test_the_relation_map_is_stored_once_in_the_history_and_not_in_the_row(self, toolkit):
+        recorded = {"v": 1, "edges": {"a": ["b"]}, "pdf_links": {}}
+        self.start_run(toolkit, "r1")
+        self.finish_with_map(toolkit, recorded)
+        metadata = toolkit.store["meta"]["metadata"]
+
+        assert metadata["relation_map"] is None
+        assert json.loads(metadata["history"])[-1]["relation_map"] == recorded
+        assert toolkit._stored_run_fact(metadata, "relation_map") == recorded
+
+    def test_only_the_newest_history_entry_keeps_the_relation_map(self, toolkit):
+        self.start_run(toolkit, "r1")
+        self.finish_with_map(toolkit, {"v": 1, "edges": {"a": ["b"]}, "pdf_links": {}})
+        self.reset(toolkit)
+        self.start_run(toolkit, "r2")
+        self.finish_with_map(toolkit, {"v": 1, "edges": {"c": ["d"]}, "pdf_links": {}})
+
+        history = json.loads(toolkit.store["meta"]["metadata"]["history"])
+
+        assert [entry["relation_map"]["edges"] for entry in history if entry.get("relation_map")] == [{"c": ["d"]}]
+
+    def test_a_failed_run_keeps_the_map_of_the_last_good_run(self, toolkit):
+        recorded = {"v": 1, "edges": {"a": ["b"]}, "pdf_links": {}}
+        self.start_run(toolkit, "r1")
+        self.finish_with_map(toolkit, recorded)
+        self.reset(toolkit)
+        self.start_run(toolkit, "r2")
+        self.finish_with_map(toolkit, None, state="failed")
+        self.reset(toolkit)
+
+        assert toolkit._stored_run_fact(toolkit.store["meta"]["metadata"], "relation_map") == recorded
+
+    def test_a_run_without_a_map_leaves_no_relation_key_in_its_entry(self, toolkit):
+        self.start_run(toolkit, "r1")
+        self.finish_with_map(toolkit, None)
+
+        assert "relation_map" not in json.loads(toolkit.store["meta"]["metadata"]["history"])[-1]
 
     def test_a_row_the_platform_created_for_a_first_run_counts_as_a_legacy_row(self, toolkit):
         created = {"state": "in_progress", "index_configuration": self.CONFIG, "created_on": 5.0}

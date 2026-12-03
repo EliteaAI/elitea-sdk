@@ -366,30 +366,70 @@ class TestOptionOn:
 
         assert toolkit._index_run.loader_attested is attested
 
-    def test_the_change_check_leaves_site_rows_out_and_reads_no_page(self, menu):
+    def test_the_change_check_lists_the_pages_with_one_request_and_leaves_linked_files_out(self, menu):
         backend = PagesBackend()
         toolkit = toolkit_for(backend)
+        configuration = {"include_site_pages": True}
+
+        listing = toolkit._list_source_items(configuration)
+
+        assert [(item.key, item.name, item.marker) for item in listing.items if item.key.startswith("p")] == [
+            ("p1", "Home.aspx", "2026-01-01"), ("p2", "Travel.aspx", "2026-01-01")]
+        assert listing.attest_blockers == [
+            "Files linked from site pages are included in the index and are not checked"]
+        assert listing.complete
+        assert listing.unchecked_note == "Files linked from site pages are not checked"
+        assert [kind for kind in ("site_page", "site_page_link", "onenote")
+                if toolkit._is_unchecked_row({"metadata": {"source_type": kind}}, configuration)
+                ] == ["site_page_link", "onenote"]
+        assert not toolkit._is_unchecked_row({"metadata": {}}, configuration)
+        # one list request; no page content, no navigation, no token
+        assert len(backend.page_requests) == 1 and backend.page_requests[0].endswith("/pages/microsoft.graph.sitePage")
+        assert backend.token_requests == 0
+        menu.assert_not_called()
+
+    @pytest.mark.parametrize("start", ["/sites/x/SitePages/Home.aspx", f"{HOME}"])
+    def test_an_index_that_starts_at_a_page_keeps_its_site_pages_unchecked_and_makes_no_request(self, start, menu):
+        backend = PagesBackend()
+        toolkit = toolkit_for(backend)
+        configuration = {"include_site_pages": True, "site_pages_start": start}
+
+        listing = toolkit._list_source_items(configuration)
+
+        assert "Site pages are included in the index and are not checked" in listing.attest_blockers
+        assert listing.unchecked_note == "Site pages are not checked"
+        assert all(toolkit._is_unchecked_row({"metadata": {"source_type": kind}}, configuration)
+                   for kind in ("site_page", "site_page_link", "onenote"))
+        assert backend.page_requests == [] and backend.token_requests == 0
+        menu.assert_not_called()
+
+    def test_the_change_check_of_a_rest_sign_in_keeps_its_site_pages_unchecked(self):
+        toolkit = toolkit_for(Backend([listed_file()]))
 
         listing = toolkit._list_source_items({"include_site_pages": True})
 
         assert "Site pages are included in the index and are not checked" in listing.attest_blockers
-        assert listing.complete and listing.unchecked_note == "Site pages are not checked"
-        assert "Site pages" in listing.unchecked_reason
-        assert all(toolkit._is_unchecked_row({"metadata": {"source_type": kind}})
-                   for kind in ("site_page", "site_page_link", "onenote"))
-        assert not toolkit._is_unchecked_row({"metadata": {}})
-        assert backend.page_requests == [] and backend.token_requests == 0
-        menu.assert_not_called()
+        assert toolkit._is_unchecked_row({"metadata": {"source_type": "site_page"}}, {"include_site_pages": True})
 
     @pytest.mark.parametrize("settings, note, reason", [
         ({}, "OneNote pages are not checked",
          "OneNote pages are in the index but OneNote is now off, so the next complete full run can delete them."),
         ({"include_onenote": True}, "OneNote pages are not checked",
          "OneNote pages are not checked, so changes there are not reported."),
-        ({"include_site_pages": True}, "Site pages are not checked",
+        ({"include_site_pages": True}, "Files linked from site pages are not checked",
+         "Files linked from site pages are not checked, so changes there are not reported. A changed page or "
+         "file may hold changed links. OneNote pages left in the index can be deleted by the next complete "
+         "full run."),
+        ({"include_site_pages": True, "include_onenote": True},
+         "OneNote pages and files linked from site pages are not checked",
+         "OneNote pages and files linked from site pages are not checked, so changes there are not reported. "
+         "A changed page or file may hold changed links."),
+        ({"include_site_pages": True, "site_pages_start": "/sites/x/SitePages/Home.aspx"},
+         "Site pages are not checked",
          "Site pages are not checked, so changes there are not reported. OneNote pages left in the index "
          "can be deleted by the next complete full run."),
-        ({"include_site_pages": True, "include_onenote": True}, "OneNote pages and site pages are not checked",
+        ({"include_site_pages": True, "site_pages_start": "/sites/x/SitePages/Home.aspx", "include_onenote": True},
+         "OneNote pages and site pages are not checked",
          "OneNote pages and site pages are not checked, so changes there are not reported."),
     ])
     def test_the_change_check_names_the_sources_it_leaves_out(self, settings, note, reason):
@@ -589,7 +629,8 @@ class TestIndexRun:
 
     @pytest.mark.parametrize("settings, ending", [
         ({"include_site_pages": True},
-         "Site pages are not checked, so changes there are not reported."),
+         "Files linked from site pages are not checked, so changes there are not reported. "
+         "A changed page or file may hold changed links."),
         ({"include_site_pages": False, "include_onenote": True},
          "OneNote pages and site pages are not checked, so changes there are not reported. Site pages are left "
          "in the index although Include site pages is off."),
@@ -615,7 +656,7 @@ class TestIndexRun:
 
         assert report["counts"]["removed"] == 0 and report["items"]["removed"] == []
         assert report["status"] == "up_to_date"
-        assert "Site pages are not checked, and so are the library files" in report["warnings"]
+        assert "Files linked from site pages are not checked, and so are the library files" in report["warnings"]
         assert "This index lists no library file (its file limit is 0)" in report["reason"]
 
     @pytest.mark.parametrize("configuration, expected", [

@@ -633,3 +633,44 @@ def test_describe_entity_for_create_lists_create_only_columns(http):
     updatable = tools()["describe_entity"]
     http.api_responses = [responses[0], responses[1], responses[3], responses[4]]
     assert "epam_parentid" not in {c["name"] for c in updatable.run({"entity_set": "epam_engagements"})["columns"]}
+
+
+def test_activate_record_only_sets_statecode_on_existing_record(http):
+    # Mirror of deactivate: only statecode=0 so Dataverse picks the default active status reason.
+    http.api_responses = [FakeResponse(200, {"statecode": 0, "statuscode": 1})]
+    result = tools()["activate_record"].run({"entity_set": "epam_contributors", "record_id": "{%s}" % RECORD_ID})
+    call = http.api_calls[0]
+    assert call["method"] == "PATCH"
+    assert call["url"] == f"{ORG}/api/data/v9.2/epam_contributors({RECORD_ID})"
+    assert call["json"] == {"statecode": 0}
+    assert call["headers"]["If-Match"] == "*"
+    assert result == {"message": f"Activated epam_contributors({RECORD_ID})"}
+
+
+@pytest.mark.parametrize("status, message", [(412, "never create"), (403, "no permission")])
+def test_activate_record_reports_dataverse_errors(http, status, message):
+    http.api_responses = [FakeResponse(status, {"error": {"message": "x"}})]
+    with pytest.raises(ToolException, match=message):
+        tools()["activate_record"].run({"entity_set": "epam_contributors", "record_id": RECORD_ID})
+
+
+def test_activate_record_without_login_asks_for_a_sign_in(http):
+    with pytest.raises(McpAuthorizationRequired):
+        tools(LOGGED_OUT)["activate_record"].run({"entity_set": "epam_contributors", "record_id": RECORD_ID})
+    assert http.api_calls == []
+
+
+@pytest.mark.parametrize("entity_set, record_id", [
+    ("epam_contributors", "not-a-guid"),
+    ("epam_contributors(1)", RECORD_ID),
+])
+def test_activate_record_rejects_bad_input_without_calling_dataverse(http, entity_set, record_id):
+    with pytest.raises(ToolException):
+        tools()["activate_record"].run({"entity_set": entity_set, "record_id": record_id})
+    assert http.api_calls == []
+
+
+def test_activate_record_is_a_write_tool():
+    kit = DataverseToolkit.toolkit_config_schema().model_json_schema()
+    groups = kit["properties"]["selected_tools"]["tool_groups"]
+    assert groups["activate_record"] == "write"
