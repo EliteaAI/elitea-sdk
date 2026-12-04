@@ -33,6 +33,7 @@ from ..middleware.base import Middleware, MiddlewareManager
 from ..middleware.builder import BuilderMiddleware, builder_action
 from ..models.agent_response import AgentResponse
 from ..tools.tool_binding import build_tool_binding_plan
+from ..utils.toolkit_identity import is_local_mcp
 
 logger = logging.getLogger(__name__)
 
@@ -420,7 +421,7 @@ class Assistant:
 
         # configure memory store if memory tool is defined (not needed for predict agents)
         if app_type != APP_TYPE_PREDICT:
-            memory_tool = next((tool for tool in data.get('tools', []) if tool['type'] == 'memory'), None)
+            memory_tool = next((tool for tool in data.get('tools', []) if tool['type'] == 'memory' and not is_local_mcp(tool.get('meta'))), None)
             self._configure_store(memory_tool)
         else:
             # For predict agents, initialize memory store to None since they don't use memory
