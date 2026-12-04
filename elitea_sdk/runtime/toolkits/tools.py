@@ -28,7 +28,7 @@ from ..tools.mcp_input_schema import build_mcp_args_schema
 from ..tools.sandbox import SandboxToolkit
 from ..tools.data_analysis import DataAnalysisToolkit
 # Import community tools
-from ...community import get_toolkits as community_toolkits, get_tools as community_tools
+from ...community import COMMUNITY_TOOLKIT_CLASSES, get_toolkits as community_toolkits, get_tools as community_tools
 from ...tools.memory import MemoryToolkit
 from ..utils.mcp_oauth import (
     canonical_resource,
@@ -46,7 +46,7 @@ from ..utils.mcp_oauth import (
 )
 from ...tools.utils import clean_string
 from ..utils.utils import safe_config_summary, mask_secret
-from ..utils.toolkit_identity import toolkit_names_match
+from ..utils.toolkit_identity import is_local_mcp, toolkit_names_match
 from elitea_sdk.tools import _inject_toolkit_id, _inject_display_metadata, _patch_tool_invoke
 
 # Human-readable display names for all internal tools.
@@ -635,13 +635,19 @@ def get_tools(tools_list: list, elitea_client=None, llm=None, memory_store: Base
 
     tools = []
     unhandled_tools = []  # Track tools not handled by main processing
+    local_mcp_tools = []
 
     for tool in deduplicated_tools:
+        local_mcp = is_local_mcp(tool.get('meta'))
         # A governed credential slot is only resolved for built-in, configuration-backed toolkits
         # (elitea_sdk.tools.get_tools). MCP, application, community and custom-module tools would
         # run with the slot unresolved, so refuse them before any branch below handles them.
-        if has_slots(tool.get('settings')) and TOOLKIT_TYPE_ALIASES.get(tool['type'], tool['type']) not in AVAILABLE_TOOLS:
+        if has_slots(tool.get('settings')) and (
+                local_mcp or TOOLKIT_TYPE_ALIASES.get(tool['type'], tool['type']) not in AVAILABLE_TOOLS):
             raise GovernedCredentialError("UNSUPPORTED_AUTH_MODE")
+        if local_mcp:
+            local_mcp_tools.append(dict(tool))
+            continue
         # Flag to track if this tool was processed by the main loop
         # Used to prevent double processing by fallback systems
         tool_handled = False
@@ -1351,7 +1357,10 @@ def get_tools(tools_list: list, elitea_client=None, llm=None, memory_store: Base
 
     # Add MCP tools registered via elitea-mcp CLI (static registry)
     # Note: Tools with type='mcp' are already handled in main loop above
-    mcp_loaded = _mcp_tools(unhandled_tools, elitea_client)
+    mcp_loaded = _mcp_tools(
+        local_mcp_tools + [tool for tool in unhandled_tools if _has_no_builtin_loader(tool)],
+        elitea_client,
+    )
     tools += mcp_loaded
     logger.debug(f"[RUNTIME_TOOLS] MCP tools loaded: {len(mcp_loaded)} tools")
 
@@ -1455,6 +1464,16 @@ def _sanitize_tool_names(tools: list) -> list:
         logger.info(f"Tool name sanitization complete. Mapped {len(name_mapping)} tool names.")
     
     return sanitized_tools
+
+
+def _has_no_builtin_loader(tool: dict) -> bool:
+    """Only a toolkit no built-in, community or provider (settings ``module``) loader claims may resolve to a
+    registered MCP server by name."""
+    tool_type = tool['type']
+    settings = tool.get('settings')
+    return (TOOLKIT_TYPE_ALIASES.get(tool_type, tool_type) not in AVAILABLE_TOOLS
+            and tool_type not in COMMUNITY_TOOLKIT_CLASSES
+            and not (isinstance(settings, dict) and settings.get('module')))
 
 
 def _mcp_tools(tools_list, elitea):
