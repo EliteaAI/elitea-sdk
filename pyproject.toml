@@ -138,7 +138,7 @@ tools = [
     "azure-keyvault-keys==4.9.0",
     "azure-keyvault-secrets==4.8.0",
     "azure-mgmt-core==1.4.0",
-    "azure-mgmt-resource==23.0.1",
+    "azure-mgmt-resource==26.0.0",
     "azure-mgmt-storage==21.1.0",
     "azure-storage-blob==12.23.1",
     "azure-search-documents==11.5.2",
