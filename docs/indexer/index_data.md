@@ -103,6 +103,14 @@ Set _max_tokens_ to `-1` to index each sheet as one chunk (the pre-R-2.0.9 defau
 
 `read_file` is not affected: it still returns each sheet as one chunk.
 
+### CSV (`.csv`) chunk size
+
+CSV files are split into chunks of rows of at most _max_tokens_ tokens each (default: `512`), the same way as Excel sheets.
+Set _max_tokens_ to `-1` to index the whole file as one chunk (the pre-R-2.0.9 default).  
+**Example:** `{".csv": {"max_tokens": 1000, "add_header_to_chunks": true}}`
+
+`read_file` is not affected: it still returns the whole file.
+
 ---
 
 ## Page and section fields of PDF and Word chunks
