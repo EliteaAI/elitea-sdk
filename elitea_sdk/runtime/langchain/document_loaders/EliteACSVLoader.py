@@ -15,6 +15,7 @@
 from io import StringIO
 from typing import List, Optional, Iterator, Any
 from charset_normalizer import from_path, from_bytes
+import csv
 from csv import DictReader
 from langchain_core.documents import Document
 from .EliteATableLoader import EliteATableLoader
@@ -74,7 +75,7 @@ class EliteACSVLoader(EliteATableLoader):
         encoding = tiktoken.get_encoding('cl100k_base')
 
         def count_tokens(text):
-            return len(encoding.encode(text))
+            return len(encoding.encode(text, disallowed_special=()))
 
         header = None
         if self.add_header_to_chunks and rows:
@@ -86,31 +87,66 @@ class EliteACSVLoader(EliteATableLoader):
                 return '\n'.join([header] + chunk_rows)
             return '\n'.join(chunk_rows)
 
-        chunks = []
-        current_chunk = []
-        current_tokens = 0
+        def pack(segment_rows):
+            chunks = []
+            current_chunk = []
+            current_tokens = 0
+            for row in segment_rows:
+                row_tokens = count_tokens(row)
+                if row_tokens > self.max_tokens:
+                    if current_chunk:
+                        chunks.append(finalize_chunk(current_chunk))
+                        current_chunk = []
+                        current_tokens = 0
+                    chunks.append(finalize_chunk([row]) if self.add_header_to_chunks and header else row)
+                    continue
+                if current_tokens + row_tokens > self.max_tokens:
+                    if current_chunk:
+                        chunks.append(finalize_chunk(current_chunk))
+                    current_chunk = [row]
+                    current_tokens = row_tokens
+                else:
+                    current_chunk.append(row)
+                    current_tokens += row_tokens
+            if current_chunk:
+                chunks.append(finalize_chunk(current_chunk))
+            return chunks
 
-        for row in rows:
-            row_tokens = count_tokens(row)
-            if row_tokens > self.max_tokens:
-                if current_chunk:
-                    chunks.append(finalize_chunk(current_chunk))
-                    current_chunk = []
-                    current_tokens = 0
-                chunks.append(finalize_chunk([row]) if self.add_header_to_chunks and header else row)
-                continue
-            if current_tokens + row_tokens > self.max_tokens:
-                if current_chunk:
-                    chunks.append(finalize_chunk(current_chunk))
-                current_chunk = [row]
-                current_tokens = row_tokens
-            else:
-                current_chunk.append(row)
-                current_tokens += row_tokens
+        def segments(records):
+            """Records under the budget pack together; a multi-line record over it packs its lines on its own."""
+            segment = []
+            for record in records:
+                if '\n' in record and count_tokens(record) > self.max_tokens:
+                    if segment:
+                        yield segment
+                        segment = []
+                    yield record.split('\n')
+                else:
+                    segment.append(record)
+            if segment:
+                yield segment
 
-        if current_chunk:
-            chunks.append(finalize_chunk(current_chunk))
-        return chunks
+        return [chunk for segment in segments(self._split_records(rows)) for chunk in pack(segment)]
+
+    @staticmethod
+    def _split_records(lines: List[str]) -> List[str]:
+        """Physical lines grouped into CSV records, so a quoted field spanning lines stays in one chunk."""
+        consumed = 0
+
+        def feed():
+            nonlocal consumed
+            for line in lines:
+                consumed += 1
+                yield line
+
+        records, start = [], 0
+        try:
+            for _ in csv.reader(feed()):
+                records.append('\n'.join(lines[start:consumed]))
+                start = consumed
+        except csv.Error:
+            return lines
+        return records + lines[start:]
 
     def load(self) -> List[Document]:
         if not self.raw_content:

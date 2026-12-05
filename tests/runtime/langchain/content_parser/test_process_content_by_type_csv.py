@@ -63,7 +63,7 @@ class TestChunkingConfigCsv:
     def test_max_tokens_512_forwarded_and_produces_docs(self):
         """
         UI sends {".csv": {"max_tokens": 512}}.
-        512 != default (-1 in DEFAULT_ALLOWED_CSV) → forwarded to EliteACSVLoader.
+        512 is the DEFAULT_ALLOWED_CSV default (EL-7900) → reaches EliteACSVLoader.
         Must produce valid documents without error.
         """
         content = _read_bytes(_CSV_SIMPLE)
