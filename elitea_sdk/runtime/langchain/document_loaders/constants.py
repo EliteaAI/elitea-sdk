@@ -55,7 +55,9 @@ DEFAULT_ALLOWED_IMAGE_LLM = {
     LoaderProperties.PROMPT.value: "",
 }
 
-DEFAULT_ALLOWED_CSV = {**DEFAULT_ALLOWED_BASE, 'add_header_to_chunks': False, 'header_row_number': 1, 'max_tokens': -1}
+# max_tokens is the indexing default (EL-7900), as for Excel (EL-7251): a whole CSV
+# in one chunk overflows the context window and freezes the search UI.
+DEFAULT_ALLOWED_CSV = {**DEFAULT_ALLOWED_BASE, 'add_header_to_chunks': False, 'header_row_number': 1}
 
 # skip_size_check default False here is required plumbing for the indexing-only
 # force-override in content_parser.process_document_by_type (EL-TODO, temporary).
