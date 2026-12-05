@@ -490,7 +490,9 @@ class TestDescriptions:
         assert (read.state, read.reason, read.warnings) == (state, "", expected.warnings)
         assert (read.file_pairs, read.page_pairs) == (expected.file_pairs, expected.page_pairs)
         assert (read.area_descriptions, read.sub_area_descriptions) == ({}, {})
-        assert descriptions_of(portal_tree(result)) == ({}, {})
+        tree = portal_tree(result)
+        assert descriptions_of(tree) == ({}, {})
+        assert tree.get("descriptions_truncated") is True
         assert "ValueError" in caplog.text
         assert "secret page text" not in caplog.text
 

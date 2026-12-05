@@ -276,6 +276,7 @@ class ProfileRead:
     sub_area_pairs: set = field(default_factory=set)
     area_descriptions: Dict[str, str] = field(default_factory=dict)
     sub_area_descriptions: Dict[Tuple[str, str], str] = field(default_factory=dict)
+    descriptions_failed: bool = False
 
     @property
     def tags_areas(self) -> bool:
@@ -374,14 +375,17 @@ def _classify(profile: SiteProfile, result: SitePagesResult) -> ProfileRead:
                   if page.url in read_urls and page.url in result.partial_pages and page.url not in explained]
     area_descriptions: Dict[str, str] = {}
     sub_area_descriptions: Dict[Tuple[str, str], str] = {}
+    descriptions_failed = False
     try:
         area_descriptions, sub_area_descriptions = _descriptions(area_reads, list(sub_pages.values()))
     except Exception as exc:  # noqa: BLE001 - a description error must not remove the area tags
+        descriptions_failed = True
         # The class name only: a message may hold page text
         logger.warning("[SP-profile] the portal descriptions could not be read: %s", type(exc).__name__)
     read = ProfileRead(
         profile, STATE_PARTIAL if unread or unfollowed else STATE_OK,
         area_descriptions=area_descriptions, sub_area_descriptions=sub_area_descriptions,
+        descriptions_failed=descriptions_failed,
         file_pairs={key: frozenset(value) for key, value in file_pairs.items()},
         page_pairs={key: frozenset(value) for key, value in page_pairs.items()},
         area_names={area.title for area in areas},
@@ -484,6 +488,7 @@ def build_tree(profile: SiteProfile, state: str, reason: str = "", read: Optiona
     """The area tree of a run: names, counts, descriptions and the document ids of each sub-area.
 
     Only `ok` and `partial` carry areas. Every tree carries `built_at`, by default the current UTC time.
+    A failed description step also sets `descriptions_truncated`, so that the loss shows in the tree.
     """
     if built_at is None:
         # A fixed width, so that two build times also compare as text
@@ -514,6 +519,8 @@ def build_tree(profile: SiteProfile, state: str, reason: str = "", read: Optiona
     if cut:
         tree["truncated"] = True
     _add_descriptions(tree, read)
+    if read.descriptions_failed:
+        tree["descriptions_truncated"] = True
     tree["documents"] = len(tally.documents)
     tree["unassigned"] = len(tally.unassigned)
     return tree
