@@ -1,5 +1,6 @@
 """An index run of a SharePoint toolkit on a site with a portal profile."""
 import json
+from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -72,6 +73,17 @@ class TestProfileRun:
         assert len(stats.profile_documents) == 5 and len(stats.profile_unassigned) == 2
         tree = toolkit._run_facts_to_record()["site_profile_tree"]
         assert tree["state"] == "ok" and [area["name"] for area in tree["areas"]] == ["Finance", "People"]
+
+    def test_the_saved_tree_of_a_run_has_its_build_time_and_the_documents_of_each_sub_area(self):
+        toolkit = portal_toolkit()
+        run(toolkit)
+
+        tree = toolkit._run_facts_to_record()["site_profile_tree"]
+
+        assert datetime.fromisoformat(tree["built_at"]).utcoffset() == timedelta(0)
+        items = {(area["name"], sub["name"]): sub["items"] for area in tree["areas"] for sub in area["sub_areas"]}
+        assert items[("Finance", "Travel")] == items[("Finance", "Expenses")] == ["d-travel"]
+        assert items[("People", "Hiring")] == ["d-guide", "d-screening"]
 
     def test_the_profile_off_gives_the_site_pages_mode_or_files_only(self):
         pages_on = portal_toolkit()

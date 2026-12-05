@@ -11,6 +11,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
 from urllib.parse import unquote
 
@@ -37,9 +38,13 @@ STATE_PARTIAL = "partial"
 STATE_FALLBACK = "fallback"
 STATE_OFF = "off"
 
-# The tree is copied into the index history, so it stays small: names and counts only.
+# The tree is copied into the index history, so its lists and descriptions are bounded.
 MAX_TREE_AREAS = 200
 MAX_TREE_SUB_AREAS = 1000
+# A place is one document id under one sub-area
+MAX_TREE_PLACES = 5000
+MAX_DESCRIPTION_CHARS = 1000
+MAX_TREE_DESCRIPTION_CHARS = 100000
 MAX_WARNING_TITLES = 5
 
 # What a profile writes on a document of the profile site; the re-store check compares these.
@@ -132,24 +137,56 @@ def choose_landing_page(profile: SiteProfile, pages: Iterable[SitePage]) -> Opti
 
 
 class _HeadingLinks(_LinkCollector):
-    """Links as (href, anchor text, the nearest h2 to h4 text above the link); "" when no heading is above."""
+    """Links as (href, anchor text, the nearest h2 to h4 text above the link); "" when no heading is above.
+
+    `description` gives the plain text under a heading, without link text and heading text.
+    """
 
     HEADINGS = ("h2", "h3", "h4")
+    # The walk puts the page title in an h1 on top of the page; script and style hold no page text
+    HIDDEN = ("h1", "script", "style")
+    # Their borders separate words; an inline tag may sit inside a word
+    BLOCKS = frozenset((
+        "address", "article", "aside", "blockquote", "br", "dd", "div", "dl", "dt", "figcaption", "figure",
+        "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "ol", "p", "pre", "section", "table",
+        "td", "th", "tr", "ul"))
 
     def __init__(self):
         super().__init__()
         self.heading = ""
         self._heading_tag: Optional[str] = None
         self._heading_pieces: List[str] = []
+        self._hidden_tag: Optional[str] = None
+        # text pieces by the heading above them; "" for the text above the first heading
+        self._texts: Dict[str, List[str]] = {}
+
+    @property
+    def text_headings(self) -> List[str]:
+        return list(self._texts)
+
+    def description(self, heading: str = "") -> str:
+        """The text under a heading, whitespace folded and bounded; "" when there is none."""
+        # A NUL character cannot be stored in a database text column
+        text = " ".join("".join(self._texts.get(heading, ())).replace("\x00", "").split())
+        return text[:MAX_DESCRIPTION_CHARS].rstrip()
+
+    def _add_text(self, data: str) -> None:
+        self._texts.setdefault(self.heading, []).append(data)
 
     def handle_starttag(self, tag, attrs):
+        if tag in self.BLOCKS:
+            self._add_text(" ")
         if tag in self.HEADINGS:
             self._heading_tag, self._heading_pieces = tag, []
+        elif tag in self.HIDDEN:
+            self._hidden_tag = tag
         super().handle_starttag(tag, attrs)
 
     def handle_data(self, data):
         if self._heading_tag is not None:
             self._heading_pieces.append(data)
+        elif self._open is None and self._hidden_tag is None:
+            self._add_text(data)
         super().handle_data(data)
 
     def handle_endtag(self, tag):
@@ -158,6 +195,10 @@ class _HeadingLinks(_LinkCollector):
             text = " ".join("".join(self._heading_pieces).split())[:MAX_LINK_TEXT_CHARS]
             self.heading = text or self.heading
             self._heading_tag = None
+        if tag == self._hidden_tag:
+            self._hidden_tag = None
+        if tag in self.BLOCKS:
+            self._add_text(" ")
         super().handle_endtag(tag)
 
     def _finish_anchor(self):
@@ -168,11 +209,43 @@ class _HeadingLinks(_LinkCollector):
             self.links[-1] = (href, text, self.heading)
 
 
-def _links_with_headings(html: str) -> List[tuple]:
+def _read_html(html: str) -> _HeadingLinks:
     collector = _HeadingLinks()
     collector.feed(html or "")
     collector.close()
-    return collector.links
+    return collector
+
+
+def _links_with_headings(html: str) -> List[tuple]:
+    return _read_html(html).links
+
+
+def _descriptions(area_reads: List[Tuple[str, _HeadingLinks]],
+                  sub_pages: List[Tuple[SitePage, List[SitePage]]]
+                  ) -> Tuple[Dict[str, str], Dict[Tuple[str, str], str]]:
+    """The descriptions of areas, by name, and of sub-areas, by (area, sub-area).
+
+    The two stay apart because a sub-area can carry the name of its area.
+    """
+    # A sub-area with a page of its own takes the text of that page only, never the text under a heading
+    paged = {(parent.title, page.title) for page, parents in sub_pages for parent in parents}
+    areas: Dict[str, str] = {}
+    sub_areas: Dict[Tuple[str, str], str] = {}
+    for area, area_read in area_reads:
+        for heading in area_read.text_headings:
+            text = area_read.description(heading)
+            if not text:
+                continue
+            if not heading:
+                areas.setdefault(area, text)
+            elif (area, heading) not in paged:
+                sub_areas.setdefault((area, heading), text)
+    for page, parents in sub_pages:
+        text = _read_html(page.html).description()
+        if text:
+            for parent in parents:
+                sub_areas.setdefault((parent.title, page.title), text)
+    return areas, sub_areas
 
 
 Pairs = FrozenSet[Tuple[str, str]]
@@ -200,6 +273,8 @@ class ProfileRead:
     page_pairs: Dict[str, Pairs] = field(default_factory=dict)
     area_names: set = field(default_factory=set)
     sub_area_pairs: set = field(default_factory=set)
+    area_descriptions: Dict[str, str] = field(default_factory=dict)
+    sub_area_descriptions: Dict[Tuple[str, str], str] = field(default_factory=dict)
 
     @property
     def tags_areas(self) -> bool:
@@ -257,10 +332,13 @@ def _classify(profile: SiteProfile, result: SitePagesResult) -> ProfileRead:
             sub_pages[page.url] = (page, parents)
 
     headings: Dict[Tuple[str, str], set] = {}
+    area_reads: List[Tuple[str, _HeadingLinks]] = []
     for area in areas:
         if area.url not in read_urls:
             continue
-        for href, _text, heading in _links_with_headings(area.html):
+        area_read = _read_html(area.html)
+        area_reads.append((area.title, area_read))
+        for href, _text, heading in area_read.links:
             item_id = result.link_items.get(link_url(area.url, href))
             if item_id:
                 headings.setdefault((area.url, item_id), set()).add(heading or area.title)
@@ -293,8 +371,10 @@ def _classify(profile: SiteProfile, result: SitePagesResult) -> ProfileRead:
     # hide a document's area just as an unread page does
     unfollowed = [page.title for page in structure_pages
                   if page.url in read_urls and page.url in result.partial_pages and page.url not in explained]
+    area_descriptions, sub_area_descriptions = _descriptions(area_reads, list(sub_pages.values()))
     read = ProfileRead(
         profile, STATE_PARTIAL if unread or unfollowed else STATE_OK,
+        area_descriptions=area_descriptions, sub_area_descriptions=sub_area_descriptions,
         file_pairs={key: frozenset(value) for key, value in file_pairs.items()},
         page_pairs={key: frozenset(value) for key, value in page_pairs.items()},
         area_names={area.title for area in areas},
@@ -371,15 +451,38 @@ class Tally:
         self.unassigned.add(key)
 
 
+def _add_descriptions(tree: Dict[str, Any], read: ProfileRead) -> None:
+    """Give the tree items their descriptions in tree order; the first that does not fit the budget ends them."""
+    budget = MAX_TREE_DESCRIPTION_CHARS
+    for area in tree["areas"]:
+        described = [(area, read.area_descriptions.get(area["name"]))]
+        described += [(sub, read.sub_area_descriptions.get((area["name"], sub["name"]))) for sub in area["sub_areas"]]
+        for entry, text in described:
+            if not text:
+                continue
+            if len(text) > budget:
+                tree["descriptions_truncated"] = True
+                return
+            entry["description"] = text
+            budget -= len(text)
+
+
 def build_tree(profile: SiteProfile, state: str, reason: str = "", read: Optional[ProfileRead] = None,
-               tally: Optional[Tally] = None) -> Dict[str, Any]:
-    """The area tree of a run: names and counts only. Only `ok` and `partial` carry areas."""
-    tree: Dict[str, Any] = {"profile": profile.name, "state": state, "reason": reason, "areas": [],
-                            "documents": 0, "unassigned": 0}
+               tally: Optional[Tally] = None, built_at: Optional[str] = None) -> Dict[str, Any]:
+    """The area tree of a run: names, counts, descriptions and the document ids of each sub-area.
+
+    Only `ok` and `partial` carry areas. Every tree carries `built_at`, by default the current UTC time.
+    """
+    if built_at is None:
+        # A fixed width, so that two build times also compare as text
+        built_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    tree: Dict[str, Any] = {"profile": profile.name, "state": state, "reason": reason, "built_at": built_at,
+                            "areas": [], "documents": 0, "unassigned": 0}
     if state not in (STATE_OK, STATE_PARTIAL) or read is None or tally is None:
         return tree
     names = sorted(set(read.area_names) | set(tally.areas))
     budget = MAX_TREE_SUB_AREAS
+    places = MAX_TREE_PLACES
     cut = len(names) > MAX_TREE_AREAS
     for area in names[:MAX_TREE_AREAS]:
         files_by_sub = tally.areas.get(area, {})
@@ -387,11 +490,18 @@ def build_tree(profile: SiteProfile, state: str, reason: str = "", read: Optiona
         kept = sub_names[:budget]
         cut = cut or len(kept) < len(sub_names)
         budget -= len(kept)
+        sub_areas = []
+        for sub in kept:
+            ids = sorted(files_by_sub.get(sub, ()))
+            listed = ids[:places]
+            cut = cut or len(listed) < len(ids)
+            places -= len(listed)
+            sub_areas.append({"name": sub, "documents": len(ids), "items": listed})
         tree["areas"].append({
-            "name": area, "documents": len(set().union(*files_by_sub.values())),
-            "sub_areas": [{"name": sub, "documents": len(files_by_sub.get(sub, ()))} for sub in kept]})
+            "name": area, "documents": len(set().union(*files_by_sub.values())), "sub_areas": sub_areas})
     if cut:
         tree["truncated"] = True
+    _add_descriptions(tree, read)
     tree["documents"] = len(tally.documents)
     tree["unassigned"] = len(tally.unassigned)
     return tree

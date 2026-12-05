@@ -1,9 +1,12 @@
 """The portal profile registry and the area reader: nothing here needs a toolkit."""
 import json
 import logging
+import re
+from datetime import datetime, timezone
 
 import pytest
 
+from elitea_sdk.tools.sharepoint import site_profiles
 from elitea_sdk.tools.sharepoint.site_pages import (
     LinkedDocument,
     SitePage,
@@ -61,6 +64,30 @@ def pages_with(**changes):
     pages = dict(PAGES)
     pages.update(changes)
     return pages
+
+
+BUILT_AT = "2026-01-02T03:04:05.000000+00:00"
+
+
+def portal_tree(result):
+    """The tree of a walk, with every linked document counted as a listed file."""
+    read = classify(EPAM_POLICY, result)
+    tally = Tally()
+    for item_id, pairs in read.file_pairs.items():
+        tally.add(item_id, pairs)
+    return build_tree(EPAM_POLICY, read.state, read=read, tally=tally, built_at=BUILT_AT)
+
+
+def descriptions_of(tree):
+    """The descriptions of a tree: by area name, and by (area, sub-area)."""
+    areas = {area["name"]: area["description"] for area in tree["areas"] if "description" in area}
+    sub_areas = {(area["name"], sub["name"]): sub["description"] for area in tree["areas"]
+                 for sub in area["sub_areas"] if "description" in sub}
+    return areas, sub_areas
+
+
+def finance_tree(html):
+    return portal_tree(walked(PortalBackend(pages_with(**{"Finance.aspx": ("p-finance", html)}))))
 
 
 class TestMatchProfile:
@@ -390,6 +417,126 @@ class TestPartialStructure:
         assert classify(EPAM_POLICY, walked()).state == STATE_OK
 
 
+class TestDescriptions:
+    def test_an_area_page_a_sub_area_page_and_a_heading_each_give_a_description(self):
+        pages = pages_with(**{
+            "Finance.aspx": ("p-finance", "<p>Money <strong>rules</strong>.</p>" + link("Finance", "Intro.pdf")
+                             + "<h2>Travel</h2><p>Trips abroad.</p>" + link("Finance", "Travel-Policy.pdf")
+                             + "<p>Ask first.</p><h2>Expenses</h2>" + link("Finance", "Travel-Policy.pdf")),
+            "Hiring.aspx": ("p-hiring", "<div>How we hire.</div>" + link("People", "Hiring-Guide.pdf")
+                            + "<h2>Later</h2><p>Not the introduction.</p>"),
+        })
+
+        areas, sub_areas = descriptions_of(portal_tree(walked(PortalBackend(pages))))
+
+        assert areas == {"Finance": "Money rules."}
+        assert sub_areas == {("Finance", "Travel"): "Trips abroad. Ask first.", ("People", "Hiring"): "How we hire."}
+
+    def test_a_sub_area_named_like_its_area_does_not_get_the_area_description(self):
+        tree = finance_tree("<p>About money.</p>" + link("Finance", "Intro.pdf"))
+
+        assert [sub["name"] for sub in tree["areas"][0]["sub_areas"]] == ["Finance"]
+        assert descriptions_of(tree) == ({"Finance": "About money."}, {})
+
+    @pytest.mark.parametrize("intro", [
+        "", "   \n\t ", "<p>&nbsp;</p>", "<h1>Finance</h1>", "<script>var a = 1;</script><style>p {}</style>",
+    ])
+    def test_a_page_with_no_text_before_its_first_heading_gives_no_description(self, intro):
+        tree = finance_tree(intro + link("Finance", "Intro.pdf") + "<h2>Travel</h2>"
+                            + link("Finance", "Travel-Policy.pdf"))
+
+        assert descriptions_of(tree) == ({}, {})
+
+    def test_the_text_is_plain_with_blocks_as_word_borders_and_any_script_kept(self):
+        tree = finance_tree("<p>Prévention — 日本</p><ul><li>un<b>us</b>ual</li><li>😀&amp;</li></ul>"
+                            "line<br/>break\x00 end" + link("Finance", "Intro.pdf"))
+
+        assert descriptions_of(tree)[0] == {"Finance": "Prévention — 日本 unusual 😀& line break end"}
+
+    @pytest.mark.parametrize("length", [999, 1000, 1001, 10000])
+    def test_a_long_description_is_cut_to_the_cap(self, length):
+        tree = finance_tree("<p>" + "日" * length + "</p>" + link("Finance", "Intro.pdf"))
+
+        assert site_profiles.MAX_DESCRIPTION_CHARS == 1000
+        assert descriptions_of(tree)[0] == {"Finance": "日" * min(length, 1000)}
+
+    def test_a_cut_description_never_ends_with_a_space(self):
+        tree = finance_tree("a" * 999 + " tail" + link("Finance", "Intro.pdf"))
+
+        assert descriptions_of(tree)[0] == {"Finance": "a" * 999}
+
+    def test_a_blank_heading_keeps_the_section_a_repeated_one_joins_and_a_long_one_matches_its_sub_area(self):
+        long_heading = "H" * 130
+        tree = finance_tree("<h2>Travel</h2><p>One.</p><h3> </h3><p>Two.</p>" + link("Finance", "Travel-Policy.pdf")
+                            + f"<h2>{long_heading}</h2><p>Long.</p>" + link("Finance", "Intro.pdf")
+                            + "<h2>Travel</h2><p>Three.</p>")
+
+        assert descriptions_of(tree) == ({}, {("Finance", "H" * 120): "Long.",
+                                              ("Finance", "Travel"): "One. Two. Three."})
+
+    @pytest.mark.parametrize("intro, expected", [
+        ("<p>From the page.</p>", {("People", "Hiring"): "From the page."}),
+        ("", {}),
+    ])
+    def test_a_sub_area_with_a_page_of_its_own_takes_only_the_text_of_that_page(self, intro, expected):
+        pages = pages_with(**{
+            "People.aspx": ("p-people", page_link("Hiring.aspx") + "<h3>Hiring</h3><p>From the heading.</p>"
+                            + link("People", "EPAM_BackgroundCheckScreening.pdf")),
+            "Hiring.aspx": ("p-hiring", intro + link("People", "Hiring-Guide.pdf")),
+        })
+
+        assert descriptions_of(portal_tree(walked(PortalBackend(pages)))) == ({}, expected)
+
+    def test_an_unread_page_gives_no_description_and_no_heading_text_takes_its_place(self):
+        backend = PortalBackend(pages_with(**{
+            "Finance.aspx": ("p-finance", "<p>Money.</p>" + link("Finance", "Intro.pdf")),
+            "People.aspx": ("p-people", "<p>Staff.</p>" + page_link("Hiring.aspx") + "<h3>Hiring</h3>"
+                            "<p>From the heading.</p>" + link("People", "EPAM_BackgroundCheckScreening.pdf")),
+            "Hiring.aspx": ("p-hiring", "<p>From the page.</p>" + link("People", "Hiring-Guide.pdf")),
+        }))
+        backend.unreadable = {"Finance.aspx", "Hiring.aspx"}
+
+        assert descriptions_of(portal_tree(walked(backend))) == ({"People": "Staff."}, {})
+
+    def test_a_sub_area_page_of_two_areas_describes_both_sub_areas(self):
+        pages = pages_with(**{
+            "Finance.aspx": ("p-finance", page_link("Hiring.aspx") + link("Finance", "Intro.pdf")),
+            "Hiring.aspx": ("p-hiring", "<p>Shared.</p>" + link("People", "Hiring-Guide.pdf")),
+        })
+
+        assert descriptions_of(portal_tree(walked(PortalBackend(pages))))[1] == {
+            ("Finance", "Hiring"): "Shared.", ("People", "Hiring"): "Shared."}
+
+    @pytest.mark.parametrize("budget, areas, sub_areas, cut", [
+        (10, {"A": "aaaa", "B": "b"}, {("A", "x"): "xxxxx"}, False),
+        (9, {"A": "aaaa"}, {("A", "x"): "xxxxx"}, True),
+        # the last text would fit, but nothing follows the first one that does not
+        (8, {"A": "aaaa"}, {}, True),
+        (0, {}, {}, True),
+    ])
+    def test_the_descriptions_of_a_tree_stop_at_its_character_budget(self, monkeypatch, budget, areas, sub_areas, cut):
+        monkeypatch.setattr(site_profiles, "MAX_TREE_DESCRIPTION_CHARS", budget)
+        read = ProfileRead(EPAM_POLICY, STATE_OK, area_names={"A", "B"}, sub_area_pairs={("A", "x")},
+                           area_descriptions={"A": "aaaa", "B": "b"}, sub_area_descriptions={("A", "x"): "xxxxx"})
+
+        tree = build_tree(EPAM_POLICY, STATE_OK, read=read, tally=Tally())
+
+        assert descriptions_of(tree) == (areas, sub_areas)
+        assert tree.get("descriptions_truncated", False) is cut
+        assert "truncated" not in tree
+
+    @pytest.mark.parametrize("count, cut", [(100, False), (101, True)])
+    def test_the_tree_holds_a_hundred_descriptions_of_the_longest_size(self, count, cut):
+        names = [f"A{number:03d}" for number in range(count)]
+        read = ProfileRead(EPAM_POLICY, STATE_OK, area_names=set(names),
+                           area_descriptions={name: "d" * 1000 for name in names})
+
+        tree = build_tree(EPAM_POLICY, STATE_OK, read=read, tally=Tally())
+
+        assert len(descriptions_of(tree)[0]) == 100
+        assert tree.get("descriptions_truncated", False) is cut
+
+
 class TestHeadingLinks:
     def test_a_blank_heading_keeps_the_heading_above(self):
         html = ('<h2>Hiring</h2><h3> </h3><a href="/a.pdf">A</a><h4>&nbsp;</h4><h3></h3>'
@@ -464,21 +611,23 @@ class TestTree:
     def read_with(self, areas, sub_area_pairs=()):
         return ProfileRead(EPAM_POLICY, STATE_OK, area_names=set(areas), sub_area_pairs=set(sub_area_pairs))
 
-    def test_the_tree_holds_names_and_counts(self):
+    def test_the_tree_holds_names_counts_and_the_document_ids_of_each_sub_area(self):
         read = self.read_with({"Finance", "People"}, {("People", "Empty")})
         tally = Tally()
-        tally.add("a", {("Finance", "Travel"), ("Finance", "Expenses")})
         tally.add("b", {("Finance", "Travel")})
+        tally.add("a", {("Finance", "Travel"), ("Finance", "Expenses")})
         tally.add_unassigned("c")
 
-        tree = build_tree(EPAM_POLICY, STATE_OK, read=read, tally=tally)
+        tree = build_tree(EPAM_POLICY, STATE_OK, read=read, tally=tally, built_at=BUILT_AT)
 
         assert tree == {
-            "profile": "epam_policy", "state": "ok", "reason": "", "documents": 2, "unassigned": 1,
+            "profile": "epam_policy", "state": "ok", "reason": "", "built_at": BUILT_AT,
+            "documents": 2, "unassigned": 1,
             "areas": [
-                {"name": "Finance", "documents": 2, "sub_areas": [{"name": "Expenses", "documents": 1},
-                                                                    {"name": "Travel", "documents": 2}]},
-                {"name": "People", "documents": 0, "sub_areas": [{"name": "Empty", "documents": 0}]}]}
+                {"name": "Finance", "documents": 2, "sub_areas": [
+                    {"name": "Expenses", "documents": 1, "items": ["a"]},
+                    {"name": "Travel", "documents": 2, "items": ["a", "b"]}]},
+                {"name": "People", "documents": 0, "sub_areas": [{"name": "Empty", "documents": 0, "items": []}]}]}
         assert json.loads(json.dumps(tree)) == tree
 
     @pytest.mark.parametrize("state, reason", [(STATE_FALLBACK, REASON_NO_AREA_LINKS), (STATE_OFF, "")])
@@ -486,10 +635,46 @@ class TestTree:
         tally = Tally()
         tally.add("a", {("Finance", "Travel")})
 
-        tree = build_tree(EPAM_POLICY, state, reason, self.read_with({"Finance"}), tally)
+        tree = build_tree(EPAM_POLICY, state, reason, self.read_with({"Finance"}), tally, built_at=BUILT_AT)
 
-        assert tree == {"profile": "epam_policy", "state": state, "reason": reason, "areas": [],
-                        "documents": 0, "unassigned": 0}
+        assert tree == {"profile": "epam_policy", "state": state, "reason": reason, "built_at": BUILT_AT,
+                        "areas": [], "documents": 0, "unassigned": 0}
+
+    @pytest.mark.parametrize("state", [STATE_OK, STATE_PARTIAL, STATE_FALLBACK, STATE_OFF])
+    def test_every_tree_is_stamped_with_the_utc_time_it_was_built_in_a_fixed_width(self, state):
+        before = datetime.now(timezone.utc)
+
+        built_at = build_tree(EPAM_POLICY, state, read=self.read_with({"Finance"}), tally=Tally())["built_at"]
+
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}\+00:00", built_at)
+        assert before <= datetime.fromisoformat(built_at) <= datetime.now(timezone.utc)
+
+    @pytest.mark.parametrize("count, truncated", [(4999, False), (5000, False), (5001, True), (50000, True)])
+    def test_the_tree_keeps_at_most_the_places_cap(self, count, truncated):
+        tally = Tally()
+        for number in range(count):
+            tally.add(f"doc{number:05d}", {("Finance", "Travel")})
+
+        tree = build_tree(EPAM_POLICY, STATE_OK, read=self.read_with({"Finance"}), tally=tally)
+
+        sub_area = tree["areas"][0]["sub_areas"][0]
+        assert site_profiles.MAX_TREE_PLACES == 5000
+        assert sub_area["items"] == [f"doc{number:05d}" for number in range(min(count, 5000))]
+        assert (sub_area["documents"], tree["areas"][0]["documents"], tree["documents"]) == (count, count, count)
+        assert tree.get("truncated", False) is truncated
+
+    def test_the_places_cap_holds_over_all_areas_and_counts_a_shared_document_in_each_place(self, monkeypatch):
+        monkeypatch.setattr(site_profiles, "MAX_TREE_PLACES", 3)
+        tally = Tally()
+        tally.add("a", {("A", "x"), ("A", "y")})
+        tally.add("b", {("A", "x"), ("A", "y")})
+        tally.add("c", {("B", "z")})
+
+        tree = build_tree(EPAM_POLICY, STATE_OK, read=self.read_with({"A", "B"}), tally=tally)
+
+        assert [(sub["name"], sub["items"], sub["documents"]) for area in tree["areas"]
+                for sub in area["sub_areas"]] == [("x", ["a", "b"], 2), ("y", ["a"], 2), ("z", [], 1)]
+        assert tree["truncated"] is True
 
     def test_a_partial_run_keeps_its_areas(self):
         tally = Tally()
