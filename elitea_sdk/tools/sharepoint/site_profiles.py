@@ -165,10 +165,15 @@ class _HeadingLinks(_LinkCollector):
         return list(self._texts)
 
     def description(self, heading: str = "") -> str:
-        """The text under a heading, whitespace folded and bounded; "" when there is none."""
+        """The text under a heading, whitespace folded and bounded.
+
+        The result is "" when this text holds no letter or digit.
+        """
         # A NUL character cannot be stored in a database text column
         text = " ".join("".join(self._texts.get(heading, ())).replace("\x00", "").split())
-        return text[:MAX_DESCRIPTION_CHARS].rstrip()
+        text = text[:MAX_DESCRIPTION_CHARS].rstrip()
+        # Separators between links and zero-width characters can be the only text
+        return text if any(char.isalnum() for char in text) else ""
 
     def _add_text(self, data: str) -> None:
         self._texts.setdefault(self.heading, []).append(data)
@@ -214,10 +219,6 @@ def _read_html(html: str) -> _HeadingLinks:
     collector.feed(html or "")
     collector.close()
     return collector
-
-
-def _links_with_headings(html: str) -> List[tuple]:
-    return _read_html(html).links
 
 
 def _descriptions(area_reads: List[Tuple[str, _HeadingLinks]],
@@ -371,7 +372,13 @@ def _classify(profile: SiteProfile, result: SitePagesResult) -> ProfileRead:
     # hide a document's area just as an unread page does
     unfollowed = [page.title for page in structure_pages
                   if page.url in read_urls and page.url in result.partial_pages and page.url not in explained]
-    area_descriptions, sub_area_descriptions = _descriptions(area_reads, list(sub_pages.values()))
+    area_descriptions: Dict[str, str] = {}
+    sub_area_descriptions: Dict[Tuple[str, str], str] = {}
+    try:
+        area_descriptions, sub_area_descriptions = _descriptions(area_reads, list(sub_pages.values()))
+    except Exception as exc:  # noqa: BLE001 - a description error must not remove the area tags
+        # The class name only: a message may hold page text
+        logger.warning("[SP-profile] the portal descriptions could not be read: %s", type(exc).__name__)
     read = ProfileRead(
         profile, STATE_PARTIAL if unread or unfollowed else STATE_OK,
         area_descriptions=area_descriptions, sub_area_descriptions=sub_area_descriptions,
@@ -452,7 +459,12 @@ class Tally:
 
 
 def _add_descriptions(tree: Dict[str, Any], read: ProfileRead) -> None:
-    """Give the tree items their descriptions in tree order; the first that does not fit the budget ends them."""
+    """Give the tree items their descriptions in tree order.
+
+    All descriptions of a tree share one character budget.
+    The first text that does not fit ends the step.
+    The tree then gets `descriptions_truncated`.
+    """
     budget = MAX_TREE_DESCRIPTION_CHARS
     for area in tree["areas"]:
         described = [(area, read.area_descriptions.get(area["name"]))]

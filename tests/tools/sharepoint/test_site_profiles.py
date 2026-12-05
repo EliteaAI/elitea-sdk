@@ -31,7 +31,7 @@ from elitea_sdk.tools.sharepoint.site_profiles import (
     STATE_PARTIAL,
     UNASSIGNED,
     ProfileRead,
-    _links_with_headings,
+    _read_html,
     Tally,
     build_tree,
     choose_landing_page,
@@ -447,6 +447,53 @@ class TestDescriptions:
 
         assert descriptions_of(tree) == ({}, {})
 
+    @pytest.mark.parametrize("nothing", [
+        "&#8203;", "&#xFEFF; &#8203;", " | ", "&mdash; &bull; ...", "&#x1F600;",
+        # the only letters come after the cap
+        "-" * 1000 + " words",
+    ])
+    def test_a_text_with_no_letter_or_digit_gives_no_description(self, nothing):
+        section = f"<p>{link('Finance', 'Intro.pdf')}{nothing}{link('Finance', 'Travel-Policy.pdf')}</p>"
+        tree = finance_tree(section + "<h2>Travel</h2>" + section)
+
+        assert descriptions_of(tree) == ({}, {})
+
+    @pytest.mark.parametrize("text", ["7", "日", "| 2 |", "-" * 999 + "a"])
+    def test_a_text_with_one_letter_or_digit_stays_a_description(self, text):
+        tree = finance_tree(f"<p>{text}</p>" + link("Finance", "Intro.pdf"))
+
+        assert descriptions_of(tree)[0] == {"Finance": text}
+
+    def test_a_sub_area_page_with_no_letter_or_digit_gives_no_description(self):
+        pages = pages_with(**{"Hiring.aspx": ("p-hiring", "<p>&#8203;</p>" + link("People", "Hiring-Guide.pdf"))})
+
+        assert descriptions_of(portal_tree(walked(PortalBackend(pages)))) == ({}, {})
+
+    @pytest.mark.parametrize("unreadable, state", [(set(), STATE_OK), ({"Hiring.aspx"}, STATE_PARTIAL)])
+    def test_a_failing_description_step_keeps_the_state_and_the_area_tags(self, monkeypatch, caplog,
+                                                                          unreadable, state):
+        backend = PortalBackend(pages_with(**{
+            "Finance.aspx": ("p-finance", "<p>Money.</p>" + link("Finance", "Intro.pdf")),
+        }))
+        backend.unreadable = unreadable
+        result = walked(backend)
+        expected = classify(EPAM_POLICY, result)
+
+        def broken(self, heading=""):
+            raise ValueError("secret page text")
+
+        monkeypatch.setattr(site_profiles._HeadingLinks, "description", broken)
+        with caplog.at_level(logging.WARNING, logger=site_profiles.__name__):
+            read = classify(EPAM_POLICY, result)
+
+        assert expected.area_descriptions
+        assert (read.state, read.reason, read.warnings) == (state, "", expected.warnings)
+        assert (read.file_pairs, read.page_pairs) == (expected.file_pairs, expected.page_pairs)
+        assert (read.area_descriptions, read.sub_area_descriptions) == ({}, {})
+        assert descriptions_of(portal_tree(result)) == ({}, {})
+        assert "ValueError" in caplog.text
+        assert "secret page text" not in caplog.text
+
     def test_the_text_is_plain_with_blocks_as_word_borders_and_any_script_kept(self):
         tree = finance_tree("<p>Prévention — 日本</p><ul><li>un<b>us</b>ual</li><li>😀&amp;</li></ul>"
                             "line<br/>break\x00 end" + link("Finance", "Intro.pdf"))
@@ -542,10 +589,10 @@ class TestHeadingLinks:
         html = ('<h2>Hiring</h2><h3> </h3><a href="/a.pdf">A</a><h4>&nbsp;</h4><h3></h3>'
                 '<a href="/b.pdf">B</a><h2>Exit</h2><a href="/c.pdf">C</a>')
 
-        assert [heading for _, _, heading in _links_with_headings(html)] == ["Hiring", "Hiring", "Exit"]
+        assert [heading for _, _, heading in _read_html(html).links] == ["Hiring", "Hiring", "Exit"]
 
     def test_a_blank_heading_before_any_heading_leaves_no_heading(self):
-        assert [heading for _, _, heading in _links_with_headings('<h2></h2><a href="/a.pdf">A</a>')] == [""]
+        assert [heading for _, _, heading in _read_html('<h2></h2><a href="/a.pdf">A</a>').links] == [""]
 
 
 class TestFileKeys:
