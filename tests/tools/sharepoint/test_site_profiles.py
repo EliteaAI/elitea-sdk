@@ -496,6 +496,57 @@ class TestDescriptions:
         assert "ValueError" in caplog.text
         assert "secret page text" not in caplog.text
 
+    @pytest.mark.parametrize("failing, areas, sub_areas", [
+        ({"Money."}, {"People": "Staff."}, {("People", "Hiring"): "From the page."}),
+        # the text under the heading never takes the place of the sub-area page
+        ({"From the page."}, {"Finance": "Money.", "People": "Staff."}, {}),
+        ({"Money.", "From the page."}, {"People": "Staff."}, {}),
+    ])
+    def test_an_unreadable_description_removes_only_the_text_of_its_page(self, monkeypatch, caplog,
+                                                                         failing, areas, sub_areas):
+        result = walked(PortalBackend(pages_with(**{
+            "Finance.aspx": ("p-finance", "<p>Money.</p>" + link("Finance", "Intro.pdf")),
+            "People.aspx": ("p-people", "<p>Staff.</p>" + page_link("Hiring.aspx") + "<h3>Hiring</h3>"
+                            "<p>From the heading.</p>" + link("People", "EPAM_BackgroundCheckScreening.pdf")),
+            "Hiring.aspx": ("p-hiring", "<p>From the page.</p>" + link("People", "Hiring-Guide.pdf")),
+        })))
+        original = site_profiles._HeadingLinks.description
+
+        def broken(self, heading=""):
+            text = original(self, heading)
+            if text in failing:
+                raise ValueError("secret page text")
+            return text
+
+        monkeypatch.setattr(site_profiles._HeadingLinks, "description", broken)
+        with caplog.at_level(logging.WARNING, logger=site_profiles.__name__):
+            tree = portal_tree(result)
+
+        assert tree["state"] == STATE_OK
+        assert descriptions_of(tree) == (areas, sub_areas)
+        assert tree.get("descriptions_truncated") is True
+        messages = [record.getMessage() for record in caplog.records if record.name == site_profiles.__name__]
+        assert len(messages) == 1
+        assert f"{len(failing)} portal page(s)" in messages[0] and "ValueError" in messages[0]
+        assert "secret page text" not in caplog.text
+
+    def test_an_error_outside_the_pages_of_the_description_step_keeps_the_areas(self, monkeypatch):
+        result = walked(PortalBackend(pages_with(**{
+            "Finance.aspx": ("p-finance", "<p>Money.</p>" + link("Finance", "Intro.pdf")),
+        })))
+        expected = classify(EPAM_POLICY, result)
+
+        def broken(area_reads, sub_pages):
+            raise ValueError("secret page text")
+
+        monkeypatch.setattr(site_profiles, "_descriptions", broken)
+        read = classify(EPAM_POLICY, result)
+        tree = portal_tree(result)
+
+        assert (read.state, read.file_pairs, read.page_pairs) == (STATE_OK, expected.file_pairs, expected.page_pairs)
+        assert descriptions_of(tree) == ({}, {})
+        assert tree.get("descriptions_truncated") is True
+
     def test_the_text_is_plain_with_blocks_as_word_borders_and_any_script_kept(self):
         tree = finance_tree("<p>Prévention — 日本</p><ul><li>un<b>us</b>ual</li><li>😀&amp;</li></ul>"
                             "line<br/>break\x00 end" + link("Finance", "Intro.pdf"))

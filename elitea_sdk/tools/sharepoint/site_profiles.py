@@ -223,30 +223,43 @@ def _read_html(html: str) -> _HeadingLinks:
 
 def _descriptions(area_reads: List[Tuple[str, _HeadingLinks]],
                   sub_pages: List[Tuple[SitePage, List[SitePage]]]
-                  ) -> Tuple[Dict[str, str], Dict[Tuple[str, str], str]]:
+                  ) -> Tuple[Dict[str, str], Dict[Tuple[str, str], str], bool]:
     """The descriptions of areas, by name, and of sub-areas, by (area, sub-area).
 
     The two stay apart because a sub-area can carry the name of its area.
+    An error on one page keeps the descriptions already read and those of the other pages.
+    The last value is True after such an error.
     """
     # A sub-area with a page of its own takes the text of that page only, never the text under a heading
     paged = {(parent.title, page.title) for page, parents in sub_pages for parent in parents}
     areas: Dict[str, str] = {}
     sub_areas: Dict[Tuple[str, str], str] = {}
+    errors: List[str] = []
     for area, area_read in area_reads:
-        for heading in area_read.text_headings:
-            text = area_read.description(heading)
-            if not text:
-                continue
-            if not heading:
-                areas.setdefault(area, text)
-            elif (area, heading) not in paged:
-                sub_areas.setdefault((area, heading), text)
+        try:
+            for heading in area_read.text_headings:
+                text = area_read.description(heading)
+                if not text:
+                    continue
+                if not heading:
+                    areas.setdefault(area, text)
+                elif (area, heading) not in paged:
+                    sub_areas.setdefault((area, heading), text)
+        except Exception as exc:  # noqa: BLE001 - one page must not remove the descriptions of the others
+            errors.append(type(exc).__name__)
     for page, parents in sub_pages:
-        text = _read_html(page.html).description()
-        if text:
-            for parent in parents:
-                sub_areas.setdefault((parent.title, page.title), text)
-    return areas, sub_areas
+        try:
+            text = _read_html(page.html).description()
+            if text:
+                for parent in parents:
+                    sub_areas.setdefault((parent.title, page.title), text)
+        except Exception as exc:  # noqa: BLE001 - one page must not remove the descriptions of the others
+            errors.append(type(exc).__name__)
+    if errors:
+        # One line for the run, with class names only: a message may hold page text
+        logger.warning("[SP-profile] the descriptions of %d portal page(s) could not be read: %s",
+                       len(errors), ", ".join(sorted(set(errors))))
+    return areas, sub_areas, bool(errors)
 
 
 Pairs = FrozenSet[Tuple[str, str]]
@@ -377,7 +390,8 @@ def _classify(profile: SiteProfile, result: SitePagesResult) -> ProfileRead:
     sub_area_descriptions: Dict[Tuple[str, str], str] = {}
     descriptions_failed = False
     try:
-        area_descriptions, sub_area_descriptions = _descriptions(area_reads, list(sub_pages.values()))
+        area_descriptions, sub_area_descriptions, descriptions_failed = _descriptions(
+            area_reads, list(sub_pages.values()))
     except Exception as exc:  # noqa: BLE001 - a description error must not remove the area tags
         descriptions_failed = True
         # The class name only: a message may hold page text
