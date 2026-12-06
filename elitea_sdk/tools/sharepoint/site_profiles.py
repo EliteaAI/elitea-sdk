@@ -1,7 +1,9 @@
 """Known portals: tag each document with the area and sub-area its portal gives it.
 
 A profile is chosen by the exact host and path of the site URL. The area structure is read from pages
-the page walk already read; nothing here sends a request. A profile never fails a run: when the portal
+the page walk already read; nothing here sends a request. A portal with no Areas page and no Home page takes
+its areas from the titles of the pages in one folder and its documents from a list column, which the caller
+reads and hands over as a function. A profile never fails a run: when the portal
 structure cannot be read, `classify` returns a fallback with its reason and the run uses the generic
 portal mode.
 """
@@ -12,7 +14,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Tuple
 from urllib.parse import unquote
 
 from .site_navigation import SECTION_SEPARATOR
@@ -51,6 +53,8 @@ MAX_WARNING_TITLES = 5
 AREA_KEYS = ("area", "sub_area")
 FILE_KEYS = ("document_type", "country_variant", "global_policy")
 PROFILE_KEYS = (*AREA_KEYS, *FILE_KEYS)
+# The key under which the profile read stores the area column of the tag list
+TAG_KEY = "profile_areas"
 
 REASON_PAGE_LIST_EMPTY = "page_list_empty"
 REASON_LANDING_NOT_LISTED = "landing_not_listed"
@@ -60,13 +64,14 @@ REASON_NO_DOCUMENT_TAGGED = "no_document_tagged"
 REASON_STRUCTURE_UNREADABLE = "structure_unreadable"
 
 _FALLBACK_WARNINGS = {
-    REASON_LANDING_NOT_LISTED: "The portal profile was not used: the Areas page or the Areas block of the "
-                               "Home page is not on the site",
+    REASON_LANDING_NOT_LISTED: "The portal profile was not used: the Areas page, the Areas block of the Home "
+                               "page and the area pages of the portal are not on the site",
     REASON_LANDING_NOT_READ: "The portal profile was not used: the Areas page or the Home page could not be read",
     REASON_NO_AREA_LINKS: "The portal profile was not used: the Areas page or the Areas block of the Home page "
                           "links to no site page",
     REASON_NO_DOCUMENT_TAGGED: "The portal profile was not used: the expected page elements are missing, "
-                               "no document is linked from an area page",
+                               "no document is linked from an area page and no document names an area in "
+                               "the area column",
     REASON_STRUCTURE_UNREADABLE: "The portal profile was not used: the portal structure could not be read",
 }
 
@@ -84,15 +89,30 @@ class SiteProfile:
     home_title: str = "Home"
     home_file: str = "Home.aspx"
     areas_block: str = "Areas"
+    # A portal that draws its areas outside any page: the area pages are the pages directly in this folder
+    # (below the site path) whose title is in `area_titles`, and a document takes the area names of the
+    # `tag_column` column of the list `tag_list`. Empty: the profile has no such rule.
+    area_folder: str = ""
+    area_titles: Tuple[str, ...] = ()
+    tag_list: str = ""
+    tag_column: str = ""
 
     @property
     def site_url(self) -> str:
         return f"https://{self.host}{self.path}"
 
 
+# "Life Sciences, Healthcare, GxP" is one title: never split a title on its commas
 EPAM_POLICY = SiteProfile(
     name="epam_policy", host="epam.sharepoint.com", path="/sites/policy", short_host="policy.epam.com",
-    landing_title="Areas", landing_file="Areas.aspx")
+    landing_title="Areas", landing_file="Areas.aspx",
+    area_folder="SitePages/Policy/Parent Pages",
+    area_titles=(
+        "AI Compliance", "Business Continuity", "Data Privacy", "Environmental Management",
+        "Global People Management", "Health & Safety Management", "Information Management",
+        "IT Service Management", "Life Sciences, Healthcare, GxP", "Physical Infrastructure",
+        "Procurement and Vendor Management", "Quality Management", "Risk Management", "Security"),
+    tag_list="EPAM Regulations", tag_column="DocumentArea")
 PROFILES: Tuple[SiteProfile, ...] = (EPAM_POLICY,)
 
 
@@ -304,13 +324,19 @@ Pairs = FrozenSet[Tuple[str, str]]
 
 
 def tag_values(pairs: Iterable[Tuple[str, str]]) -> Dict[str, str]:
-    """The chunk keys of a set of (area, sub-area) pairs: sorted names joined with "; "."""
+    """The chunk keys of a set of (area, sub-area) pairs: sorted names joined with "; ".
+
+    A pair with an empty sub-area is a document on the area itself: its section path is the area name and,
+    with no sub-area name in the set, its section is the area names.
+    """
     pairs = set(pairs)
-    sub_areas = "; ".join(sorted({sub for _, sub in pairs}))
-    return {"area": "; ".join(sorted({area for area, _ in pairs})),
+    areas = "; ".join(sorted({area for area, _ in pairs}))
+    sub_areas = "; ".join(sorted({sub for _, sub in pairs} - {""}))
+    return {"area": areas,
             "sub_area": sub_areas,
-            "section_path": "; ".join(sorted(f"{area}{SECTION_SEPARATOR}{sub}" for area, sub in pairs)),
-            "section": sub_areas}
+            "section_path": "; ".join(sorted(f"{area}{SECTION_SEPARATOR}{sub}" if sub else area
+                                             for area, sub in pairs)),
+            "section": sub_areas or areas}
 
 
 @dataclass
@@ -328,10 +354,30 @@ class ProfileRead:
     area_descriptions: Dict[str, str] = field(default_factory=dict)
     sub_area_descriptions: Dict[Tuple[str, str], str] = field(default_factory=dict)
     descriptions_failed: bool = False
+    # The tag-column rule only: the list items (read once) and the area names with an area page, by the
+    # comparison key of their title. Files take their area from the items, one file at a time.
+    area_index: Any = None
+    area_keys: Dict[str, str] = field(default_factory=dict)
 
     @property
     def tags_areas(self) -> bool:
         return self.state in (STATE_OK, STATE_PARTIAL)
+
+    def _tagged_areas(self, item_metadata: Dict[str, Any]) -> Pairs:
+        """The (area, "") pairs of the names in the area column of one list item; a name no area page has is ignored."""
+        value = item_metadata.get(TAG_KEY)
+        names = {self.area_keys.get(_title_key(text)) for text in (value if isinstance(value, list) else [value])
+                 if isinstance(text, str)}
+        return frozenset((name, "") for name in names if name)
+
+    def tag_file(self, item_id: Any, file_metadata: Dict[str, Any]) -> None:
+        """Fill `file_pairs` for one file from the list item of the file, when the run reads the area column."""
+        if self.area_index is None or not item_id:
+            return
+        entry, _how = self.area_index.match(file_metadata)
+        pairs = self._tagged_areas(entry.metadata) if entry is not None else frozenset()
+        if pairs:
+            self.file_pairs[item_id] = pairs
 
     def file_tags(self, item_id: Any) -> Dict[str, str]:
         """The area keys of a file; `Unassigned` for a file no area page links."""
@@ -351,23 +397,78 @@ def _fallback(profile: SiteProfile, reason: str, warn: bool = True) -> ProfileRe
     return ProfileRead(profile, STATE_FALLBACK, reason, [_FALLBACK_WARNINGS[reason]] if warn else [])
 
 
-def classify(profile: SiteProfile, result: SitePagesResult) -> ProfileRead:
-    """Read the area structure from a finished walk. Never raises: a failure is a fallback."""
+def _title_key(text: Any) -> str:
+    """A title for comparison: runs of white space collapsed to one space, case folded."""
+    return " ".join(str(text).split()).casefold()
+
+
+def _tagged_area_pages(profile: SiteProfile, listed: List[SitePage]) -> Dict[str, List[SitePage]]:
+    """The listed pages directly in the area folder whose title is a profile title, by profile title.
+
+    A page in a sub-folder (such as Certificates) is no area. Two pages with one title give one area.
+    """
+    folder = f"{profile.path}/{profile.area_folder.strip('/')}".casefold()
+    titles = {_title_key(title): title for title in profile.area_titles}
+    found: Dict[str, List[SitePage]] = {}
+    for page in listed:
+        name = titles.get(_title_key(page.title))
+        if name and page.path.casefold().rpartition("/")[0] == folder:
+            found.setdefault(name, []).append(page)
+    return found
+
+
+def _classify_by_tag_column(profile: SiteProfile, result: SitePagesResult, listed: List[SitePage],
+                            read_library: Callable[[], Any]) -> ProfileRead:
+    """The areas of a portal with no Areas page and no Home page: area pages by title, files by a list column.
+
+    The pages need to be listed, not read. A file takes its areas later, one at a time (`tag_file`).
+    """
+    found = _tagged_area_pages(profile, listed)
+    if not found:
+        return _fallback(profile, REASON_LANDING_NOT_LISTED)
+    read = ProfileRead(
+        profile, STATE_OK, area_names=set(found), area_keys={_title_key(name): name for name in found},
+        area_index=read_library())
+    if not any(read._tagged_areas(entry.metadata) for entry in read.area_index.entries):
+        return _fallback(profile, REASON_NO_DOCUMENT_TAGGED)
+    read_urls = {page.url for page in result.pages}
+    read.page_pairs = {page.page_id: frozenset({(name, "")}) for name, pages in found.items() for page in pages
+                       if page.url in read_urls}
+    missing = [title for title in profile.area_titles if _title_key(title) not in read.area_keys]
+    if missing:
+        shown = ", ".join(missing[:MAX_WARNING_TITLES])
+        more = len(missing) - MAX_WARNING_TITLES
+        read.warnings.append(
+            f"The portal profile found no area page for {len(missing)} area name(s): "
+            f"{shown}{f' and {more} more' if more > 0 else ''}. Their documents are Unassigned")
+    return read
+
+
+def classify(profile: SiteProfile, result: SitePagesResult,
+             read_library: Optional[Callable[[], Any]] = None) -> ProfileRead:
+    """Read the area structure from a finished walk. Never raises: a failure is a fallback.
+
+    `read_library` returns the list items of the tag list as a `LibraryIndex`. It is called only by the
+    last rule (no Areas page and no Home page), so the other rules never read the list.
+    """
     try:
-        return _classify(profile, result)
+        return _classify(profile, result, read_library)
     except Exception as exc:  # noqa: BLE001 - a profile must never fail the run
         # The class name only: a message may hold page text
         logger.warning("[SP-profile] the portal structure could not be read: %s", type(exc).__name__)
         return _fallback(profile, REASON_STRUCTURE_UNREADABLE)
 
 
-def _classify(profile: SiteProfile, result: SitePagesResult) -> ProfileRead:
+def _classify(profile: SiteProfile, result: SitePagesResult,
+              read_library: Optional[Callable[[], Any]] = None) -> ProfileRead:
     listed = list(result.listed_pages)
     if not listed:
         # The walk has said why: its page list failed or the site has no pages
         return _fallback(profile, REASON_PAGE_LIST_EMPTY, warn=False)
     landing = choose_landing_page(profile, listed)
     if landing is None:
+        if profile.area_titles and read_library is not None:
+            return _classify_by_tag_column(profile, result, listed, read_library)
         return _fallback(profile, REASON_LANDING_NOT_LISTED)
     read_urls = {page.url for page in result.pages}
     if landing.url not in read_urls:
@@ -539,6 +640,9 @@ def build_tree(profile: SiteProfile, state: str, reason: str = "", read: Optiona
                tally: Optional[Tally] = None, built_at: Optional[str] = None) -> Dict[str, Any]:
     """The area tree of a run: names, counts, descriptions and the document ids of each sub-area.
 
+    A document that sits on an area itself (an empty sub-area name) gives that area an `items` list; the
+    area then has no sub-area for it. An area with no such document has no `items` key.
+
     Only `ok` and `partial` carry areas. Every tree carries `built_at`, by default the current UTC time.
     A failed description step also sets `descriptions_truncated`, so that the loss shows in the tree.
     """
@@ -555,7 +659,8 @@ def build_tree(profile: SiteProfile, state: str, reason: str = "", read: Optiona
     cut = len(names) > MAX_TREE_AREAS
     for area in names[:MAX_TREE_AREAS]:
         files_by_sub = tally.areas.get(area, {})
-        sub_names = sorted({sub for owner, sub in read.sub_area_pairs if owner == area} | set(files_by_sub))
+        # An empty sub-area name is a document that sits on the area itself: it is no sub-area
+        sub_names = sorted(({sub for owner, sub in read.sub_area_pairs if owner == area} | set(files_by_sub)) - {""})
         kept = sub_names[:budget]
         cut = cut or len(kept) < len(sub_names)
         budget -= len(kept)
@@ -566,8 +671,14 @@ def build_tree(profile: SiteProfile, state: str, reason: str = "", read: Optiona
             cut = cut or len(listed) < len(ids)
             places -= len(listed)
             sub_areas.append({"name": sub, "documents": len(ids), "items": listed})
-        tree["areas"].append({
-            "name": area, "documents": len(set().union(*files_by_sub.values())), "sub_areas": sub_areas})
+        entry = {"name": area, "documents": len(set().union(*files_by_sub.values())), "sub_areas": sub_areas}
+        area_ids = sorted(files_by_sub.get("", ()))
+        if area_ids:
+            listed_ids = area_ids[:places]
+            cut = cut or len(listed_ids) < len(area_ids)
+            places -= len(listed_ids)
+            entry["items"] = listed_ids
+        tree["areas"].append(entry)
     if cut:
         tree["truncated"] = True
     _add_descriptions(tree, read)

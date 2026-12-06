@@ -3,10 +3,12 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
+from urllib.parse import quote
 
 import pytest
 
 from elitea_sdk.tools.sharepoint import site_profiles
+from elitea_sdk.tools.sharepoint.library_metadata import LibraryEntry, LibraryIndex
 from elitea_sdk.tools.sharepoint.site_pages import (
     LinkedDocument,
     SitePage,
@@ -29,6 +31,7 @@ from elitea_sdk.tools.sharepoint.site_profiles import (
     STATE_OFF,
     STATE_OK,
     STATE_PARTIAL,
+    TAG_KEY,
     UNASSIGNED,
     ProfileRead,
     _read_html,
@@ -429,7 +432,8 @@ class TestFallbacks:
 
         assert (read.state, read.reason) == (STATE_FALLBACK, REASON_LANDING_NOT_LISTED)
         assert read.warnings == [
-            "The portal profile was not used: the Areas page or the Areas block of the Home page is not on the site"]
+            "The portal profile was not used: the Areas page, the Areas block of the Home page and the area "
+            "pages of the portal are not on the site"]
 
     def test_a_landing_page_that_cannot_be_read_is_a_fallback_that_warns(self):
         backend = PortalBackend()
@@ -459,7 +463,7 @@ class TestFallbacks:
         assert (read.state, read.reason) == (STATE_FALLBACK, REASON_NO_DOCUMENT_TAGGED)
         assert read.warnings == [
             "The portal profile was not used: the expected page elements are missing, "
-            "no document is linked from an area page"]
+            "no document is linked from an area page and no document names an area in the area column"]
 
     def test_an_error_while_reading_the_structure_is_a_fallback_and_the_log_holds_no_value(self, caplog):
         result = SitePagesResult(listed_pages=[object()])
@@ -948,3 +952,355 @@ class TestTree:
 
         assert [len(area["sub_areas"]) for area in tree["areas"]] == [MAX_TREE_SUB_AREAS, 0]
         assert tree["truncated"] is True
+
+
+# The live portal: no Areas page and no Home page. The areas are the Parent Pages whose title is a profile title
+PARENT_PAGES = "/sites/policy/SitePages/Policy/Parent Pages"
+LIST_ROOT = "/sites/policy/epam regulations"
+LIST_LINK = "https://epam.sharepoint.com/sites/policy/EPAM%20Regulations"
+AREA_TITLES = EPAM_POLICY.area_titles
+
+
+def parent_page(title, file_name=None, folder=PARENT_PAGES):
+    file_name = file_name or f"{title}.aspx"
+    return SitePage(page_id=f"id-{folder}/{file_name}", title=title,
+                    url=f"https://epam.sharepoint.com{quote(folder)}/{quote(file_name)}", path=f"{folder}/{file_name}")
+
+
+def live_pages(skip=()):
+    """The 14 area pages (the file name of Health & Safety Management drops the ampersand and keeps two spaces),
+    Generative AI (also titled AI Compliance) and Corporate Governance, and pages outside the folder."""
+    pages = [parent_page(title, "Health  Safety Management.aspx" if title.startswith("Health") else None)
+             for title in AREA_TITLES if title not in skip]
+    pages += [parent_page("AI Compliance", "Generative AI.aspx"), parent_page("Corporate Governance")]
+    pages += [parent_page("Security", "Security Certificate.aspx", f"{PARENT_PAGES}/Certificates"),
+              parent_page("Welcome", folder="/sites/policy/SitePages"),
+              parent_page("Data Privacy", folder="/sites/policy/SitePages/Policy")]
+    return pages
+
+
+def live_result(pages=None):
+    pages = live_pages() if pages is None else pages
+    return SitePagesResult(listed_pages=pages, pages=list(pages))
+
+
+def list_item(name, areas, item_id="item"):
+    return LibraryEntry(list_name="EPAM Regulations", item_id=item_id, path=f"{LIST_ROOT}/{name}".casefold(),
+                        name=name.casefold(), metadata={} if areas is None else {TAG_KEY: areas}, root=LIST_ROOT)
+
+
+def list_index(*entries):
+    index = LibraryIndex()
+    for entry in entries:
+        index.add(entry)
+    return index
+
+
+def library_file(name, item_id, link=None):
+    return {"Name": name, "Path": f"/drives/d/root:/{name}", "id": item_id,
+            "Link": link or f"{LIST_LINK}/{quote(name)}"}
+
+
+class Reader:
+    """The function classify calls to read the list: it counts its calls."""
+
+    def __init__(self, index=None, error=None):
+        self.index, self.error, self.calls = index, error, 0
+
+    def __call__(self):
+        self.calls += 1
+        if self.error:
+            raise self.error
+        return self.index
+
+
+# Cases A to D of the live portal: each file, and below it the names of its DocumentArea value
+VIEWER_LINK = "https://epam.sharepoint.com/sites/policy/_layouts/15/Doc.aspx?sourcedoc=%7Babc%7D"
+LIVE_FILES = (
+    library_file("Privacy And Security.docx", "d-a"),
+    library_file("Quality.pdf", "d-b"),
+    library_file("Governance.pdf", "d-c"),
+    library_file("Viewer.docx", "d-d", VIEWER_LINK),
+)
+LIVE_INDEX = list_index(
+    list_item("Privacy And Security.docx", ["Data Privacy", "Security"], "i-a"),
+    list_item("Quality.pdf", ["corporate governance", "quality   management"], "i-b"),
+    list_item("Governance.pdf", "Corporate Governance", "i-c"),
+    list_item("Viewer.docx", ["Security"], "i-d"))
+
+
+def live_read(index=LIVE_INDEX, pages=None):
+    read = classify(EPAM_POLICY, live_result(pages), Reader(index))
+    for entry in LIVE_FILES:
+        read.tag_file(entry["id"], entry)
+    return read
+
+
+class TestTagColumnAreas:
+    def test_the_profile_lists_fourteen_titles_and_keeps_the_commas_of_one(self):
+        assert len(AREA_TITLES) == 14 and len(set(AREA_TITLES)) == 14
+        assert "Life Sciences, Healthcare, GxP" in AREA_TITLES and "Life Sciences" not in AREA_TITLES
+        assert (EPAM_POLICY.area_folder, EPAM_POLICY.tag_list, EPAM_POLICY.tag_column) == (
+            "SitePages/Policy/Parent Pages", "EPAM Regulations", "DocumentArea")
+
+    def test_the_other_profile_fields_default_to_empty_so_the_old_rules_stay(self):
+        plain = site_profiles.SiteProfile("x", "h", "/p", "s", "Areas", "Areas.aspx")
+
+        assert (plain.area_folder, plain.area_titles, plain.tag_list, plain.tag_column) == ("", (), "", "")
+
+    def test_the_live_layout_is_ok_with_fourteen_areas_and_ai_compliance_once(self):
+        reader = Reader(LIVE_INDEX)
+
+        read = classify(EPAM_POLICY, live_result(), reader)
+
+        assert (read.state, read.reason, read.warnings, reader.calls) == (STATE_OK, "", [], 1)
+        assert read.tags_areas and read.area_names == set(AREA_TITLES)
+        assert len(read.area_names) == 14
+        assert read.sub_area_pairs == set()
+
+    def test_the_pages_of_an_area_title_tag_that_area_and_other_pages_tag_nothing(self):
+        read = classify(EPAM_POLICY, live_result(), Reader(LIVE_INDEX))
+
+        assert read.page_tags(parent_page("AI Compliance", "Generative AI.aspx").page_id)["area"] == "AI Compliance"
+        assert read.page_tags(parent_page("AI Compliance").page_id)["area"] == "AI Compliance"
+        health = parent_page("Health & Safety Management", "Health  Safety Management.aspx")
+        assert read.page_tags(health.page_id) == {"area": "Health & Safety Management", "sub_area": "",
+                                                  "section_path": "Health & Safety Management",
+                                                  "section": "Health & Safety Management"}
+        assert read.page_tags(parent_page("Corporate Governance").page_id)["area"] == UNASSIGNED
+        assert read.page_tags(parent_page("Welcome", folder="/sites/policy/SitePages").page_id)["area"] == UNASSIGNED
+
+    def test_case_a_a_document_in_two_areas_has_both_and_the_tree_lists_it_under_both(self):
+        read = live_read()
+        tally = Tally()
+        tally.add("d-a", read.file_pairs["d-a"])
+
+        assert read.file_tags("d-a") == {"area": "Data Privacy; Security", "sub_area": "",
+                                         "section_path": "Data Privacy; Security", "section": "Data Privacy; Security"}
+        tree = build_tree(EPAM_POLICY, read.state, read=read, tally=tally, built_at=BUILT_AT)
+        by_name = {area["name"]: area for area in tree["areas"]}
+        assert len(tree["areas"]) == 14 and tree["documents"] == 1
+        assert by_name["Data Privacy"] == {"name": "Data Privacy", "documents": 1, "sub_areas": [], "items": ["d-a"]}
+        assert by_name["Security"] == {"name": "Security", "documents": 1, "sub_areas": [], "items": ["d-a"]}
+        assert by_name["Risk Management"] == {"name": "Risk Management", "documents": 0, "sub_areas": []}
+        assert json.loads(json.dumps(tree)) == tree
+
+    def test_case_b_names_match_without_case_and_with_runs_of_spaces_and_an_unknown_name_is_ignored(self):
+        read = live_read()
+
+        assert read.file_pairs["d-b"] == frozenset({("Quality Management", "")})
+        assert read.file_tags("d-b")["area"] == "Quality Management"
+
+    def test_case_c_a_document_with_only_an_unknown_name_is_unassigned_and_the_name_is_no_area(self):
+        read = live_read()
+
+        assert "d-c" not in read.file_pairs
+        assert read.file_tags("d-c") == {"area": UNASSIGNED, "sub_area": UNASSIGNED}
+        assert "Corporate Governance" not in read.area_names
+
+    def test_case_d_a_viewer_link_finds_no_list_item_so_the_document_is_unassigned(self):
+        read = live_read()
+
+        assert "d-d" not in read.file_pairs
+        assert read.file_tags("d-d")["area"] == UNASSIGNED
+
+    def test_a_title_with_no_page_stays_out_of_the_tree_and_one_warning_names_it(self):
+        read = classify(EPAM_POLICY, live_result(live_pages(skip=("Risk Management",))), Reader(LIVE_INDEX))
+
+        assert read.state == STATE_OK and "Risk Management" not in read.area_names
+        assert read.warnings == ["The portal profile found no area page for 1 area name(s): Risk Management. "
+                                 "Their documents are Unassigned"]
+
+    def test_a_document_named_for_an_area_with_no_page_keeps_only_the_areas_with_a_page(self):
+        index = list_index(list_item("A.pdf", ["Risk Management", "Security"]))
+        read = classify(EPAM_POLICY, live_result(live_pages(skip=("Risk Management",))), Reader(index))
+        read.tag_file("d", library_file("A.pdf", "d"))
+
+        assert read.file_pairs["d"] == frozenset({("Security", "")})
+
+    def test_the_warning_for_many_titles_shows_five_and_counts_the_rest(self):
+        # AI Compliance stays: the Generative AI page carries that title too
+        skip = AREA_TITLES[1:8]
+        read = classify(EPAM_POLICY, live_result(live_pages(skip=skip)), Reader(LIVE_INDEX))
+
+        assert read.warnings == [
+            "The portal profile found no area page for 7 area name(s): " + ", ".join(skip[:5])
+            + " and 2 more. Their documents are Unassigned"]
+
+    def test_a_page_in_a_sub_folder_or_outside_the_folder_is_no_area_page(self):
+        pages = [parent_page("Security", "Security Certificate.aspx", f"{PARENT_PAGES}/Certificates"),
+                 parent_page("Security", folder="/sites/policy/SitePages"),
+                 parent_page("Security", folder=PARENT_PAGES + " 2"),
+                 parent_page("Corporate Governance")]
+        reader = Reader(LIVE_INDEX)
+
+        read = classify(EPAM_POLICY, live_result(pages), reader)
+
+        assert (read.state, read.reason) == (STATE_FALLBACK, REASON_LANDING_NOT_LISTED)
+        assert reader.calls == 0
+
+    def test_the_folder_and_the_title_are_compared_without_case_and_with_runs_of_spaces(self):
+        page = parent_page("  data   PRIVACY ", folder=PARENT_PAGES.upper())
+
+        read = classify(EPAM_POLICY, live_result([page]), Reader(LIVE_INDEX))
+
+        assert read.state == STATE_OK and read.area_names == {"Data Privacy"}
+
+    def test_no_matching_parent_page_is_landing_not_listed_with_its_warning_and_no_read(self):
+        reader = Reader(LIVE_INDEX)
+
+        read = classify(EPAM_POLICY, live_result([parent_page("Corporate Governance")]), reader)
+
+        assert (read.state, read.reason, reader.calls) == (STATE_FALLBACK, REASON_LANDING_NOT_LISTED, 0)
+        assert read.warnings == [
+            "The portal profile was not used: the Areas page, the Areas block of the Home page and the area "
+            "pages of the portal are not on the site"]
+
+    def test_a_reader_that_raises_is_structure_unreadable_and_the_log_holds_no_value(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            read = classify(EPAM_POLICY, live_result(), Reader(error=RuntimeError("secret-column-name")))
+
+        assert (read.state, read.reason) == (STATE_FALLBACK, REASON_STRUCTURE_UNREADABLE)
+        assert [(record.getMessage(), record.args) for record in caplog.records] == [
+            ("[SP-profile] the portal structure could not be read: RuntimeError", ("RuntimeError",))]
+
+    @pytest.mark.parametrize("entries", [
+        (), (list_item("A.pdf", None),), (list_item("A.pdf", "Corporate Governance"),),
+        (list_item("A.pdf", ["Unknown", "QMS and ISMS Management"]),),
+        (list_item("A.pdf", 5),), (list_item("A.pdf", [None, 7, {"x": 1}]),), (list_item("A.pdf", ""),),
+        (list_item("A.pdf", ["Security\x00"]),)])
+    def test_no_item_with_a_known_area_name_is_no_document_tagged(self, entries):
+        read = classify(EPAM_POLICY, live_result(), Reader(list_index(*entries)))
+
+        assert (read.state, read.reason) == (STATE_FALLBACK, REASON_NO_DOCUMENT_TAGGED)
+        assert read.warnings == [
+            "The portal profile was not used: the expected page elements are missing, "
+            "no document is linked from an area page and no document names an area in the area column"]
+
+    def test_an_empty_page_list_is_page_list_empty_and_the_list_is_not_read(self):
+        reader = Reader(LIVE_INDEX)
+
+        read = classify(EPAM_POLICY, SitePagesResult(), reader)
+
+        assert (read.state, read.reason, read.warnings, reader.calls) == (
+            STATE_FALLBACK, REASON_PAGE_LIST_EMPTY, [], 0)
+
+    def test_without_a_reader_the_last_rule_is_off_and_the_site_is_landing_not_listed(self):
+        read = classify(EPAM_POLICY, live_result())
+
+        assert (read.state, read.reason) == (STATE_FALLBACK, REASON_LANDING_NOT_LISTED)
+
+    def test_a_profile_with_no_area_titles_never_reads_the_list(self):
+        plain = site_profiles.SiteProfile(
+            EPAM_POLICY.name, EPAM_POLICY.host, EPAM_POLICY.path, EPAM_POLICY.short_host, "Areas", "Areas.aspx")
+        reader = Reader(LIVE_INDEX)
+
+        read = classify(plain, live_result(), reader)
+
+        assert (read.state, read.reason, reader.calls) == (STATE_FALLBACK, REASON_LANDING_NOT_LISTED, 0)
+
+    def test_an_areas_page_keeps_the_old_tree_and_the_reader_is_never_called(self):
+        reader = Reader(error=AssertionError("the list must not be read"))
+        result = walked()
+
+        read = classify(EPAM_POLICY, result, reader)
+
+        assert (read.state, reader.calls) == (STATE_OK, 0)
+        assert read.area_index is None and read.area_names == {"Finance", "People"}
+        assert read.file_pairs == classify(EPAM_POLICY, result).file_pairs
+
+    def test_a_home_page_keeps_the_old_tree_and_the_reader_is_never_called(self):
+        reader = Reader(error=AssertionError("the list must not be read"))
+        pages = home_pages(page_link("Finance.aspx") + page_link("People.aspx"))
+
+        read = classify(EPAM_POLICY, walked(PortalBackend(pages)), reader)
+
+        assert (read.state, read.area_names, reader.calls) == (STATE_OK, {"Finance", "People"}, 0)
+
+    def test_an_areas_page_beside_the_parent_pages_wins_and_the_reader_is_never_called(self):
+        listed = [*live_pages(), parent_page("Areas", folder="/sites/policy/SitePages")]
+        reader = Reader(LIVE_INDEX)
+
+        read = classify(EPAM_POLICY, live_result(listed), reader)
+
+        assert (read.reason, reader.calls) == (REASON_NO_AREA_LINKS, 0)
+
+    def test_tag_file_does_nothing_without_an_index(self):
+        plain = ProfileRead(EPAM_POLICY, STATE_OK)
+
+        plain.tag_file("d", library_file("A.pdf", "d"))
+
+        assert plain.file_pairs == {}
+
+    @pytest.mark.parametrize("item_id", [None, ""])
+    def test_tag_file_does_nothing_without_an_item_id(self, item_id):
+        read = live_read()
+        before = dict(read.file_pairs)
+
+        read.tag_file(item_id, LIVE_FILES[0])
+
+        assert read.file_pairs == before
+
+    def test_tag_file_twice_gives_the_same_pairs(self):
+        read = live_read()
+        before = dict(read.file_pairs)
+
+        read.tag_file("d-a", LIVE_FILES[0])
+
+        assert read.file_pairs == before
+
+    def test_a_list_item_without_the_column_leaves_the_file_unassigned(self):
+        index = list_index(list_item("A.pdf", ["Security"]), list_item("B.pdf", None))
+        read = classify(EPAM_POLICY, live_result(), Reader(index))
+        read.tag_file("b", library_file("B.pdf", "b"))
+        read.tag_file("x", library_file("Other.pdf", "x"))
+
+        assert read.file_pairs == {}
+
+    def test_a_name_that_two_items_share_is_ambiguous_and_the_file_is_unassigned(self):
+        index = list_index(list_item("A.pdf", ["Security"], "i1"), list_item("A.pdf", ["Data Privacy"], "i2"))
+        read = classify(EPAM_POLICY, live_result(), Reader(index))
+        read.tag_file("a", {"Name": "A.pdf", "id": "a"})
+
+        assert read.file_pairs == {}
+
+    def test_non_ascii_names_match_even_when_a_case_change_alters_the_length(self):
+        profile = site_profiles.SiteProfile(
+            "x", "epam.sharepoint.com", "/sites/policy", "s", "Areas", "Areas.aspx",
+            area_folder="SitePages/Policy/Parent Pages", area_titles=("Straße", "Ünï Çode"),
+            tag_list="L", tag_column="C")
+        pages = [parent_page("STRASSE"), parent_page("ünï   çode")]
+        index = list_index(list_item("A.pdf", ["strasse", "ÜNÏ ÇODE", "STRAẞE"]))
+
+        read = classify(profile, live_result(pages), Reader(index))
+        read.tag_file("a", library_file("A.pdf", "a"))
+
+        assert read.area_names == {"Straße", "Ünï Çode"}
+        assert read.file_pairs["a"] == frozenset({("Straße", ""), ("Ünï Çode", "")})
+
+    def test_tag_values_of_documents_on_an_area_itself_have_no_sub_area_and_the_area_as_section(self):
+        assert tag_values([("B", ""), ("A", "")]) == {
+            "area": "A; B", "sub_area": "", "section_path": "A; B", "section": "A; B"}
+
+    def test_the_tree_places_cap_counts_the_ids_under_an_area_and_sets_truncated(self, monkeypatch):
+        monkeypatch.setattr(site_profiles, "MAX_TREE_PLACES", 2)
+        tally = Tally()
+        for item_id in ("c", "a", "b"):
+            tally.add(item_id, {("Security", "")})
+        read = ProfileRead(EPAM_POLICY, STATE_OK, area_names={"Security"})
+
+        tree = build_tree(EPAM_POLICY, STATE_OK, read=read, tally=tally, built_at=BUILT_AT)
+
+        assert tree["areas"] == [{"name": "Security", "documents": 3, "sub_areas": [], "items": ["a", "b"]}]
+        assert tree["truncated"] is True
+
+    def test_an_area_with_documents_on_itself_and_in_a_sub_area_keeps_both(self):
+        tally = Tally()
+        tally.add("a", {("Security", "")})
+        tally.add("b", {("Security", "Audits")})
+        read = ProfileRead(EPAM_POLICY, STATE_OK, area_names={"Security"})
+
+        tree = build_tree(EPAM_POLICY, STATE_OK, read=read, tally=tally, built_at=BUILT_AT)
+
+        assert tree["areas"] == [{"name": "Security", "documents": 2, "items": ["a"], "sub_areas": [
+            {"name": "Audits", "documents": 1, "items": ["b"]}]}]
