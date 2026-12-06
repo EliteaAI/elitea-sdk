@@ -77,6 +77,11 @@ class SiteProfile:
     short_host: str
     landing_title: str
     landing_file: str
+    # A portal with no Areas page lists its areas in a block of its Home page: a heading with this text
+    # and the links below it up to the next heading
+    home_title: str = "Home"
+    home_file: str = "Home.aspx"
+    areas_block: str = "Areas"
 
     @property
     def site_url(self) -> str:
@@ -127,13 +132,44 @@ def read_site_profile(value: Any) -> str:
     raise SitePagesSettingError(f"site_profile must be '{SITE_PROFILE_AUTO}' or '{SITE_PROFILE_OFF}'.")
 
 
-def choose_landing_page(profile: SiteProfile, pages: Iterable[SitePage]) -> Optional[SitePage]:
-    """The page of the list that is the area landing page: by title or by file name."""
-    title, file_name = profile.landing_title.casefold(), profile.landing_file.casefold()
+def _page_named(pages: Iterable[SitePage], title: str, file_name: str) -> Optional[SitePage]:
+    """The first page with this title or this file name, compared without case."""
+    title, file_name = title.casefold(), file_name.casefold()
     for page in pages:
         if page.title.casefold() == title or page.path.rsplit("/", 1)[-1].casefold() == file_name:
             return page
     return None
+
+
+def choose_landing_page(profile: SiteProfile, pages: Iterable[SitePage]) -> Optional[SitePage]:
+    """The page of the list that is the area landing page.
+
+    The Areas page comes first, by title or by file name. A site with no such page gives its Home page.
+    """
+    pages = list(pages)
+    areas_page = _page_named(pages, profile.landing_title, profile.landing_file)
+    return areas_page or _page_named(pages, profile.home_title, profile.home_file)
+
+
+def _page_key(url: str) -> Optional[Tuple[Any, str]]:
+    """Host and path of a page URL as the walk matches pages: the path is unquoted and compared without case."""
+    parts = https_parts(url)
+    return None if parts is None else (parts.hostname, unquote(parts.path).casefold())
+
+
+def _area_pages(profile: SiteProfile, landing: SitePage, listed: List[SitePage]) -> List[SitePage]:
+    """The pages of the list that are areas.
+
+    An Areas page gives every page it links to. A Home page gives only the pages that its Areas block links
+    to, so the other blocks of the page (such as Service Delivery) add no area.
+    """
+    others = [page for page in listed if page.url != landing.url]
+    if _page_named([landing], profile.landing_title, profile.landing_file) is landing:
+        return [page for page in others if landing.url in page.linked_from]
+    block = profile.areas_block.casefold()
+    targets = {_page_key(link_url(landing.url, href)) for href, _text, heading in _read_html(landing.html).links
+               if heading.casefold() == block}
+    return [page for page in others if _page_key(page.url) in targets]
 
 
 class _HeadingLinks(_LinkCollector):
@@ -334,7 +370,7 @@ def _classify(profile: SiteProfile, result: SitePagesResult) -> ProfileRead:
     read_urls = {page.url for page in result.pages}
     if landing.url not in read_urls:
         return _fallback(profile, REASON_LANDING_NOT_READ)
-    areas = [page for page in listed if page.url != landing.url and landing.url in page.linked_from]
+    areas = _area_pages(profile, landing, listed)
     if not areas:
         return _fallback(profile, REASON_NO_AREA_LINKS)
     area_by_url = {page.url: page for page in areas}

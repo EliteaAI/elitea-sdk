@@ -194,8 +194,126 @@ class TestChooseLandingPage:
         assert choose_landing_page(EPAM_POLICY, [landing]) is landing
 
     def test_no_landing_page_gives_none(self):
-        assert choose_landing_page(EPAM_POLICY, [self.listed("Home"), self.listed("Areas of work")]) is None
+        assert choose_landing_page(EPAM_POLICY, [self.listed("Welcome"), self.listed("Areas of work")]) is None
         assert choose_landing_page(EPAM_POLICY, []) is None
+
+    def test_the_home_page_is_the_landing_page_when_the_site_has_no_areas_page(self):
+        home = self.listed("home", "Home.aspx")
+        assert choose_landing_page(EPAM_POLICY, [self.listed("Welcome"), home]) is home
+        by_file = self.listed("Start here", "HOME.aspx")
+        assert choose_landing_page(EPAM_POLICY, [by_file]) is by_file
+
+    def test_the_areas_page_wins_over_the_home_page_in_any_order(self):
+        home, landing = self.listed("Home", "Home.aspx"), self.listed("Areas")
+        assert choose_landing_page(EPAM_POLICY, [home, landing]) is landing
+        assert choose_landing_page(EPAM_POLICY, [landing, home]) is landing
+
+
+HOME_PAGE_ID = "p-home"
+
+
+def home_page(*blocks):
+    """The html of a Home page: each block is a heading and the links under it."""
+    return "".join(f"<h2>{heading}</h2>{body}" for heading, body in blocks)
+
+
+def home_pages(areas_block, **changes):
+    """The portal with no Areas page: the Home page lists the areas in its Areas block."""
+    pages = {name: entry for name, entry in PAGES.items() if name != "Areas.aspx"}
+    pages["Delivery.aspx"] = ("p-delivery", link("Security", "Security-IT.pdf"))
+    pages["Home.aspx"] = (HOME_PAGE_ID, home_page(
+        ("Areas", areas_block), ("Service Delivery", page_link("Delivery.aspx") + page_link("Welcome.aspx"))))
+    pages.update(changes)
+    return pages
+
+
+class TestHomePageLanding:
+    AREAS_BLOCK = page_link("Finance.aspx") + page_link("People.aspx")
+
+    def test_the_areas_are_the_pages_of_the_areas_block_of_the_home_page(self):
+        read = classify(EPAM_POLICY, walked(PortalBackend(home_pages(self.AREAS_BLOCK))))
+
+        assert read.state == STATE_OK and read.reason == "" and read.warnings == []
+        assert read.area_names == {"Finance", "People"}
+        assert read.file_tags("d-guide")["area"] == "People"
+        assert read.file_tags("d-guide")["sub_area"] == "Hiring"
+
+    def test_a_page_linked_from_the_service_delivery_block_is_no_area(self):
+        read = classify(EPAM_POLICY, walked(PortalBackend(home_pages(self.AREAS_BLOCK))))
+
+        assert "Delivery" not in read.area_names and "Welcome" not in read.area_names
+        assert read.file_tags("d-security-it") == {"area": UNASSIGNED, "sub_area": UNASSIGNED}
+
+    def test_a_link_above_every_heading_of_the_home_page_is_no_area(self):
+        html = page_link("Delivery.aspx") + home_page(("Areas", self.AREAS_BLOCK))
+        pages = home_pages(self.AREAS_BLOCK, **{"Home.aspx": (HOME_PAGE_ID, html)})
+
+        read = classify(EPAM_POLICY, walked(PortalBackend(pages)))
+
+        assert read.area_names == {"Finance", "People"}
+
+    def test_the_block_heading_is_found_without_case_and_its_links_without_path_case(self):
+        block = ('<a href="/sites/policy/sitepages/FINANCE.ASPX">x</a>'
+                 '<a href="/sites/policy/SitePages/Gone.aspx">not on the site</a>')
+        html = home_page(("  areas ", block))
+
+        read = classify(EPAM_POLICY, walked(PortalBackend(home_pages(block, **{"Home.aspx": (HOME_PAGE_ID, html)}))))
+
+        assert read.area_names == {"Finance"}
+
+    def test_a_document_under_two_sub_areas_is_in_both_places_of_the_tree(self):
+        tree = portal_tree(walked(PortalBackend(home_pages(self.AREAS_BLOCK))))
+
+        finance = next(area for area in tree["areas"] if area["name"] == "Finance")
+        places = {sub["name"]: sub["items"] for sub in finance["sub_areas"]}
+        assert tree["state"] == STATE_OK
+        assert [area["name"] for area in tree["areas"]] == ["Finance", "People"]
+        assert "d-travel" in places["Travel"] and "d-travel" in places["Expenses"]
+
+    def test_the_areas_page_is_the_first_choice_when_the_site_has_both(self):
+        pages = home_pages(page_link("Delivery.aspx"), **{"Areas.aspx": PAGES["Areas.aspx"]})
+
+        read = classify(EPAM_POLICY, walked(PortalBackend(pages)))
+
+        assert read.area_names == {"Finance", "People"}
+
+    def test_a_home_page_with_no_areas_block_is_a_fallback_that_warns(self):
+        html = home_page(("Service Delivery", page_link("Finance.aspx") + page_link("People.aspx")))
+        pages = home_pages("", **{"Home.aspx": (HOME_PAGE_ID, html)})
+
+        read = classify(EPAM_POLICY, walked(PortalBackend(pages)))
+
+        assert (read.state, read.reason) == (STATE_FALLBACK, REASON_NO_AREA_LINKS)
+        assert not read.tags_areas
+
+    def test_an_areas_block_with_no_page_link_is_a_fallback_that_warns(self):
+        pages = home_pages(link("Finance", "Intro.pdf") + "<p>None yet</p>")
+
+        read = classify(EPAM_POLICY, walked(PortalBackend(pages)))
+
+        assert (read.state, read.reason) == (STATE_FALLBACK, REASON_NO_AREA_LINKS)
+
+    def test_a_home_page_that_cannot_be_read_is_a_fallback_that_warns(self):
+        backend = PortalBackend(home_pages(self.AREAS_BLOCK))
+        backend.unreadable = {"Home.aspx"}
+
+        read = classify(EPAM_POLICY, walked(backend))
+
+        assert (read.state, read.reason) == (STATE_FALLBACK, REASON_LANDING_NOT_READ)
+
+    def test_a_site_with_neither_an_areas_page_nor_a_home_page_is_a_fallback_that_warns(self):
+        pages = {name: entry for name, entry in PAGES.items() if name != "Areas.aspx"}
+
+        read = classify(EPAM_POLICY, walked(PortalBackend(pages)))
+
+        assert (read.state, read.reason) == (STATE_FALLBACK, REASON_LANDING_NOT_LISTED)
+
+    def test_the_home_page_links_are_not_read_from_another_site(self):
+        other = '<a href="https://other.sharepoint.com/sites/policy/SitePages/Finance.aspx">Finance</a>'
+
+        read = classify(EPAM_POLICY, walked(PortalBackend(home_pages(other))))
+
+        assert (read.state, read.reason) == (STATE_FALLBACK, REASON_NO_AREA_LINKS)
 
 
 class TestAreaStructure:
