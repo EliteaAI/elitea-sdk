@@ -261,6 +261,15 @@ class TestHomePageLanding:
 
         assert read.area_names == {"Finance"}
 
+    @pytest.mark.parametrize("tag", ["h3", "h4"])
+    def test_the_areas_block_is_found_under_a_deeper_heading(self, tag):
+        html = (f"<{tag}>Areas</{tag}>{self.AREAS_BLOCK}"
+                f"<{tag}>Service Delivery</{tag}>{page_link('Delivery.aspx')}")
+
+        read = classify(EPAM_POLICY, walked(PortalBackend(home_pages("", **{"Home.aspx": (HOME_PAGE_ID, html)}))))
+
+        assert read.state == STATE_OK and read.area_names == {"Finance", "People"}
+
     def test_a_document_under_two_sub_areas_is_in_both_places_of_the_tree(self):
         tree = portal_tree(walked(PortalBackend(home_pages(self.AREAS_BLOCK))))
 
