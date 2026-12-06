@@ -428,7 +428,8 @@ class TestFallbacks:
         read = classify(EPAM_POLICY, walked(PortalBackend(pages)))
 
         assert (read.state, read.reason) == (STATE_FALLBACK, REASON_LANDING_NOT_LISTED)
-        assert read.warnings == ["The portal profile was not used: the Areas page is not on the site"]
+        assert read.warnings == [
+            "The portal profile was not used: the Areas page or the Areas block of the Home page is not on the site"]
 
     def test_a_landing_page_that_cannot_be_read_is_a_fallback_that_warns(self):
         backend = PortalBackend()
@@ -437,7 +438,7 @@ class TestFallbacks:
         read = classify(EPAM_POLICY, walked(backend))
 
         assert (read.state, read.reason) == (STATE_FALLBACK, REASON_LANDING_NOT_READ)
-        assert read.warnings == ["The portal profile was not used: the Areas page could not be read"]
+        assert read.warnings == ["The portal profile was not used: the Areas page or the Home page could not be read"]
 
     def test_a_landing_page_with_no_page_links_is_a_fallback_that_warns(self):
         pages = pages_with(**{"Areas.aspx": ("p-areas", "<p>Nothing here</p>")})
@@ -445,7 +446,9 @@ class TestFallbacks:
         read = classify(EPAM_POLICY, walked(PortalBackend(pages)))
 
         assert (read.state, read.reason) == (STATE_FALLBACK, REASON_NO_AREA_LINKS)
-        assert read.warnings == ["The portal profile was not used: the Areas page links to no site page"]
+        assert read.warnings == [
+            "The portal profile was not used: the Areas page or the Areas block of the Home page "
+            "links to no site page"]
 
     def test_area_pages_that_link_no_document_are_a_fallback_that_warns(self):
         pages = pages_with(**{"Finance.aspx": ("p-finance", "<p>Empty</p>"),

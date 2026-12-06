@@ -60,9 +60,11 @@ REASON_NO_DOCUMENT_TAGGED = "no_document_tagged"
 REASON_STRUCTURE_UNREADABLE = "structure_unreadable"
 
 _FALLBACK_WARNINGS = {
-    REASON_LANDING_NOT_LISTED: "The portal profile was not used: the Areas page is not on the site",
-    REASON_LANDING_NOT_READ: "The portal profile was not used: the Areas page could not be read",
-    REASON_NO_AREA_LINKS: "The portal profile was not used: the Areas page links to no site page",
+    REASON_LANDING_NOT_LISTED: "The portal profile was not used: the Areas page or the Areas block of the "
+                               "Home page is not on the site",
+    REASON_LANDING_NOT_READ: "The portal profile was not used: the Areas page or the Home page could not be read",
+    REASON_NO_AREA_LINKS: "The portal profile was not used: the Areas page or the Areas block of the Home page "
+                          "links to no site page",
     REASON_NO_DOCUMENT_TAGGED: "The portal profile was not used: the expected page elements are missing, "
                                "no document is linked from an area page",
     REASON_STRUCTURE_UNREADABLE: "The portal profile was not used: the portal structure could not be read",
