@@ -324,6 +324,7 @@ class PGVectorAdapter(VectorStoreAdapter):
                          language: str, filter: Optional[dict], k: int) -> List[Tuple[Document, float, float]]:
         """Rows of the collection whose ``field`` holds any word of ``query``, best text rank first.
 
+        Rows of equal rank come nearest vector first, so the limit keeps the closest ones.
         Returns (document, text rank, vector distance). ``filter`` is the filter of the dense call,
         so both arms see the same rows. ``page_content`` is the chunk text; any other name is a
         metadata key.
@@ -343,11 +344,11 @@ class PGVectorAdapter(VectorStoreAdapter):
             clauses = [row.collection_id == collection.uuid, words.bool_op('@@')(any_word)]
             if filter:
                 clauses.append(store._create_filter_clause(filter))
+            distance = store.distance_strategy(embedding).label('distance')
             statement = (
-                select(row.id, row.document, row.cmetadata, rank.label('rank'),
-                       store.distance_strategy(embedding).label('distance'))
+                select(row.id, row.document, row.cmetadata, rank.label('rank'), distance)
                 .where(*clauses)
-                .order_by(rank.desc(), row.id)
+                .order_by(rank.desc(), distance, row.id)
                 .limit(k)
             )
             rows = session.execute(statement).all()

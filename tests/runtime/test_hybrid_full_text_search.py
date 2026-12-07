@@ -5,17 +5,20 @@ The SQL of the text arm runs against a real Postgres in
 """
 
 import logging
+import re
 from types import SimpleNamespace
 
 import pytest
 from langchain_core.documents import Document
-from langchain_core.tools import ToolException
 from langchain_postgres import PGVector
 from langchain_postgres.vectorstores import DistanceStrategy, _get_embedding_collection_store
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import OperationalError
 
+from elitea_sdk.runtime.tools import vectorstore, vectorstore_base
 from elitea_sdk.runtime.tools.vectorstore import VectorStoreWrapper
 from elitea_sdk.runtime.tools.vectorstore_base import VectorStoreWrapperBase
+from elitea_sdk.tools.index_params import build_base_search_params, build_base_stepback_search_params
 from elitea_sdk.tools.vector_adapters import VectorStoreAdapter as adapter_module
 from elitea_sdk.tools.vector_adapters.VectorStoreAdapter import ChromaAdapter, PGVectorAdapter
 
@@ -87,6 +90,11 @@ def scores(results):
     return [(item["page_content"], round(item["score"], 4)) for item in results]
 
 
+def legacy_wrapper(adapter, store):
+    return VectorStoreWrapper.model_construct(
+        llm=None, vectorstore_type="PGVector", vectorstore=store, vector_adapter=adapter)
+
+
 class TestMerge:
     def test_a_text_only_hit_reaches_the_result_above_the_cut_off(self):
         # dense score 0.1 alone is under the cut_off of 0.2
@@ -143,17 +151,39 @@ class TestMerge:
 
         assert scores(results) == [("first chunk", 0.8), ("second chunk", 0.4)]
 
-    def test_a_text_hit_never_replaces_another_row_with_the_same_chunk_key(self):
+    @pytest.mark.parametrize("order", [1, -1])
+    def test_rows_of_one_chunk_are_one_entry_with_the_highest_score(self, order):
         # title and body rows of one chunk share id and chunk_id
         dense = [(doc("row-body", "body", id="doc-a", chunk_id=1), 0.2)]
         adapter = FakeAdapter({"page_content": [
             (doc("row-title", "title", id="doc-a", chunk_id=1), 0.05, 0.0),
             (doc("row-body", "body", id="doc-a", chunk_id=1), 0.05, 0.2),
-        ]})
+        ][::order]})
 
         results = search(wrapper_for(adapter, dense))
 
-        assert scores(results) == [("title", 1.3), ("body", 1.1)]
+        assert scores(results) == [("title", 1.3)]
+
+    def test_a_lower_text_only_row_of_a_chunk_leaves_the_dense_entry(self):
+        dense = [(doc("row-body", "body", id="doc-a", chunk_id=1), 0.2)]
+        adapter = FakeAdapter({"page_content": [(doc("row-title", "title", id="doc-a", chunk_id=1), 0.05, 0.9)]})
+
+        assert scores(search(wrapper_for(adapter, dense))) == [("body", 0.8)]
+
+    def test_an_equal_score_keeps_the_entry_that_is_there(self):
+        dense = [(doc("row-body", "body", id="doc-a"), 0.25)]
+        adapter = FakeAdapter({"page_content": [(doc("row-title", "title", id="doc-a"), 0.05, 0.5)]})
+
+        assert scores(search(wrapper_for(adapter, dense), {**FULL_TEXT, "weight": 0.25})) == [("body", 0.75)]
+
+    @pytest.mark.parametrize("order", [1, -1])
+    def test_text_only_rows_of_one_chunk_are_one_entry(self, order):
+        adapter = FakeAdapter({"page_content": [
+            (doc("row-y", "far", id="doc-a"), 0.05, 0.6),
+            (doc("row-z", "near", id="doc-a"), 0.05, 0.5),
+        ][::order]})
+
+        assert scores(search(wrapper_for(adapter, dense=[]))) == [("near", 0.8)]
 
     def test_rows_without_a_document_id_get_their_own_entries(self):
         adapter = FakeAdapter({"page_content": [
@@ -200,10 +230,7 @@ class TestMerge:
 
     def test_the_legacy_wrapper_merges_the_same_way(self):
         adapter = FakeAdapter({"page_content": [(doc("row-z", "zeta", id="doc-z"), 0.05, 0.9)]})
-        wrapper = VectorStoreWrapper.model_construct(
-            llm=None, vectorstore_type="PGVector", vectorstore=FakeStore(dense_rows()), vector_adapter=adapter)
-
-        results = search(wrapper)
+        results = search(legacy_wrapper(adapter, FakeStore(dense_rows())))
 
         assert scores(results) == [("alpha", 0.8), ("beta", 0.6), ("zeta", 0.4)]
 
@@ -216,12 +243,16 @@ class TestArmOff:
         {"enabled": False, "fields": "not a list", "weight": "heavy"},
         {**FULL_TEXT, "weight": 0},
         {**FULL_TEXT, "weight": -1},
+        {**FULL_TEXT, "weight": "0"},
+        {**FULL_TEXT, "weight": "-1"},
     ])
-    def test_the_result_is_the_dense_result_and_nothing_extra_runs(self, config):
+    def test_the_result_is_the_dense_result_and_nothing_extra_runs(self, config, caplog):
         adapter = FakeAdapter({"page_content": [(doc("row-z", "zeta", id="doc-z"), 0.05, 0.9)]})
         wrapper = wrapper_for(adapter)
 
         results = search(wrapper, config)
+
+        assert SKIPPED not in caplog.text
 
         assert results == [
             {"page_content": "alpha", "metadata": {"id": "doc-a"}, "score": 1 - 0.2},
@@ -231,29 +262,119 @@ class TestArmOff:
         assert wrapper.vectorstore.embeddings.queries == []
 
 
-class TestBadShape:
+def searched_fields(adapter):
+    return [call["field"] for call in adapter.calls]
+
+
+class TestSettings:
     @pytest.mark.parametrize("config", [
         {"enabled": True},
-        {"enabled": True, "fields": []},
-        {"enabled": True, "fields": "page_content"},
-        {"enabled": True, "fields": [""]},
-        {"enabled": True, "fields": ["page_content", 7]},
-        {**FULL_TEXT, "weight": "0.3"},
-        {**FULL_TEXT, "weight": None},
-        {**FULL_TEXT, "weight": True},
-        {**FULL_TEXT, "weight": float("nan")},
-        {**FULL_TEXT, "weight": float("inf")},
-        ["page_content"],
+        {"enabled": True, "fields": None},
+        {"enabled": True, "weight": None},
+        {"enabled": True, "weight": "0.3"},
+        {"enabled": True, "weight": " 0.3 "},
     ])
-    def test_it_is_a_tool_error_before_any_query(self, config):
+    def test_missing_values_get_defaults_and_a_numeric_string_is_a_weight(self, config, caplog):
+        adapter = FakeAdapter({"page_content": [(doc("row-z", "zeta", id="doc-z"), 0.05, 0.9)]})
+
+        results = search(wrapper_for(adapter), config)
+
+        assert ("zeta", 0.4) in scores(results)
+        assert searched_fields(adapter) == ["page_content"]
+        assert SKIPPED not in caplog.text
+
+    @pytest.mark.parametrize("fields, used", [
+        (["content"], ["page_content"]),
+        (["content", "page_content"], ["page_content"]),
+        (["Content"], ["Content"]),
+        (["a", "b", "c", "d", "e"], ["a", "b", "c", "d", "e"]),
+        (["a", "b", "c", "d", "e", "a"], ["a", "b", "c", "d", "e"]),
+        (["content", "page_content", "a", "b", "c", "d"], ["page_content", "a", "b", "c", "d"]),
+        (["я" * 100], ["я" * 100]),
+    ])
+    def test_the_searched_fields(self, fields, used):
+        adapter = FakeAdapter()
+
+        search(wrapper_for(adapter), {**FULL_TEXT, "fields": fields})
+
+        assert searched_fields(adapter) == used
+
+
+class TestBadShape:
+    @pytest.mark.parametrize("config, reason", [
+        ({"enabled": True, "fields": []}, "invalid fields"),
+        ({"enabled": True, "fields": "page_content"}, "invalid fields"),
+        ({"enabled": True, "fields": [""]}, "invalid fields"),
+        ({"enabled": True, "fields": ["page_content", 7]}, "invalid fields"),
+        ({"enabled": True, "fields": [["page_content"]]}, "invalid fields"),
+        ({"enabled": True, "fields": ["a", "b", "c", "d", "e", "f"]}, "invalid fields"),
+        ({"enabled": True, "fields": ["a" * 101]}, "invalid fields"),
+        ({**FULL_TEXT, "weight": "heavy"}, "invalid weight"),
+        ({**FULL_TEXT, "weight": ""}, "invalid weight"),
+        ({**FULL_TEXT, "weight": "nan"}, "invalid weight"),
+        ({**FULL_TEXT, "weight": "inf"}, "invalid weight"),
+        ({**FULL_TEXT, "weight": [0.3]}, "invalid weight"),
+        ({**FULL_TEXT, "weight": True}, "invalid weight"),
+        ({**FULL_TEXT, "weight": float("nan")}, "invalid weight"),
+        ({**FULL_TEXT, "weight": float("inf")}, "invalid weight"),
+        ({**FULL_TEXT, "weight": 10 ** 400}, "invalid weight"),
+        (["page_content"], "invalid settings"),
+        ("page_content", "invalid settings"),
+    ])
+    def test_it_gives_the_dense_result_and_one_warning(self, config, reason, caplog):
         adapter = FakeAdapter()
         wrapper = wrapper_for(adapter)
 
-        with pytest.raises(ToolException, match="full_text_search"):
-            search(wrapper, config)
+        with caplog.at_level(logging.WARNING):
+            results = search(wrapper, config)
 
-        assert wrapper.vectorstore.dense_filters == []
+        assert scores(results) == [("alpha", 0.8), ("beta", 0.6)]
+        assert [r.getMessage() for r in caplog.records] == [f"{SKIPPED}: {reason}"]
         assert adapter.calls == []
+        assert wrapper.vectorstore.embeddings.queries == []
+
+
+class TestToolSchema:
+    @pytest.mark.parametrize("model", [
+        build_base_search_params(cut_off_default=0.5),
+        build_base_stepback_search_params(cut_off_default=0.5),
+        vectorstore_base.SearchDocumentsModel,
+        vectorstore_base.StepBackSearchDocumentsModel,
+        vectorstore.SearchDocumentsModel,
+        vectorstore.StepBackSearchDocumentsModel,
+    ])
+    def test_it_describes_the_full_text_settings(self, model):
+        description = model.model_fields["full_text_search"].description
+
+        for part in ('"enabled"', '"weight"', '"fields"', '"language"', '"page_content"', '"content"',
+                     "at most 5 field names", "100 characters"):
+            assert part in description
+
+
+class FailsFirstStore(FakeStore):
+    def similarity_search_with_score(self, query, filter=None, k=4):
+        self.dense_filters.append(filter)
+        if len(self.dense_filters) == 1:
+            raise RuntimeError("bad filter")
+        return self.dense[:k]
+
+
+class TestExtendedSearchFailure:
+    @pytest.mark.parametrize("make_wrapper", [
+        lambda adapter, store: VectorStoreWrapperBase(
+            llm=None, vectorstore_type="PGVector", vectorstore=store, vector_adapter=adapter),
+        legacy_wrapper,
+    ], ids=["base", "legacy"])
+    @pytest.mark.parametrize("extended_search, expected", [
+        (["documents"], []),
+        (["title"], [("alpha", 0.8)]),
+    ])
+    def test_a_failed_first_search_keeps_what_the_other_searches_find(self, make_wrapper, extended_search, expected):
+        store = FailsFirstStore([(doc("row-a", "alpha", id="doc-a", source="s", chunk_id=1), 0.2)])
+
+        results = search(make_wrapper(FakeAdapter(), store), None, extended_search=extended_search)
+
+        assert scores(results) == expected
 
 
 class TestLanguage:
@@ -337,6 +458,14 @@ class TestAdapterStatement:
         assert ["secret.txt"] in values
         assert "secret.txt" not in sql
 
+    def test_equal_ranks_are_ordered_by_distance_then_row_id(self, database):
+        adapter_search()
+
+        sql, values = compiled(database.statements[1])
+        ordering = sql.split(" ORDER BY ")[1]
+        assert re.fullmatch(r"ts_rank\(.*\) DESC, distance, langchain_pg_embedding\.id LIMIT \S+", ordering)
+        assert values.count([0.0, 1.0]) == 1
+
     def test_a_metadata_field_name_is_a_bound_value_never_sql(self, database):
         adapter_search(field="x' OR '1'='1")
 
@@ -370,7 +499,26 @@ class TestFailure:
             results = search(wrapper_for(adapter), {**FULL_TEXT, "fields": ["page_content", "title"]})
 
         assert scores(results) == [("alpha", 0.8), ("beta", 0.6)]
-        assert [(r.levelname, r.getMessage()) for r in caplog.records] == [("WARNING", f"{SKIPPED}: RuntimeError")]
+        [record] = caplog.records
+        assert record.levelname == "WARNING"
+        assert re.fullmatch(rf"{SKIPPED}: RuntimeError at test_hybrid_full_text_search\.py:\d+", record.getMessage())
+        assert record.exc_info is None
+
+    @pytest.mark.parametrize("sqlstate, where", [
+        ("57014", ", database error code 57014"),
+        (None, r" at test_hybrid_full_text_search\.py:\d+"),
+    ])
+    def test_a_database_error_names_its_code_and_never_its_statement_or_values(self, sqlstate, where, caplog):
+        driver_error = Exception("password=hunter2")
+        driver_error.sqlstate = sqlstate
+        adapter = FakeAdapter(error=OperationalError("SELECT secret_column", {"key": "secret-value"}, driver_error))
+
+        with caplog.at_level(logging.WARNING):
+            results = search(wrapper_for(adapter))
+
+        assert scores(results) == [("alpha", 0.8), ("beta", 0.6)]
+        [message] = [r.getMessage() for r in caplog.records]
+        assert re.fullmatch(f"{SKIPPED}: OperationalError{where}", message)
 
     def test_a_failure_of_a_later_field_drops_the_bonuses_of_the_earlier_one(self, caplog):
         class FailsOnTitle(FakeAdapter):

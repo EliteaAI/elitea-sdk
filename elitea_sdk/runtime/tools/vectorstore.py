@@ -8,6 +8,7 @@ from pydantic import BaseModel, model_validator, Field
 from ..langchain.tools.vector import VectorAdapter
 from langchain_core.messages import HumanMessage
 from elitea_sdk.tools.elitea_base import BaseToolApiWrapper
+from elitea_sdk.tools.index_params import FULL_TEXT_SEARCH_DESCRIPTION
 from elitea_sdk.tools.vector_adapters.VectorStoreAdapter import VectorStoreAdapterFactory
 from logging import getLogger
 
@@ -30,17 +31,7 @@ class SearchDocumentsModel(BaseModel):
         default=None)
     search_top: Optional[int] = Field(description="Number of search results", default=10)
     cut_off: Optional[float] = Field(description="Cut off value for search results", default=0.5)
-    full_text_search: Optional[Dict[str, Any]] = Field(
-        description="""Full text search configuration. Example:
-        {
-            "enabled": true,
-            "weight": 0.3,
-            "fields": ["page_content"],
-            "language": "english"
-        }
-        "page_content" is the chunk text. Any other field name is a metadata key.""",
-        default=None
-    )
+    full_text_search: Optional[Dict[str, Any]] = Field(description=FULL_TEXT_SEARCH_DESCRIPTION, default=None)
     reranking_config: Optional[Dict[str, Dict[str, Any]]] = Field(
         description="""Reranking configuration. Example:
         {
@@ -67,17 +58,7 @@ class StepBackSearchDocumentsModel(BaseModel):
     filter: Optional[dict] = Field(description='Filter for metadata of documents. Use JSON format for complex filters.', default=None)
     search_top: Optional[int] = Field(description="Number of search results", default=10)
     cut_off: Optional[float] = Field(description="Cut off value for search results", default=0.5)
-    full_text_search: Optional[Dict[str, Any]] = Field(
-        description="""Full text search configuration. Example:
-        {
-            "enabled": true,
-            "weight": 0.3,
-            "fields": ["page_content"],
-            "language": "english"
-        }
-        "page_content" is the chunk text. Any other field name is a metadata key.""",
-        default=None
-    )
+    full_text_search: Optional[Dict[str, Any]] = Field(description=FULL_TEXT_SEARCH_DESCRIPTION, default=None)
     extended_search: Optional[List[str]] = Field(
         description="List of chunk types to search for (title, summary, propositions, keywords, documents)",
         default=None
@@ -465,6 +446,7 @@ class VectorStoreWrapper(BaseToolApiWrapper):
                     ]
                 }
                 
+            vector_items = []
             try:
                 document_items = self.vectorstore.similarity_search_with_score(
                     query, filter=document_filter, k=search_top

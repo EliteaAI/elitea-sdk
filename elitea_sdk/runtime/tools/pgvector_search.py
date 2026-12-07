@@ -1,12 +1,14 @@
 """The full-text arm of ``search_documents``: its settings and the merge with the dense arm."""
 
 import math
+import os
 import re
+import traceback
 from collections import OrderedDict
 from logging import getLogger
 from typing import Any, List, NamedTuple, Optional
 
-from langchain_core.tools import ToolException
+from .index_runs_model import _exception_sqlstate
 
 logger = getLogger(__name__)
 
@@ -15,6 +17,9 @@ DEFAULT_LANGUAGE = "english"
 # A Postgres text search configuration name, without a schema prefix.
 LANGUAGE_NAME = re.compile(r"[a-z_]{1,63}")
 MAX_TEXT_ROWS = 30
+# Each field is one scan without an index, so a caller must not pick how many run.
+MAX_TEXT_FIELDS = 5
+MAX_FIELD_NAME_LENGTH = 100
 
 
 class FullTextSettings(NamedTuple):
@@ -26,23 +31,38 @@ class FullTextSettings(NamedTuple):
 def parse_full_text_search(config: Any) -> Optional[FullTextSettings]:
     """Settings of the text arm, or None when it must not run.
 
-    Raises ToolException on a badly shaped config, so the caller learns before any query runs.
+    A badly shaped config logs one warning and also gives None: the search itself must not fail.
+    ``content`` is another name for ``page_content``.
     """
     if not config:
         return None
     if not isinstance(config, dict):
-        raise ToolException("full_text_search must be a JSON object.")
+        return _skipped(None, "invalid settings")
     if not config.get("enabled"):
         return None
     fields = config.get("fields")
-    if not isinstance(fields, list) or not fields or not all(isinstance(name, str) and name for name in fields):
-        raise ToolException("full_text_search.fields must be a non-empty list of field names.")
-    weight = config.get("weight", DEFAULT_TEXT_WEIGHT)
-    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not -math.inf < weight < math.inf:
-        raise ToolException("full_text_search.weight must be a number.")
+    if fields is None:
+        fields = ["page_content"]
+    if not isinstance(fields, list) or not all(
+            isinstance(name, str) and 0 < len(name) <= MAX_FIELD_NAME_LENGTH for name in fields):
+        return _skipped(None, "invalid fields")
+    fields = list(dict.fromkeys("page_content" if name == "content" else name for name in fields))
+    if not 0 < len(fields) <= MAX_TEXT_FIELDS:
+        return _skipped(None, "invalid fields")
+    weight = config.get("weight")
+    if weight is None:
+        weight = DEFAULT_TEXT_WEIGHT
+    if isinstance(weight, bool) or not isinstance(weight, (int, float, str)):
+        return _skipped(None, "invalid weight")
+    try:
+        weight = float(weight)
+    except (ValueError, OverflowError):
+        return _skipped(None, "invalid weight")
+    if not math.isfinite(weight):
+        return _skipped(None, "invalid weight")
     if weight <= 0:
         return None
-    return FullTextSettings(list(dict.fromkeys(fields)), weight, config.get("language") or DEFAULT_LANGUAGE)
+    return FullTextSettings(fields, weight, config.get("language") or DEFAULT_LANGUAGE)
 
 
 def chunk_key(metadata: dict, fallback: str):
@@ -57,8 +77,10 @@ def merge_full_text(wrapper, doc_map: OrderedDict, query: str, settings: FullTex
     """Add the full-text hits to the dense results and sort them again.
 
     A hit scores ``1 - distance``, as a dense hit does, plus ``weight * rank / best rank`` for each
-    field that matches, so ``cut_off`` keeps its meaning. ``filter`` must be the filter of the dense call.
-    A failure of the text arm returns ``doc_map`` unchanged.
+    field that matches. The best keyword row of a field therefore gets the full ``weight``, also when
+    it matched only one common word, and can pass ``cut_off`` with a low dense score.
+    ``filter`` must be the filter of the dense call. A failure of the text arm returns ``doc_map``
+    unchanged.
     """
     language = str(settings.language).lower()
     if not LANGUAGE_NAME.fullmatch(language):
@@ -70,13 +92,23 @@ def merge_full_text(wrapper, doc_map: OrderedDict, query: str, settings: FullTex
         hits = _text_hits(wrapper, query, settings, language, filter, pool)
         return _add_hits(doc_map, hits) if hits else doc_map
     except Exception as error:
-        return _skipped(doc_map, type(error).__name__)
+        return _skipped(doc_map, _failure(error))
 
 
-def _skipped(doc_map: OrderedDict, reason: str) -> OrderedDict:
+def _skipped(result: Optional[OrderedDict], reason: str) -> Optional[OrderedDict]:
     # Only the reason is logged: a database error text carries SQL values.
     logger.warning("Full-text search skipped, dense results only: %s", reason)
-    return doc_map
+    return result
+
+
+def _failure(error: Exception) -> str:
+    """The error class and where it failed, with no message text and no values."""
+    code = _exception_sqlstate(error)
+    if code:
+        return f"{type(error).__name__}, database error code {code}"
+    frame = traceback.extract_tb(error.__traceback__)[-1]
+    # The file name only: the full path shows how the host is laid out.
+    return f"{type(error).__name__} at {os.path.basename(frame.filename)}:{frame.lineno}"
 
 
 def _text_hits(wrapper, query: str, settings: FullTextSettings, language: str,
@@ -96,17 +128,14 @@ def _text_hits(wrapper, query: str, settings: FullTextSettings, language: str,
 
 
 def _add_hits(doc_map: OrderedDict, hits: dict) -> OrderedDict:
+    """One entry per chunk key, the one with the highest score, best first."""
     merged = OrderedDict(doc_map)
-    key_of_row = {document.id: key for key, (document, _) in doc_map.items() if document.id is not None}
+    dense_rows = {document.id: (key, document, score) for key, (document, score) in doc_map.items()
+                  if document.id is not None}
     for row_id, (document, dense_score, bonus) in hits.items():
-        if row_id in key_of_row:
-            key = key_of_row[row_id]
-            kept, score = merged[key]
-            merged[key] = (kept, score + bonus)
-            continue
-        key = chunk_key(document.metadata, row_id)
-        if key in merged:
-            # Another row of the same chunk already holds this key; keep both.
-            key = (key, row_id)
-        merged[key] = (document, dense_score + bonus)
+        key, document, dense_score = dense_rows.get(
+            row_id, (chunk_key(document.metadata, row_id), document, dense_score))
+        score = dense_score + bonus
+        if key not in merged or score > merged[key][1]:
+            merged[key] = (document, score)
     return OrderedDict(sorted(merged.items(), key=lambda item: item[1][1], reverse=True))
