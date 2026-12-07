@@ -1,15 +1,18 @@
 """An index run of a SharePoint toolkit on a site with a portal profile."""
 import json
+from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
+from urllib.parse import quote
 
 import pytest
 
 from elitea_sdk.tools.base_indexer_toolkit import stored_metadata_form
+from elitea_sdk.tools.sharepoint.api_wrapper import SharepointApiWrapper
 from elitea_sdk.tools.sharepoint.library_metadata import JoinCounts, LibraryEntry, LibraryIndex, LibrarySettings
 from elitea_sdk.tools.sharepoint.site_pages import SitePagesSettingError
 from elitea_sdk.tools.sharepoint.site_profiles import EPAM_POLICY, UNASSIGNED
 from tests.tools.sharepoint.helpers import Backend, listed_file
-from tests.tools.sharepoint.portal_recording import FILES, SITE, PortalBackend
+from tests.tools.sharepoint.portal_recording import FILES, LIBRARY_BASE, PAGE_BASE, SITE, PortalBackend, file_url
 from tests.tools.sharepoint.test_site_pages_index import PagesBackend, toolkit_for
 
 OTHER_SITE = "https://epam.sharepoint.com/sites/other"
@@ -72,6 +75,17 @@ class TestProfileRun:
         assert len(stats.profile_documents) == 5 and len(stats.profile_unassigned) == 2
         tree = toolkit._run_facts_to_record()["site_profile_tree"]
         assert tree["state"] == "ok" and [area["name"] for area in tree["areas"]] == ["Finance", "People"]
+
+    def test_the_saved_tree_of_a_run_has_its_build_time_and_the_documents_of_each_sub_area(self):
+        toolkit = portal_toolkit()
+        run(toolkit)
+
+        tree = toolkit._run_facts_to_record()["site_profile_tree"]
+
+        assert datetime.fromisoformat(tree["built_at"]).utcoffset() == timedelta(0)
+        items = {(area["name"], sub["name"]): sub["items"] for area in tree["areas"] for sub in area["sub_areas"]}
+        assert items[("Finance", "Travel")] == items[("Finance", "Expenses")] == ["d-travel"]
+        assert items[("People", "Hiring")] == ["d-guide", "d-screening"]
 
     def test_the_profile_off_gives_the_site_pages_mode_or_files_only(self):
         pages_on = portal_toolkit()
@@ -287,6 +301,129 @@ class TestLibraryAreaAcrossRuns:
         again = self.library_toolkit()
         again_documents = run(again, library_lists=["Lib"], site_profile="off")
         assert changed(again, again_documents, stored_rows(off_documents)) == set()
+
+
+LIVE_FILES = (("", "Privacy And Security.docx", "d-a"), ("", "Quality.pdf", "d-b"), ("", "Governance.pdf", "d-c"),
+              ("", "Other.pdf", "d-o"))
+# the DocumentArea value of each library item
+LIVE_AREAS = {"Privacy And Security.docx": ["Data Privacy", "Security"],
+              "Quality.pdf": ["corporate governance", "quality   management"],
+              "Governance.pdf": ["Corporate Governance"]}
+# file name -> title of the area pages in the Parent Pages folder; the file name of Health & Safety drops the "&"
+LIVE_TITLES = {"Health  Safety Management": "Health & Safety Management", "Generative AI": "AI Compliance",
+               "Corporate Governance": "Corporate Governance"}
+
+
+class LiveBackend(PortalBackend):
+    """The live portal: no Areas page and no Home page; the area pages sit in the Parent Pages folder and
+    the library list EPAM Regulations holds the DocumentArea column. It is its own list client too."""
+
+    def __init__(self, areas=None, files=LIVE_FILES):
+        titles = [*(title for title in EPAM_POLICY.area_titles if not title.startswith("Health")), *LIVE_TITLES]
+        pages = {f"Policy/Parent Pages/{title}.aspx": (f"p-live-{number}", "<p>An area</p>")
+                 for number, title in enumerate(titles)}
+        pages["Welcome.aspx"] = ("p-welcome", "<p>Welcome</p>")
+        super().__init__(pages, files)
+        self.areas = LIVE_AREAS if areas is None else areas
+        self.library_files = files
+        self.list_reads = []
+        self.list_error = None
+
+    def get_json(self, url, params=None):
+        if url.endswith("/pages/microsoft.graph.sitePage"):
+            return {"value": [
+                {"id": page_id, "name": name.rsplit("/", 1)[-1], "webUrl": f"{PAGE_BASE}/{quote(name)}",
+                 "title": LIVE_TITLES.get(name.rsplit("/", 1)[-1][:-5], name.rsplit("/", 1)[-1][:-5]),
+                 "lastModifiedDateTime": "2026-01-01"} for name, (page_id, _) in self.pages.items()]}
+        return super().get_json(url, params)
+
+    def resolve_lists(self, names):
+        self.list_reads.append(list(names))
+        if self.list_error:
+            raise self.list_error
+        return [(name, {"id": "list-1", "webUrl": LIBRARY_BASE}) for name in names]
+
+    def list_items(self, list_id, budget):
+        return [{"id": f"item-{number}", "webUrl": file_url(folder, name),
+                 "fields": {"FileLeafRef": name, "DocumentArea": self.areas[name]}}
+                for number, (folder, name, _) in enumerate(self.library_files) if name in self.areas]
+
+
+class TestAreasFromTheDocumentAreaColumn:
+    def test_the_areas_are_the_parent_pages_and_each_document_takes_the_areas_of_its_column(self):
+        backend = LiveBackend()
+        toolkit = portal_toolkit(backend)
+
+        files = files_of(run(toolkit))
+
+        assert backend.list_reads == [["EPAM Regulations"]]
+        keys = ("area", "sub_area", "section_path", "section")
+        assert [files["d-a"].metadata[key] for key in keys] == ["Data Privacy; Security", "", "Data Privacy; Security",
+                                                               "Data Privacy; Security"]
+        assert files["d-b"].metadata["area"] == "Quality Management"
+        assert files["d-c"].metadata["area"] == files["d-o"].metadata["area"] == UNASSIGNED
+        stats = toolkit._indexing_stats
+        assert stats.profile_areas == set(EPAM_POLICY.area_titles) and stats.profile_sub_areas == set()
+        assert len(stats.profile_documents) == 2 and len(stats.profile_unassigned) == 2
+
+    def test_the_saved_tree_lists_the_documents_on_each_area_and_no_sub_areas(self):
+        toolkit = portal_toolkit(LiveBackend())
+        run(toolkit)
+
+        tree = toolkit._run_facts_to_record()["site_profile_tree"]
+
+        by_name = {area["name"]: area for area in tree["areas"]}
+        assert (tree["state"], tree["reason"], tree["documents"], tree["unassigned"]) == ("ok", "", 2, 2)
+        assert len(tree["areas"]) == 14 and "Corporate Governance" not in by_name
+        assert by_name["Data Privacy"]["items"] == by_name["Security"]["items"] == ["d-a"]
+        assert by_name["Quality Management"]["items"] == ["d-b"]
+        assert "items" not in by_name["Risk Management"]
+        assert all(area["sub_areas"] == [] for area in tree["areas"])
+        assert json.loads(json.dumps(tree)) == tree
+
+    def test_the_area_pages_are_tagged_and_the_stored_files_are_not_stored_again_by_a_second_run(self):
+        first = portal_toolkit(LiveBackend())
+        documents = run(first)
+        pages = [d.metadata for item_id, d in documents.items() if not item_id.startswith("d-")]
+        assert pages and {page["area"] for page in pages} >= {"AI Compliance", "Data Privacy"}
+        stored = stored_rows(documents)
+
+        second = portal_toolkit(LiveBackend())
+
+        assert changed(second, run(second), stored) == set()
+
+    def test_a_run_that_sets_library_lists_keeps_its_own_fields_beside_the_profile_tags(self):
+        backend = LiveBackend()
+        toolkit = portal_toolkit(backend)
+        # the test helper stubs the join of the user's lists; this run reads them for real
+        toolkit._library_join_context = SharepointApiWrapper._library_join_context.__get__(toolkit)
+
+        files = files_of(run(toolkit, library_lists=["EPAM Regulations"]))
+
+        assert backend.list_reads == [["EPAM Regulations"], ["EPAM Regulations"]]
+        assert files["d-a"].metadata["area"] == "Data Privacy; Security"
+        assert files["d-a"].metadata["list_area"] == ["Data Privacy", "Security"]
+
+    def test_a_list_that_cannot_be_read_gives_a_fallback_and_the_run_goes_on_without_the_areas(self):
+        backend = LiveBackend()
+        backend.list_error = RuntimeError("the list failed")
+        toolkit = portal_toolkit(backend)
+
+        files = files_of(run(toolkit))
+
+        assert set(files) == {item_id for _, _, item_id in LIVE_FILES}
+        assert not any("area" in d.metadata for d in files.values())
+        tree = toolkit._run_facts_to_record()["site_profile_tree"]
+        assert (tree["state"], tree["reason"], tree["areas"]) == ("fallback", "structure_unreadable", [])
+
+    def test_an_areas_page_on_the_site_keeps_the_old_rule_and_never_reads_the_list(self):
+        backend = PortalBackend()
+        backend.resolve_lists = lambda names: pytest.fail("the list must not be read")
+        toolkit = portal_toolkit(backend)
+
+        run(toolkit)
+
+        assert toolkit._run_facts_to_record()["site_profile_tree"]["state"] == "ok"
 
 
 class TestSearchFilter:

@@ -50,6 +50,7 @@ from .site_profiles import (
     STATE_OFF,
     STATE_OK,
     STATE_PARTIAL,
+    TAG_KEY,
     UNASSIGNED,
     ProfileRead,
     SiteProfile,
@@ -1779,12 +1780,25 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         run = self._profile_run
         run.know(document.listing for document in walk.documents.values())
         run.walk_incomplete = not walk.complete
-        run.read = classify(run.profile, walk)
+        run.read = classify(run.profile, walk, self._area_column_reader(run.profile))
         run.state = run.read.state
         for warning in run.read.warnings:
             stats.add_source_warning(warning)
         stats.profile_areas.update(run.read.area_names)
         stats.profile_sub_areas.update(f"{area} / {sub_area}" for area, sub_area in run.read.sub_area_pairs)
+
+    def _area_column_reader(self, profile: SiteProfile):
+        """A function that reads the area column of the profile's list, for the last rule of `classify`.
+
+        It builds its own index, so a user's `library_lists` join is not needed and stays as it is. The
+        column is stored under an explicit key: the default rename needs exactly one column that ends in
+        "area", and the section step moves such a value to a `list_` name.
+        """
+        def read() -> LibraryIndex:
+            self._log_tool_event(message="Reading the area column of the library list", tool_name="loader")
+            settings = LibrarySettings.from_settings([profile.tag_list], [f"{profile.tag_column}={TAG_KEY}"])
+            return build_index(self._backend.library_list_client(), settings)
+        return read
 
     @staticmethod
     def _report_name(metadata: dict[str, Any]) -> str:
@@ -1796,11 +1810,13 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         return name
 
     def _profile_file_fields(self, metadata: dict[str, Any], run: _ProfileRun) -> Dict[str, str]:
-        """The keys the portal profile gives a file: from its name and folder, and from its area pages."""
+        """The keys the portal profile gives a file: from its name and folder, and from its area pages or the area column of its list item."""
         fields = file_keys(metadata.get('Path'), metadata.get('Name'), run.known_names)
         if run.read is not None and run.read.tags_areas:
             item_id = metadata.get('id')
             stats = self.get_indexing_stats() or self._init_indexing_stats()
+            # Only the tag-column rule has an index: it gives this file its areas from its list item
+            run.read.tag_file(item_id, metadata)
             fields.update(run.read.file_tags(item_id))
             if run.read.file_pairs.get(item_id):
                 run.tally.add(item_id, run.read.file_pairs[item_id])
