@@ -178,13 +178,15 @@ def extract_text_from_completion(completion) -> str:
         parts = []
         for block in content:
             if isinstance(block, str):
-                # Thinking Claude returns the answer as a bare string beside the thinking block (#7902).
-                parts.append(block)
+                # Thinking Claude returns the answer as a bare string beside the thinking block (#7902);
+                # its empty '' placeholder is skipped.
+                if block:
+                    parts.append(block)
             elif isinstance(block, dict) and block.get('type') == 'text':
                 parts.append(block.get('text', ''))
             elif not isinstance(block, dict) and getattr(block, 'type', None) == 'text':
                 parts.append(getattr(block, 'text', ''))
-        return '\n\n'.join(p for p in parts if p)
+        return '\n\n'.join(parts)
     return str(content) if content else ""
 
 
