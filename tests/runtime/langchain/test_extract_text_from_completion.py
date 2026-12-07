@@ -49,3 +49,12 @@ def test_returns_plain_str_not_accessor_subclass():
 def test_multiple_text_blocks_joined_with_blank_line():
     msg = AIMessage(content=[{'type': 'text', 'text': 'Hello.'}, {'type': 'text', 'text': 'World.'}])
     assert extract_text_from_completion(msg) == 'Hello.\n\nWorld.'
+
+
+def test_empty_typed_text_block_keeps_original_join():
+    msg = AIMessage(content=[{'type': 'text', 'text': 'a'}, {'type': 'text', 'text': ''}, {'type': 'text', 'text': 'b'}])
+    assert extract_text_from_completion(msg) == 'a\n\n\n\nb'
+
+
+def test_empty_bare_string_placeholder_skipped():
+    assert extract_text_from_completion(AIMessage(content=['', {'type': 'text', 'text': 'a'}, '', 'b'])) == 'a\n\nb'
