@@ -14,6 +14,7 @@ from logging import getLogger
 from ..utils.logging import dispatch_custom_event
 from ..utils.utils import IndexerKeywords
 from ..langchain.utils import extract_text_from_completion
+from .pgvector_search import chunk_key, merge_full_text, parse_full_text_search
 
 logger = getLogger(__name__)
 
@@ -34,9 +35,10 @@ class SearchDocumentsModel(BaseModel):
         {
             "enabled": true,
             "weight": 0.3,
-            "fields": ["content", "title"],
+            "fields": ["page_content"],
             "language": "english"
-        }""",
+        }
+        "page_content" is the chunk text. Any other field name is a metadata key.""",
         default=None
     )
     reranking_config: Optional[Dict[str, Dict[str, Any]]] = Field(
@@ -70,9 +72,10 @@ class StepBackSearchDocumentsModel(BaseModel):
         {
             "enabled": true,
             "weight": 0.3,
-            "fields": ["content", "title"],
+            "fields": ["page_content"],
             "language": "english"
-        }""",
+        }
+        "page_content" is the chunk text. Any other field name is a metadata key.""",
         default=None
     )
     extended_search: Optional[List[str]] = Field(
@@ -146,7 +149,6 @@ class VectorStoreWrapper(BaseToolApiWrapper):
     vectorstore: Any = None
     # Review usage of old adapter
     vectoradapter: Any = None
-    pg_helper: Any = None
     embeddings: Any = None
     process_document_func: Optional[Callable] = None
     # New adapter for vector database operations
@@ -180,21 +182,6 @@ class VectorStoreWrapper(BaseToolApiWrapper):
         values['vector_adapter'] = VectorStoreAdapterFactory.create_adapter(values['vectorstore_type'])
         logger.debug(f"Vectorstore wrapper initialized, keys: {sorted(values.keys())}")
         return values
-
-    def _init_pg_helper(self, language='english'):
-        """Initialize PGVector helper if needed and not already initialized"""
-        if self.pg_helper is None and hasattr(self.vectorstore, 'connection_string') and hasattr(self.vectorstore, 'collection_name'):
-            try:
-                from .pgvector_search import PGVectorSearch
-                self.pg_helper = PGVectorSearch(
-                    self.vectorstore.connection_string,
-                    self.vectorstore.collection_name,
-                    language=language
-                )
-            except ImportError:
-                logger.warning("PGVectorSearch not available - full-text search will be limited")
-            except Exception as e:
-                logger.error(f"Failed to initialize PGVectorSearch: {str(e)}")
 
     def _remove_collection(self):
         """
@@ -444,6 +431,8 @@ class VectorStoreWrapper(BaseToolApiWrapper):
         """Enhanced search documents method using JSON configurations for full-text search and reranking"""
         from elitea_sdk.tools.code.loaders.codesearcher import search_format as code_format
 
+        text_search = parse_full_text_search(full_text_search)
+
         if not filter:
             filter = None
         else:
@@ -563,11 +552,7 @@ class VectorStoreWrapper(BaseToolApiWrapper):
             
         # Initialize document map for tracking by ID
         doc_map = {
-            (
-                f"{doc.metadata.get('id', f'idx_{i}')}_{doc.metadata['chunk_id']}"
-                if 'chunk_id' in doc.metadata
-                else doc.metadata.get('id', f"idx_{i}")
-            ): (doc, 1 - score)
+            chunk_key(doc.metadata, f"idx_{i}"): (doc, 1 - score)
             for i, (doc, score) in enumerate(vector_items)
         }
 
@@ -576,43 +561,10 @@ class VectorStoreWrapper(BaseToolApiWrapper):
             sorted(doc_map.items(), key=lambda x: x[1][1], reverse=True)
         )
         
-        # Process full-text search if configured
-        if full_text_search and full_text_search.get('enabled') and full_text_search.get('fields'):
-            language = full_text_search.get('language', 'english')
-            self._init_pg_helper(language)
-            if self.pg_helper:
-                vector_weight = 1.0  # Default vector weight
-                text_weight = full_text_search.get('weight', 0.3)
-                
-                # Query each specified field
-                for field_name in full_text_search.get('fields', []):
-                    try:
-                        text_results = self.pg_helper.full_text_search(field_name, query)
-                        
-                        # Combine text search results with vector results
-                        for result in text_results:
-                            doc_id = result['id']
-                            text_score = result['text_score']
-                            
-                            if doc_id in doc_map:
-                                # Document exists in vector results, combine scores
-                                doc, vector_score = doc_map[doc_id]
-                                combined_score = (vector_score * vector_weight) + (text_score * text_weight)
-                                doc_map[doc_id] = (doc, combined_score)
-                            else:
-                                # Document is new from text search, fetch and add if possible
-                                doc_data = self.pg_helper.get_documents_by_ids([doc_id]).get(doc_id)
-                                if doc_data:
-                                    from langchain_core.documents import Document
-                                    doc = Document(
-                                        page_content=doc_data.get('document', ''),
-                                        metadata=doc_data.get('cmetadata', {})
-                                    )
-                                    # Use weighted text score for new documents
-                                    doc_map[doc_id] = (doc, text_score * text_weight)
-                    except Exception as e:
-                        logger.error(f"Full-text search error on field {field_name}: {str(e)}")
-            
+        if text_search:
+            doc_map = merge_full_text(self, doc_map, query, text_search,
+                                      document_filter if extended_search else filter, search_top)
+
         # Convert the document map back to a list
         combined_items = list(doc_map.values())
         

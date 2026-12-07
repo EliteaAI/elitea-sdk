@@ -32,12 +32,14 @@ Covers:
   - promote/discard end-to-end against real rows
   - the sweep's reclamation of chunks stranded under an already-discarded run,
     whose candidate read is a correlated containment probe
+  - the full-text arm of search: which rows it may return, and its text matching
 """
 
 import os
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -75,8 +77,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.fixture
-def scratch_schema():
+@contextmanager
+def temporary_schema():
     schema = f"r14_scratch_{uuid.uuid4().hex[:10]}"
     admin_engine = sa.create_engine(CONNECTION_STRING)
     with admin_engine.begin() as connection:
@@ -87,6 +89,12 @@ def scratch_schema():
         with admin_engine.begin() as connection:
             connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         admin_engine.dispose()
+
+
+@pytest.fixture
+def scratch_schema():
+    with temporary_schema() as schema:
+        yield schema
 
 
 @pytest.fixture
@@ -411,21 +419,25 @@ class TestLockOrderDeadlocks:
         assert outcomes == {"promote": "ok", "cancel": "ok"}
 
 
-@pytest.fixture
-def pgvector_wrapper(scratch_schema):
+def make_pgvector_store(schema, collection_name=None):
     langchain_postgres = pytest.importorskip("langchain_postgres")
     from langchain_core.embeddings import DeterministicFakeEmbedding
 
-    store = langchain_postgres.PGVector(
+    return langchain_postgres.PGVector(
         embeddings=DeterministicFakeEmbedding(size=8),
-        collection_name=scratch_schema,
+        collection_name=collection_name or schema,
         connection=CONNECTION_STRING,
         use_jsonb=True,
         create_extension=False,
         engine_args={
-            "execution_options": {"schema_translate_map": {None: scratch_schema}},
+            "execution_options": {"schema_translate_map": {None: schema}},
         },
     )
+
+
+@pytest.fixture
+def pgvector_wrapper(scratch_schema):
+    store = make_pgvector_store(scratch_schema)
     wrapper = SimpleNamespace(
         vectorstore=store,
         _log_tool_event=lambda *args, **kwargs: None,
@@ -632,6 +644,145 @@ class TestReadFilterAndPromoteLive:
                 "WHERE cmetadata->>'type' = 'index_meta'"
             )).scalar()
         assert updated_on > time.time() - 60
+
+
+PART_TOKEN = "ZX-4417-QK"
+ONE_INDEX = {"collection": {"$eq": "idx"}}
+
+
+def text_search(wrapper, query=PART_TOKEN, field="page_content", language="english", filter=ONE_INDEX, k=30):
+    embedding = wrapper.vectorstore.embeddings.embed_query(query)
+    return PGVectorAdapter().full_text_search(wrapper, query, embedding, field, language, filter, k)
+
+
+def found(rows):
+    return [document.metadata["id"] for document, _, _ in rows]
+
+
+def hybrid_search(wrapper, query=PART_TOKEN, language="english"):
+    from elitea_sdk.runtime.tools.vectorstore_base import VectorStoreWrapperBase
+
+    searcher = VectorStoreWrapperBase(
+        llm=None, vectorstore_type="PGVector", vectorstore=wrapper.vectorstore, vector_adapter=PGVectorAdapter())
+    return searcher.search_documents(
+        query, doctype="document", filter=ONE_INDEX, cut_off=0,
+        full_text_search={"enabled": True, "weight": 0.3, "fields": ["page_content"], "language": language},
+    )
+
+
+class TestFullTextSearchLive:
+    def test_a_rare_token_in_the_chunk_text_is_found_with_the_dense_distance(self, pgvector_wrapper):
+        store = pgvector_wrapper.vectorstore
+        row_ids = add_store_documents(store, [
+            (f"the part {PART_TOKEN} is in bay four", {"id": "hit", "collection": "idx"}),
+            ("an unrelated note about lunch", {"id": "miss", "collection": "idx"}),
+        ])
+
+        rows = text_search(pgvector_wrapper)
+
+        assert found(rows) == ["hit"]
+        document, rank, distance = rows[0]
+        assert document.id == row_ids[0]
+        assert document.page_content == f"the part {PART_TOKEN} is in bay four"
+        assert rank > 0
+        dense = {doc.id: score for doc, score in store.similarity_search_with_score(PART_TOKEN, k=10)}
+        assert distance == pytest.approx(dense[document.id])
+
+    def test_any_query_word_matches_and_the_row_with_more_words_comes_first(self, pgvector_wrapper):
+        add_store_documents(pgvector_wrapper.vectorstore, [
+            ("a part of the whole", {"id": "one-word", "collection": "idx"}),
+            (f"the part {PART_TOKEN}", {"id": "all-words", "collection": "idx"}),
+        ])
+
+        query = f"where is part {PART_TOKEN}"
+
+        assert found(text_search(pgvector_wrapper, query)) == ["all-words", "one-word"]
+        assert found(text_search(pgvector_wrapper, query, k=1)) == ["all-words"]
+
+    def test_a_row_of_another_index_never_returns(self, pgvector_wrapper):
+        add_store_documents(pgvector_wrapper.vectorstore, [
+            (PART_TOKEN, {"id": "mine", "collection": "idx"}),
+            (PART_TOKEN, {"id": "other-index", "collection": "other"}),
+        ])
+
+        assert found(text_search(pgvector_wrapper)) == ["mine"]
+
+    def test_a_row_of_another_langchain_collection_never_returns(self, pgvector_wrapper, scratch_schema):
+        add_store_documents(pgvector_wrapper.vectorstore, [(PART_TOKEN, {"id": "mine", "collection": "idx"})])
+        neighbour = make_pgvector_store(scratch_schema, collection_name="neighbour")
+        add_store_documents(neighbour, [(PART_TOKEN, {"id": "theirs", "collection": "idx"})])
+
+        assert found(text_search(pgvector_wrapper)) == ["mine"]
+
+    def test_a_row_in_a_second_schema_never_returns(self, pgvector_wrapper):
+        add_store_documents(pgvector_wrapper.vectorstore, [(PART_TOKEN, {"id": "mine", "collection": "idx"})])
+        with temporary_schema() as other_schema:
+            other = make_pgvector_store(other_schema)
+            add_store_documents(other, [(PART_TOKEN, {"id": "theirs", "collection": "idx"})])
+
+            assert found(text_search(pgvector_wrapper)) == ["mine"]
+            assert found(text_search(SimpleNamespace(vectorstore=other))) == ["theirs"]
+
+    def test_an_excluded_file_never_returns(self, pgvector_wrapper):
+        add_store_documents(pgvector_wrapper.vectorstore, [
+            (PART_TOKEN, {"id": "kept", "collection": "idx", "name": "kept.txt"}),
+            (PART_TOKEN, {"id": "dropped", "collection": "idx", "name": "dropped.txt"}),
+        ])
+        search_filter = {"$and": [ONE_INDEX, {"name": {"$nin": ["dropped.txt"]}}]}
+
+        assert found(text_search(pgvector_wrapper, filter=search_filter)) == ["kept"]
+
+    @pytest.mark.parametrize("field", ["title", "o'brien", "x' OR '1'='1"])
+    def test_any_other_field_name_is_a_literal_metadata_key(self, pgvector_wrapper, field):
+        add_store_documents(pgvector_wrapper.vectorstore, [
+            ("nothing here", {"id": "by-key", "collection": "idx", field: PART_TOKEN}),
+            (PART_TOKEN, {"id": "by-text", "collection": "idx"}),
+        ])
+
+        assert found(text_search(pgvector_wrapper, field=field)) == ["by-key"]
+
+    def test_a_non_ascii_word_is_found_whatever_its_case(self, pgvector_wrapper):
+        add_store_documents(pgvector_wrapper.vectorstore, [("Запчасть на складі", {"id": "hit", "collection": "idx"})])
+
+        assert found(text_search(pgvector_wrapper, "ЗАПЧАСТЬ", language="simple")) == ["hit"]
+
+    def test_a_query_of_stop_words_finds_nothing(self, pgvector_wrapper):
+        add_store_documents(pgvector_wrapper.vectorstore, [("the end of it", {"id": "a", "collection": "idx"})])
+
+        assert text_search(pgvector_wrapper, "the of and") == []
+
+    def test_a_collection_that_does_not_exist_finds_nothing(self, pgvector_wrapper):
+        pgvector_wrapper.vectorstore.delete_collection()
+
+        assert text_search(pgvector_wrapper) == []
+
+    def test_the_statement_timeout_ends_with_the_transaction(self, pgvector_wrapper):
+        engine = pgvector_wrapper.vectorstore.session_maker.bind
+
+        def timeout():
+            with engine.connect() as connection:
+                return connection.execute(sa.text("SHOW statement_timeout")).scalar()
+
+        before = timeout()
+        text_search(pgvector_wrapper)
+
+        assert timeout() == before
+
+    def test_a_capitalised_language_name_works_end_to_end(self, pgvector_wrapper):
+        add_store_documents(pgvector_wrapper.vectorstore, [(PART_TOKEN, {"id": "hit", "collection": "idx"})])
+
+        plain = {r["metadata"]["id"]: r["score"] for r in hybrid_search(pgvector_wrapper, language="klingon")}
+        boosted = {r["metadata"]["id"]: r["score"] for r in hybrid_search(pgvector_wrapper, language="English")}
+
+        assert boosted["hit"] == pytest.approx(plain["hit"] + 0.3)
+
+    def test_a_query_the_database_refuses_gives_the_dense_result(self, pgvector_wrapper, caplog):
+        add_store_documents(pgvector_wrapper.vectorstore, [(PART_TOKEN, {"id": "hit", "collection": "idx"})])
+
+        results = hybrid_search(pgvector_wrapper, query="ZX\x00QK")
+
+        assert [r["metadata"]["id"] for r in results] == ["hit"]
+        assert "Full-text search skipped, dense results only" in caplog.text
 
 
 def stage_a_stranded_run(adapter, wrapper, scratch_schema):

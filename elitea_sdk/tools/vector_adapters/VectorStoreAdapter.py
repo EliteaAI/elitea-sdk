@@ -4,9 +4,10 @@ from abc import ABC, abstractmethod
 from typing import Any, Dict, Optional, List, Tuple
 from logging import WARNING, getLogger
 
+from langchain_core.documents import Document
 from langchain_core.tools import ToolException
-from sqlalchemy import String, Text, cast, column, exists, func, literal, text, update, values
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import String, Text, cast, column, exists, func, literal, select, text, update, values
+from sqlalchemy.dialects.postgresql import JSONB, REGCONFIG, TSQUERY
 from sqlalchemy.orm import Session
 from tenacity import (
     before_sleep_log,
@@ -26,6 +27,8 @@ IDENTITY_STAMP_BATCH_SIZE = 500
 EMPTY_JSONB = text("'{}'::jsonb")
 BLOB_SHA_JSONB_PATH = text("'{blob_sha}'::text[]")
 RUN_ID_JSONB_PATH = text("'{%s}'::text[]" % IndexerKeywords.RUN_ID.value)
+# Full-text search has no index, so a large collection must not hold the whole search up.
+FULL_TEXT_TIMEOUT = text("SET LOCAL statement_timeout = 5000")
 
 PROMOTE_DELETE_BATCH_SIZE = 50000
 # Caps how many strands one sweep reclaims. The candidate read returns only
@@ -103,6 +106,10 @@ class VectorStoreAdapter(ABC):
     def add_to_collection(self, vectorstore_wrapper, entry_id, new_collection_value):
         """Add a new collection name to the metadata"""
         pass
+
+    def is_vectorstore_type(self, vectorstore) -> bool:
+        """Whether this adapter can run its own queries, such as full-text search, on the store."""
+        return False
 
     def stamp_code_identity(self, vectorstore_wrapper, identity_by_row_id: Dict[str, str]) -> int:
         """Write blob_sha onto already indexed rows that predate it"""
@@ -312,6 +319,43 @@ class PGVectorAdapter(VectorStoreAdapter):
     def is_vectorstore_type(self, vectorstore) -> bool:
         """Check if the vectorstore is a PGVector store."""
         return hasattr(vectorstore, 'session_maker') and hasattr(vectorstore, 'EmbeddingStore')
+
+    def full_text_search(self, vectorstore_wrapper, query: str, embedding: List[float], field: str,
+                         language: str, filter: Optional[dict], k: int) -> List[Tuple[Document, float, float]]:
+        """Rows of the collection whose ``field`` holds any word of ``query``, best text rank first.
+
+        Returns (document, text rank, vector distance). ``filter`` is the filter of the dense call,
+        so both arms see the same rows. ``page_content`` is the chunk text; any other name is a
+        metadata key.
+        """
+        store = vectorstore_wrapper.vectorstore
+        row = store.EmbeddingStore
+        config = cast(literal(language), REGCONFIG)
+        words = func.to_tsvector(config, row.document if field == 'page_content' else row.cmetadata[field].astext)
+        # plainto_tsquery asks for every word, and a question rarely has all of them in one chunk.
+        any_word = cast(func.replace(cast(func.plainto_tsquery(config, query), Text), ' & ', ' | '), TSQUERY)
+        rank = func.ts_rank(words, any_word)
+        with Session(store.session_maker.bind) as session:
+            collection = store.get_collection(session)
+            if not collection:
+                return []
+            session.execute(FULL_TEXT_TIMEOUT)
+            clauses = [row.collection_id == collection.uuid, words.bool_op('@@')(any_word)]
+            if filter:
+                clauses.append(store._create_filter_clause(filter))
+            statement = (
+                select(row.id, row.document, row.cmetadata, rank.label('rank'),
+                       store.distance_strategy(embedding).label('distance'))
+                .where(*clauses)
+                .order_by(rank.desc(), row.id)
+                .limit(k)
+            )
+            rows = session.execute(statement).all()
+        return [
+            (Document(id=str(found.id), page_content=found.document or '', metadata=found.cmetadata or {}),
+             float(found.rank), float(found.distance))
+            for found in rows
+        ]
 
     def get_indexed_data(self, vectorstore_wrapper, index_name: str)-> Dict[str, Dict[str, Any]]:
         """Get all indexed data from PGVector for non-code content per index_name."""

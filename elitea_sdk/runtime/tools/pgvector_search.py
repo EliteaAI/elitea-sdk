@@ -1,313 +1,112 @@
-import psycopg2
-import psycopg2.extras
-import json
+"""The full-text arm of ``search_documents``: its settings and the merge with the dense arm."""
+
+import math
+import re
+from collections import OrderedDict
 from logging import getLogger
-from typing import List, Dict, Any, Optional, Union, Tuple
+from typing import Any, List, NamedTuple, Optional
+
+from langchain_core.tools import ToolException
 
 logger = getLogger(__name__)
 
-class PGVectorSearch:
-    """Helper class for PostgreSQL vector search operations"""
-    
-    def __init__(self, connection_string: str, collection_name: str, language: str = 'english'):
-        """
-        Initialize PGVector search helper
-        
-        Args:
-            connection_string: PostgreSQL connection string
-            collection_name: Name of the collection/table to search
-            language: Language for full-text search (default: 'english')
-        """
-        self.connection_string = connection_string
-        self.collection_name = collection_name
-        self.language = language
-        self._conn = None
-    
-    def _get_connection(self):
-        """Get a PostgreSQL connection"""
-        if not self._conn or self._conn.closed:
-            self._conn = psycopg2.connect(self.connection_string)
-        return self._conn
-    
-    def _close_connection(self):
-        """Close the PostgreSQL connection"""
-        if self._conn and not self._conn.closed:
-            self._conn.close()
-            self._conn = None
-    
-    def _process_filter_condition(self, key: str, value: Any, params: Dict) -> Tuple[str, Dict]:
-        """
-        Process a single filter condition to SQL
-        
-        Args:
-            key: The field name or operator
-            value: The filter value or nested condition
-            params: Dictionary of parameters for parameterized queries
-        
-        Returns:
-            Tuple of (SQL condition string, updated parameters dict)
-        """
-        if key.startswith("$"):
-            # Operator
-            if key == "$eq":
-                param_name = f"p{len(params) + 1}"
-                params[param_name] = value
-                return f"= %({param_name})s", params
-            elif key == "$ne":
-                param_name = f"p{len(params) + 1}"
-                params[param_name] = value
-                return f"!= %({param_name})s", params
-            elif key == "$lt":
-                param_name = f"p{len(params) + 1}"
-                params[param_name] = value
-                return f"< %({param_name})s", params
-            elif key == "$lte":
-                param_name = f"p{len(params) + 1}"
-                params[param_name] = value
-                return f"<= %({param_name})s", params
-            elif key == "$gt":
-                param_name = f"p{len(params) + 1}"
-                params[param_name] = value
-                return f"> %({param_name})s", params
-            elif key == "$gte":
-                param_name = f"p{len(params) + 1}"
-                params[param_name] = value
-                return f">= %({param_name})s", params
-            elif key == "$in":
-                if not isinstance(value, (list, tuple)):
-                    value = [value]
-                param_name = f"p{len(params) + 1}"
-                params[param_name] = value
-                return f"= ANY(%({param_name})s)", params
-            elif key == "$nin":
-                if not isinstance(value, (list, tuple)):
-                    value = [value]
-                param_name = f"p{len(params) + 1}"
-                params[param_name] = value
-                return f"!= ALL(%({param_name})s)", params
-            elif key == "$between":
-                if not isinstance(value, (list, tuple)) or len(value) != 2:
-                    raise ValueError("$between requires a list or tuple with exactly 2 elements")
-                param_name1 = f"p{len(params) + 1}"
-                param_name2 = f"p{len(params) + 2}"
-                params[param_name1] = value[0]
-                params[param_name2] = value[1]
-                return f"BETWEEN %({param_name1})s AND %({param_name2})s", params
-            elif key == "$exists":
-                if value:
-                    return "IS NOT NULL", params
-                else:
-                    return "IS NULL", params
-            elif key == "$like":
-                param_name = f"p{len(params) + 1}"
-                params[param_name] = value
-                return f"LIKE %({param_name})s", params
-            elif key == "$ilike":
-                param_name = f"p{len(params) + 1}"
-                params[param_name] = value
-                return f"ILIKE %({param_name})s", params
-            elif key == "$and":
-                if not isinstance(value, list):
-                    raise ValueError("$and requires a list of conditions")
-                conditions = []
-                for condition in value:
-                    condition_sql, params = self._process_filter(condition, params)
-                    conditions.append(f"({condition_sql})")
-                return " AND ".join(conditions), params
-            elif key == "$or":
-                if not isinstance(value, list):
-                    raise ValueError("$or requires a list of conditions")
-                conditions = []
-                for condition in value:
-                    condition_sql, params = self._process_filter(condition, params)
-                    conditions.append(f"({condition_sql})")
-                return " OR ".join(conditions), params
-            else:
-                raise ValueError(f"Unsupported operator: {key}")
-        else:
-            # Field name
-            if isinstance(value, dict):
-                # Process operators within the field
-                conditions = []
-                for op, op_value in value.items():
-                    op_sql, params = self._process_filter_condition(op, op_value, params)
-                    conditions.append(f"(cmetadata->'{key}' {op_sql})")
-                return " AND ".join(conditions), params
-            else:
-                # Direct equality
-                param_name = f"p{len(params) + 1}"
-                params[param_name] = json.dumps(value)
-                return f"cmetadata->'{key}' = %({param_name})s::jsonb", params
-    
-    def _process_filter(self, filter_dict: Dict, params: Dict = None) -> Tuple[str, Dict]:
-        """
-        Process filter dictionary into SQL WHERE clause
-        
-        Args:
-            filter_dict: Filter dictionary with operators
-            params: Dictionary of parameters for parameterized queries
-        
-        Returns:
-            Tuple of (SQL WHERE clause, parameters dict)
-        """
-        if params is None:
-            params = {}
-        
-        if not filter_dict:
-            return "TRUE", params
-        
-        # Check if this is a top-level logical operator
-        if len(filter_dict) == 1 and list(filter_dict.keys())[0] in ["$and", "$or"]:
-            return self._process_filter_condition(list(filter_dict.keys())[0], list(filter_dict.values())[0], params)
-        
-        # Otherwise, treat top level as implicit $and
-        conditions = []
-        for field, value in filter_dict.items():
-            condition, params = self._process_filter_condition(field, value, params)
-            conditions.append(condition)
-        
-        return " AND ".join(conditions), params
-    
-    def full_text_search(self, field_name: str, query: str, limit: int = 30) -> List[Dict[str, Any]]:
-        """
-        Perform a full-text search on a specific field
-        
-        Args:
-            field_name: Field name to search in
-            query: Search query
-            limit: Maximum number of results
-            
-        Returns:
-            List of document dictionaries with scores
-        """
-        conn = self._get_connection()
-        cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-        
-        try:
-            # Extract the field from JSON and perform text search
-            sql = f"""
-                SELECT 
-                    id, 
-                    (ts_rank(to_tsvector(%s, cmetadata->>%s), plainto_tsquery(%s, %s))) as text_score
-                FROM 
-                    {self.collection_name}
-                WHERE 
-                    cmetadata ? %s
-                    AND to_tsvector(%s, cmetadata->>%s) @@ plainto_tsquery(%s, %s)
-                ORDER BY 
-                    text_score DESC
-                LIMIT %s
-            """
-            
-            cursor.execute(
-                sql, 
-                (
-                    self.language, field_name, self.language, query, 
-                    field_name, self.language, field_name, 
-                    self.language, query, limit
-                )
-            )
-            
-            results = cursor.fetchall()
-            return [dict(row) for row in results]
-        
-        except Exception as e:
-            logger.error(f"Full-text search error: {str(e)}")
-            conn.rollback()
-            return []
-        finally:
-            cursor.close()
-    
-    def get_documents_by_ids(self, ids: List[str]) -> Dict[str, Dict[str, Any]]:
-        """
-        Retrieve documents by IDs
-        
-        Args:
-            ids: List of document IDs to retrieve
-            
-        Returns:
-            Dictionary mapping IDs to document data
-        """
-        if not ids:
-            return {}
-            
-        conn = self._get_connection()
-        cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-        
-        try:
-            placeholders = ", ".join(["%s" for _ in ids])
-            sql = f"""
-                SELECT 
-                    id, document, cmetadata
-                FROM 
-                    {self.collection_name}
-                WHERE 
-                    id IN ({placeholders})
-            """
-            
-            cursor.execute(sql, ids)
-            results = cursor.fetchall()
-            
-            # Build dictionary mapping IDs to document data
-            documents = {}
-            for row in results:
-                doc_id = row['id']
-                documents[doc_id] = dict(row)
-            
-            return documents
-            
-        except Exception as e:
-            logger.error(f"Error retrieving documents: {str(e)}")
-            conn.rollback()
-            return {}
-        finally:
-            cursor.close()
-    
-    def search_with_filters(self, query: str, filter_dict: Dict = None, limit: int = 30) -> List[Dict[str, Any]]:
-        """
-        Perform a search with filters
-        
-        Args:
-            query: Search query
-            filter_dict: Filter dictionary
-            limit: Maximum number of results
-            
-        Returns:
-            List of document dictionaries
-        """
-        conn = self._get_connection()
-        cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-        
-        try:
-            params = {"query": query, "limit": limit}
-            
-            where_clause = "TRUE"
-            if filter_dict:
-                where_clause, filter_params = self._process_filter(filter_dict)
-                params.update(filter_params)
-            
-            sql = f"""
-                SELECT 
-                    id, document, cmetadata
-                FROM 
-                    {self.collection_name}
-                WHERE 
-                    {where_clause}
-                LIMIT 
-                    %(limit)s
-            """
-            
-            cursor.execute(sql, params)
-            results = cursor.fetchall()
-            return [dict(row) for row in results]
-            
-        except Exception as e:
-            logger.error(f"Error searching with filters: {str(e)}")
-            conn.rollback()
-            return []
-        finally:
-            cursor.close()
+DEFAULT_TEXT_WEIGHT = 0.3
+DEFAULT_LANGUAGE = "english"
+# A Postgres text search configuration name, without a schema prefix.
+LANGUAGE_NAME = re.compile(r"[a-z_]{1,63}")
+MAX_TEXT_ROWS = 30
 
-    def __del__(self):
-        """Cleanup connection when object is deleted"""
-        self._close_connection()
+
+class FullTextSettings(NamedTuple):
+    fields: List[str]
+    weight: float
+    language: Any
+
+
+def parse_full_text_search(config: Any) -> Optional[FullTextSettings]:
+    """Settings of the text arm, or None when it must not run.
+
+    Raises ToolException on a badly shaped config, so the caller learns before any query runs.
+    """
+    if not config:
+        return None
+    if not isinstance(config, dict):
+        raise ToolException("full_text_search must be a JSON object.")
+    if not config.get("enabled"):
+        return None
+    fields = config.get("fields")
+    if not isinstance(fields, list) or not fields or not all(isinstance(name, str) and name for name in fields):
+        raise ToolException("full_text_search.fields must be a non-empty list of field names.")
+    weight = config.get("weight", DEFAULT_TEXT_WEIGHT)
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not -math.inf < weight < math.inf:
+        raise ToolException("full_text_search.weight must be a number.")
+    if weight <= 0:
+        return None
+    return FullTextSettings(list(dict.fromkeys(fields)), weight, config.get("language") or DEFAULT_LANGUAGE)
+
+
+def chunk_key(metadata: dict, fallback: str):
+    """The key under which ``search_documents`` keeps one chunk."""
+    if "chunk_id" in metadata:
+        return f"{metadata.get('id', fallback)}_{metadata['chunk_id']}"
+    return metadata.get("id", fallback)
+
+
+def merge_full_text(wrapper, doc_map: OrderedDict, query: str, settings: FullTextSettings,
+                    filter: Optional[dict], search_top: Optional[int]) -> OrderedDict:
+    """Add the full-text hits to the dense results and sort them again.
+
+    A hit scores ``1 - distance``, as a dense hit does, plus ``weight * rank / best rank`` for each
+    field that matches, so ``cut_off`` keeps its meaning. ``filter`` must be the filter of the dense call.
+    A failure of the text arm returns ``doc_map`` unchanged.
+    """
+    language = str(settings.language).lower()
+    if not LANGUAGE_NAME.fullmatch(language):
+        return _skipped(doc_map, "invalid language name")
+    try:
+        if not wrapper.vector_adapter.is_vectorstore_type(wrapper.vectorstore):
+            return _skipped(doc_map, "not supported")
+        pool = min(MAX_TEXT_ROWS, 3 * (search_top or 10))
+        hits = _text_hits(wrapper, query, settings, language, filter, pool)
+        return _add_hits(doc_map, hits) if hits else doc_map
+    except Exception as error:
+        return _skipped(doc_map, type(error).__name__)
+
+
+def _skipped(doc_map: OrderedDict, reason: str) -> OrderedDict:
+    # Only the reason is logged: a database error text carries SQL values.
+    logger.warning("Full-text search skipped, dense results only: %s", reason)
+    return doc_map
+
+
+def _text_hits(wrapper, query: str, settings: FullTextSettings, language: str,
+               filter: Optional[dict], pool: int) -> dict:
+    """Row id -> [document, dense score, text bonus] over all requested fields."""
+    embedding = wrapper.vectorstore.embeddings.embed_query(query)
+    hits = {}
+    for field in settings.fields:
+        rows = wrapper.vector_adapter.full_text_search(wrapper, query, embedding, field, language, filter, pool)
+        best = max((rank for _, rank, _ in rows), default=0)
+        if best <= 0:
+            continue
+        for document, rank, distance in rows:
+            hit = hits.setdefault(document.id, [document, 1 - distance, 0.0])
+            hit[2] += settings.weight * rank / best
+    return hits
+
+
+def _add_hits(doc_map: OrderedDict, hits: dict) -> OrderedDict:
+    merged = OrderedDict(doc_map)
+    key_of_row = {document.id: key for key, (document, _) in doc_map.items() if document.id is not None}
+    for row_id, (document, dense_score, bonus) in hits.items():
+        if row_id in key_of_row:
+            key = key_of_row[row_id]
+            kept, score = merged[key]
+            merged[key] = (kept, score + bonus)
+            continue
+        key = chunk_key(document.metadata, row_id)
+        if key in merged:
+            # Another row of the same chunk already holds this key; keep both.
+            key = (key, row_id)
+        merged[key] = (document, dense_score + bonus)
+    return OrderedDict(sorted(merged.items(), key=lambda item: item[1][1], reverse=True))
