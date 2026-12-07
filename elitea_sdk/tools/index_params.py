@@ -12,6 +12,14 @@ from pydantic import Field, create_model
 
 INDEX_NAME_MAX_LENGTH = 32
 
+# The limits named here are the ones runtime/tools/pgvector_search.py enforces.
+FULL_TEXT_SEARCH_DESCRIPTION = """Full text search configuration. Example:
+{"enabled": true, "weight": 0.3, "fields": ["page_content"], "language": "english"}
+"enabled" turns it on. "weight" is the score added for the best keyword match (default 0.3).
+"fields" (default ["page_content"]) takes at most 5 field names of at most 100 characters.
+"page_content" (or "content") is the chunk text. Any other field name is a metadata key.
+"language" is a Postgres text search configuration (default "english")."""
+
 RemoveIndexParams = create_model(
     "RemoveIndexParams",
     index_name=(
@@ -57,10 +65,7 @@ def _search_common_fields(cut_off_default: float) -> dict:
         ),
         "full_text_search": (
             Optional[Dict[str, Any]],
-            Field(
-                description="Full text search parameters. Can be a dictionary with search options.",
-                default=None,
-            ),
+            Field(description=FULL_TEXT_SEARCH_DESCRIPTION, default=None),
         ),
         "extended_search": (
             Optional[List[str]],
