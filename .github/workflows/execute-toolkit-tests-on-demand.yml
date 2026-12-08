@@ -21,7 +21,7 @@ on:
           - prod
           - custom
       custom_environment:
-        description: 'Custom environment name (used only when environment=custom). Requires secrets: DEPLOYMENT_URL_<NAME>, ELITEA_API_KEY_<NAME>, PROJECT_ID_<NAME>'
+        description: 'Custom environment name (used only when environment=custom). Requires a GitHub Environment with this name (secrets: DEPLOYMENT_URL, ELITEA_API_KEY, PROJECT_ID)'
         required: false
         type: string
         default: ''
