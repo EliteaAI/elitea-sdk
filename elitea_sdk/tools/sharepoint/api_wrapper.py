@@ -883,7 +883,7 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         an error. The extension filters run first; files with no list item are
         still returned.
         Note:
-            * URL anatomy: https://epam.sharepoint.com/sites/{some_site}/{form_name}/Forms/AllItems.aspx
+            * URL anatomy: https://contoso.sharepoint.com/sites/{some_site}/{form_name}/Forms/AllItems.aspx
             * Example of folders syntax: `{form_name} / Hello / inner-folder` - 1st folder is commonly form_name
         """
         self._sync_backend_context()
