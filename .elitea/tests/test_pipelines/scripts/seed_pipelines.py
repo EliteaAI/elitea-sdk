@@ -11,7 +11,7 @@ Usage:
 
 Example:
     python seed_pipelines.py state_retrieval --project-id 2
-    python seed_pipelines.py github_toolkit --base-url http://192.168.68.115 --project-id 2
+    python seed_pipelines.py github_toolkit --base-url http://localhost --project-id 2
     python seed_pipelines.py github_toolkit_negative:pipeline_validation.yaml --project-id 2
 
 Suite Specification Format:
@@ -59,7 +59,7 @@ from utils_common import (
 from logger import TestLogger
 
 
-DEFAULT_BASE_URL = "http://192.168.68.115"
+DEFAULT_BASE_URL = "http://localhost"
 DEFAULT_PROJECT_ID = 2
 DEFAULT_LLM_SETTINGS = {
     "model_name": "gpt-5-mini",
