@@ -16,7 +16,7 @@ check `error` keys and wrap calls that raise in `try`. Never put a secret value 
 - `bucket.get_content_bytes(file)`: raw `bytes` (images, PDF, Excel) or `{"error"}`.
 - `bucket.append(file, data)`: add to the end; creates the file when missing.
 - `bucket.delete(file)` → `{"message"}` or `{"error"}`.
-- `bucket.list(prefix="", return_as_string=False)` → `{"total", "rows"}`.
+- `bucket.list(prefix="folder/", return_as_string=False)` → `{"total", "rows"}`; the default is a string.
 
 Lower level: `bucket_exists(b)`, `create_bucket(b)`, `list_artifacts(b)`, `create_artifact(b, file, data)`,
 `download_artifact(b, file)` (bytes), `delete_artifact(b, file)`, and the S3 form
@@ -27,8 +27,8 @@ Lower level: `bucket_exists(b)`, `create_bucket(b)`, `list_artifacts(b)`, `creat
 
 - `elitea_client.unsecret("name")`: a secret of this project, or `None`.
 - `elitea_client.get_private_project_secret("name", default=None)`: the running user's own secret
-  (personal project, "Allow external access" on). Without `default` it raises `NoPersonalProject`
-  (schedules and webhooks have no user), `PrivateSecretNotShared` or `PrivateSecretNotFound`.
+  (personal project, "Allow external access" on). Without `default` it raises a `PrivateSecretError`:
+  `NoPersonalProject` (schedules and webhooks have no user), `PrivateSecretNotShared` or `PrivateSecretNotFound`.
 
 ## User, agents and MCP
 
@@ -45,9 +45,9 @@ a fallback or exact data handling.
 try:
     key = elitea_client.get_private_project_secret("jira_token")
     status = "ok"
-except Exception as error:
+except PrivateSecretError as error:
     key, status = None, f"secret missing: {error}"
 {"auth_status": status}
 ```
 
-- Governed runs: the client may refuse platform calls; use the agent's toolkits there.
+- Governed runs: every `elitea_client` call raises `PermissionError`; use the agent's toolkits instead.

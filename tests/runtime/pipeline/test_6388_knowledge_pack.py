@@ -170,7 +170,8 @@ def test_code_client_page_names_every_sandbox_client_method():
     """pattern:code_client lists what elitea_client offers in a code node; a new or renamed method must show up."""
     from elitea_sdk.runtime.tools.sandbox_client_bridge import ARTIFACT_METHODS, CLIENT_METHODS
     body = ENTRIES['pattern:code_client'].body
-    missing = [m for m in (*CLIENT_METHODS, *ARTIFACT_METHODS, 'artifact') if f'{m}(' not in body]
+    # \b: 'artifact(' must not match inside 'create_artifact(', nor 'get(' inside another '...get('
+    missing = [m for m in (*CLIENT_METHODS, *ARTIFACT_METHODS, 'artifact') if not re.search(rf'\b{m}\(', body)]
     assert not missing, f'pattern:code_client does not name {missing}'
     assert 'pattern:code_client' in ENTRIES['node:code'].body
 
