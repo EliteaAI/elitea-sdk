@@ -1213,7 +1213,7 @@ def main():
         pipelines = find_tests_in_suite(folder_path, patterns, config, args.wildcards)
     else:
         # REMOTE: Get pipelines from folder and match with backend
-        base_url = args.base_url or load_base_url_from_env() or "http://192.168.68.115"
+        base_url = args.base_url or load_base_url_from_env() or "http://localhost"
         project_id = args.project_id or load_project_id_from_env() or 2
         headers = get_auth_headers()
 
