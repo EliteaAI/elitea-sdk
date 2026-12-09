@@ -5,7 +5,7 @@ from urllib.parse import urlparse
 from langchain_core.tools import BaseToolkit, BaseTool, ToolException
 from pydantic import create_model, BaseModel, ConfigDict, Field
 
-from .api_wrapper import SharepointApiWrapper
+from .api_wrapper import SharepointApiWrapper, SharepointIndexReader
 from .site_profiles import portal_site_url
 from ..base.tool import BaseAction
 from ..elitea_base import filter_missconfigured_index_tools
@@ -29,6 +29,17 @@ SITE_PATH_ERROR = (
 GRAPH_DEFAULT_SCOPE = "https://graph.microsoft.com/.default"
 _NOT_FOR_DELEGATED = ('oauth_app_id', 'client_id', 'client_secret', 'refresh_token', 'oauth_token_endpoint', 'oauth_discovery_endpoint',
                       'tokens', 'access_token', 'auth_mode')
+
+
+# Tools that read the vector store only. `check_for_changes` is not one of them: it lists the SharePoint source.
+SHAREPOINT_INDEX_READ_TOOLS = frozenset(
+    ('list_indexes', 'search_index', 'stepback_search_index', 'stepback_summary_index'))
+
+
+def _selects_only_index_read_tools(selected_tools) -> bool:
+    """True for a non-empty list made only of index read tool names (an empty list means every tool)."""
+    return (isinstance(selected_tools, list) and bool(selected_tools)
+            and all(isinstance(name, str) and name in SHAREPOINT_INDEX_READ_TOOLS for name in selected_tools))
 
 
 def _delegated_payload(wrapper_payload: dict, sp_config: dict) -> dict:
@@ -210,8 +221,14 @@ class SharepointToolkit(BaseToolkit):
         # Proactive OAuth guard: if delegated flow is configured but no token was resolved,
         # raise McpAuthorizationRequired immediately so Chat/agents surface a clean login
         # prompt instead of failing deep inside a tool call with a cryptic error.
-        if sp_config.get('auth_mode') != ENTRA_DELEGATED and sp_config.get('oauth_discovery_endpoint') \
-                and not wrapper_payload.get('token'):
+        wrapper_class = SharepointApiWrapper
+        needs_sign_in = (sp_config.get('auth_mode') != ENTRA_DELEGATED and sp_config.get('oauth_discovery_endpoint')
+                         and not wrapper_payload.get('token'))
+        if needs_sign_in and _selects_only_index_read_tools(selected_tools):
+            # The index lives in the vector store: reading it needs no SharePoint call, so no sign-in
+            wrapper_class = SharepointIndexReader
+            needs_sign_in = False
+        if needs_sign_in:
             logger.debug("SharePoint OAuth mode active but no token found — raising McpAuthorizationRequired.")
             exc = SharepointConfiguration._build_mcp_authorization_required(
                 message=(
@@ -236,7 +253,7 @@ class SharepointToolkit(BaseToolkit):
         # every request goes to the real site
         if 'site_url' in wrapper_payload:
             wrapper_payload['site_url'] = portal_site_url(wrapper_payload['site_url'])
-        sharepoint_api_wrapper = SharepointApiWrapper(**wrapper_payload)
+        sharepoint_api_wrapper = wrapper_class(**wrapper_payload)
         available_tools = sharepoint_api_wrapper.get_available_tools()
         tools = []
         for tool in available_tools:
