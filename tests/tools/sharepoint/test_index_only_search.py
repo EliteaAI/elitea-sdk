@@ -109,6 +109,27 @@ def test_stepback_search_index_alone_is_built_and_callable(vector_store, clients
     assert [mock.called for mock in clients] == [False, False]
 
 
+def test_stepback_summary_index_alone_answers_from_the_stubbed_hits(vector_store, clients):
+    class RecordingLlm:
+        def __init__(self):
+            self.prompts = []
+
+        def invoke(self, messages):
+            content = messages[0].content
+            self.prompts.append(content[0]["text"] if isinstance(content, list) else content)
+            return AIMessage(content="summary answer" if len(self.prompts) > 1 else "rewritten query")
+
+    llm = RecordingLlm()
+    toolkit = build_without_sign_in(["stepback_summary_index"], llm=llm)
+
+    assert [tool.name for tool in toolkit.get_tools()] == ["stepback_summary_index"]
+    result = tool_named(toolkit, "stepback_summary_index").invoke({"query": "anything"})
+    assert result == "summary answer"
+    assert vector_store.calls == ["rewritten query"]
+    assert "stubbed hit" in llm.prompts[-1]
+    assert [mock.called for mock in clients] == [False, False]
+
+
 @pytest.mark.parametrize("name", READ_TOOLS)
 def test_each_read_tool_alone_is_built_alone(vector_store, clients, name):
     toolkit = build_without_sign_in([name])
