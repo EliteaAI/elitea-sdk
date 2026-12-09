@@ -130,6 +130,12 @@ class JiraConfiguration(BaseModel):
         description=_JIRA_TOKEN_TOOLTIP,
         default=None
     )
+    # Hidden until the Sign-in option (#7919/#7920); the platform keeps the login and rotates it (#7916)
+    oauth_app_id: Optional[str] = Field(default=None, json_schema_extra={"hidden": True})
+    refresh_token: Optional[SecretStr] = Field(
+        default=None, description="Refresh token of the signed-in user (set by Sign in)",
+        json_schema_extra={"hidden": True},
+    )
 
     @staticmethod
     def check_connection(settings: dict) -> str | None:
