@@ -1230,3 +1230,47 @@ def test_check_with_an_untrusted_listing_reads_no_unlisted_page(monkeypatch, con
 
     assert report["status"] == "incomplete" and report["counts"]["removed"] == 0
     assert "page" not in [method for method, _ in client.calls]
+
+
+def test_check_follows_the_settings_of_the_last_run_when_a_run_changes_them(monkeypatch):
+    by_cql = {"cql": "type=page"}
+    client = FakeConfluence(page(1001))
+    wrapper, adapter = index_wrapper(monkeypatch, client)
+    stored = {}
+    # The index run keeps no rows here, so the rows of each stage come from the same loader
+    monkeypatch.setattr(NonCodeIndexerToolkit, "_get_indexed_data", lambda self, name: stored)
+
+    def check_now():
+        return make_wrapper(client).check_for_changes("idx-demo")
+
+    def store_the_rows_of_a_run():
+        stored.clear()
+        stored.update(index_rows(make_wrapper(client), by_cql))
+
+    assert wrapper.index_data(index_name="idx-demo", page_ids=["1001"])["status"] == "ok"
+    assert wrapper.index_data(index_name="idx-demo", **by_cql)["status"] == "ok"
+    store_the_rows_of_a_run()
+    client.pages["1002"] = page(1002)
+    client.found_by_cql.append("1002")
+
+    added = check_now()
+
+    assert counts(added) == ("add_only", 1, 0, 0, 1)
+    assert added["items"]["added"] == ["Page 1002"]
+
+    assert wrapper.index_data(index_name="idx-demo", **by_cql)["status"] == "ok"
+    store_the_rows_of_a_run()
+    current = check_now()
+
+    assert counts(current) == ("up_to_date", 0, 0, 0, 2)
+    assert "saved scope differs" not in current["reason"]
+
+    client.pages.pop("1002")
+    client.found_by_cql.remove("1002")
+    client.pages["1003"] = page(1003)
+    client.found_by_cql.append("1003")
+    recreated = check_now()
+
+    assert counts(recreated) == ("needs_clean_reindex", 1, 0, 1, 1)
+    assert recreated["items"] == {"added": ["Page 1003"], "changed": [], "removed": ["Page 1002"]}
+    assert adapter.meta["metadata"]["index_configuration"] == {"index_name": "idx-demo", **by_cql}

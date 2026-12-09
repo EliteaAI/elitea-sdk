@@ -371,6 +371,16 @@ class TestRunScopeLifecycle:
         assert toolkit._index_run.meta_existed is True
         assert toolkit._index_run.last_run_scope is None
 
+    def test_a_rerun_with_another_path_saves_it_for_the_next_check(self, toolkit, monkeypatch):
+        self.meta(monkeypatch, {"state": "completed", "history": "[]", "index_configuration": {"path": "Lib"}})
+        written = []
+        monkeypatch.setattr("elitea_sdk.runtime.langchain.interfaces.llm_processor.add_documents",
+                            lambda vectorstore=None, documents=None, ids=None: written.extend(documents))
+
+        toolkit.index_meta_init("idx", {"path": "Lib2"})
+
+        assert toolkit._stored_index_configuration(written[0].metadata) == {"path": "Lib2"}
+
 
 class TestRestGapPoints:
 
