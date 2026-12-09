@@ -880,6 +880,7 @@ DEFAULT_CUT_OFF = 0.1
 # The keys the SDK owns on the index_meta row. Everything else — task_id,
 # conversation_id, index_configuration, task_disconnected_timeout_sec — belongs to the
 # platform, and a full-row rewrite from a stale snapshot reverted it.
+# index_meta_init also writes index_configuration, only at the start of a run that the platform did not dispatch.
 SDK_OWNED_META_KEYS = (
     "indexed_chunks", "updated", "state", "updated_on",
     "error", "report", "skipped", "total", "indexed", "history",
@@ -3734,6 +3735,9 @@ class BaseIndexerToolkit(VectorStoreWrapperBase):
             if previous_state != IndexerKeywords.INDEX_META_IN_PROGRESS.value:
                 metadata["task_id"] = None
                 metadata["conversation_id"] = None
+                # No dispatch saved this run's settings on a terminal row. On an in_progress row
+                # the platform copy stays: it holds the secret templates, not resolved values.
+                metadata["index_configuration"] = index_configuration
             # Append a new run entry to history (like fresh-init records the run) instead of
             # leaving history[-1] pointing at the previous run's terminal state; also makes
             # is_reindex (len(history) > 1) correct for this run.

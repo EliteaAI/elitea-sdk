@@ -449,6 +449,57 @@ class TestScopeSurvivesTheDispatchReset:
         assert first.meta_existed is True
         assert first.last_run_scope is None
 
+    def rerun_with(self, toolkit, run_id, config):
+        object.__setattr__(toolkit, "_index_run", _IndexRunState(run_id=run_id))
+        toolkit.index_meta_init("x", config)
+
+    def test_a_rerun_on_a_completed_row_stores_the_settings_of_that_run(self, toolkit):
+        self.start_run(toolkit, "r1")
+        self.finish_run(toolkit, "completed")
+
+        self.rerun_with(toolkit, "r2", {"path": "/docs"})
+
+        metadata = toolkit.store["meta"]["metadata"]
+        assert metadata["index_configuration"] == {"path": "/docs"}
+        assert toolkit._stored_index_configuration(metadata) == {"path": "/docs"}
+
+    def test_the_history_entry_of_a_rerun_carries_the_settings_of_that_run(self, toolkit):
+        self.start_run(toolkit, "r1")
+        self.finish_run(toolkit, "completed")
+
+        self.rerun_with(toolkit, "r2", {"path": "/docs"})
+
+        history = json.loads(toolkit.store["meta"]["metadata"]["history"])
+        assert history[-1]["index_configuration"] == {"path": "/docs"}
+        assert history[0]["index_configuration"] == {"path": "/lib"}
+
+    def test_a_rerun_on_a_failed_row_stores_the_settings_of_that_run(self, toolkit):
+        self.start_run(toolkit, "r1")
+        self.finish_run(toolkit, "failed", scope=False)
+
+        self.rerun_with(toolkit, "r2", {"path": "/docs"})
+
+        assert toolkit.store["meta"]["metadata"]["index_configuration"] == {"path": "/docs"}
+
+    def test_a_run_on_a_row_the_platform_dispatched_keeps_the_platform_copy(self, toolkit):
+        template = {"path": "/lib", "token": "{{secret.demo}}"}
+        self.start_run(toolkit, "r1")
+        self.finish_run(toolkit, "completed")
+        toolkit.store["meta"] = dispatch_reset(toolkit.store["meta"], template)
+
+        self.rerun_with(toolkit, "r2", {"path": "/lib", "token": "resolved-value"})
+
+        metadata = toolkit.store["meta"]["metadata"]
+        assert metadata["index_configuration"] == template
+        assert json.loads(metadata["history"])[-1]["index_configuration"] == template
+
+    def test_a_first_run_with_no_row_stores_its_settings(self, toolkit):
+        assert toolkit.store.get("meta") is None
+
+        self.rerun_with(toolkit, "r1", {"path": "/docs"})
+
+        assert toolkit.store["meta"]["metadata"]["index_configuration"] == {"path": "/docs"}
+
     @pytest.mark.parametrize("history", ["", "not json", "{}", "[1, null]", None])
     def test_an_unreadable_history_gives_no_scope(self, history):
         assert BaseIndexerToolkit._stored_last_run_scope({"history": history}) is None
