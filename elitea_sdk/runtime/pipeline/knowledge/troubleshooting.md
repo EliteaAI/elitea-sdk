@@ -18,6 +18,8 @@ depends_on: [code, llm, agent, toolkit, router, decision, state_modifier, hitl, 
 | Router always takes `default_output` | the condition renders text other than a route id, or reads a variable not in `input` | render only the id; list the variable |
 | Decision picks the wrong route | vague `description` | describe each option and when to choose it; use a router if a rule can decide |
 | Results not visible in chat | the last node writes state, not `messages` | see `pattern:final_answer` |
+| "No response was returned" after a state_modifier | its template printed a list or text into `messages` without `\| tojson`, so it became a user message | `'{{ [{"role": "assistant", "content": text}] \| tojson }}'` |
+| A `list`/`dict` variable holds text like `[{'a': 1}]` | a state_modifier printed it without `\| tojson` (Python form, not JSON) | end the expression with `\| tojson` |
 | Run waits forever | a `printer` or `hitl` with no person to respond | remove it from unattended pipelines |
 | Same 2-3 nodes repeat until the step limit | a loop node failed and never advanced its index, often "Argument list too long" | keep loop state small; check the loop node's error |
 | "Step limit exceeded" on a correct loop | too many items for the limit | raise the step limit (about 4 per item) |

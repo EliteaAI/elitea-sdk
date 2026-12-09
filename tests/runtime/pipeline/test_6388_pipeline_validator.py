@@ -412,6 +412,90 @@ def test_r12_state_modifier_writes_one_variable():
     assert 'R12' in rules(validate_pipeline(with_nodes(node, state=state)))
 
 
+# ---- R38 state_modifier into a list / dict / messages ----------------------------------------------------------------
+# StateModifierNode parses a list or dict output with json.loads and silently keeps a plain string when that fails;
+# in `messages` the string becomes a user message, so the run ends with "No response was returned" (stage2 chat 869).
+
+def modifier(template, output='messages', transition='END'):
+    return {'id': 'echo', 'type': 'state_modifier', 'input': ['input', 'items'], 'output': [output],
+            'template': template, 'transition': transition}
+
+
+MODIFIER_STATE = {'input': {'type': 'str'}, 'messages': {'type': 'list'}, 'items': {'type': 'list'},
+                  'info': {'type': 'dict'}, 'note': {'type': 'str'}}
+
+
+def r38(template, output='messages', severity='errors', transition='END'):
+    result = validate_pipeline(with_nodes(modifier(template, output, transition), state=MODIFIER_STATE))
+    return [f for f in result[severity] if f['rule'] == 'R38']
+
+
+@pytest.mark.parametrize('template', [
+    "{{ [{'role': 'assistant', 'content': input}] }}",             # the reported template
+    '{{ [{"role": "assistant", "content": input}] }}',             # quote style does not matter
+])
+def test_r38_a_message_list_without_tojson_is_an_error(template):
+    found = r38(template)
+    assert found and found[0]['field'] == 'template' and '| tojson' in found[0]['suggestion']
+    assert 'no answer' in found[0]['message']
+
+
+@pytest.mark.parametrize('template', [
+    "{{ [{'role': 'assistant', 'content': input}] | tojson }}",
+    '{{ [{"role": "assistant", "content": input}]|tojson }}',
+    '[{"role": "assistant", "content": "done"}]',                  # static JSON
+])
+def test_r38_json_output_passes(template):
+    assert not r38(template) and not r38(template, severity='warnings')
+
+
+def test_r38_hand_written_json_around_a_placeholder_is_a_warning():
+    assert not r38('[{"role": "assistant", "content": "{{ input }}"}]')
+    found = r38('[{"role": "assistant", "content": "{{ input }}"}]', severity='warnings')
+    assert found and '| tojson' in found[0]['suggestion']
+
+
+def test_r38_plain_text_into_messages_at_the_end_is_an_error():
+    assert r38('Hello {{ input }}')
+    assert r38('{% if input %}Hello {{ input }}{% endif %}')
+    assert r38('{{ input }}', severity='warnings')  # one str expression: may be JSON already, so only a warning
+
+
+def test_r38_plain_text_into_messages_mid_pipeline_is_a_warning():
+    doc = with_nodes(modifier('Hello {{ input }}', transition='answer'),
+                     {'id': 'answer', 'type': 'llm', 'input': ['messages'], 'output': ['messages'],
+                      'input_mapping': {'task': {'type': 'fixed', 'value': 'Answer.'}}, 'transition': 'END'},
+                     state=MODIFIER_STATE)
+    result = validate_pipeline(doc)
+    assert not [f for f in result['errors'] if f['rule'] == 'R38']
+    assert [f for f in result['warnings'] if f['rule'] == 'R38']
+
+
+@pytest.mark.parametrize('template,output', [('{{ items }}', 'items'), ('{{ input | from_json }}', 'info'),
+                                             ("{{ {'a': input} }}", 'info')])
+def test_r38_a_list_or_dict_value_without_tojson_is_an_error(template, output):
+    assert r38(template, output=output)
+
+
+def test_r38_leaves_str_outputs_and_tojson_alone():
+    assert not r38('{{ items | join(", ") }}', output='note')
+    assert not r38('{{ items | tojson }}', output='items')
+    assert not r38('{{ input }}', output='items')  # a str that may already hold JSON: not provable
+    assert not r38('{{ input }}', output='items', severity='warnings')
+
+
+def test_r38_runs_on_the_runtime_shape():
+    # what StateModifierNode does, without the SDK runtime: the reported template yields a string, tojson a list
+    import json
+    from jinja2.sandbox import SandboxedEnvironment
+    env = SandboxedEnvironment()
+    rendered = env.from_string("{{ [{'role': 'assistant', 'content': input}] }}").render(input='go')
+    with pytest.raises(ValueError):
+        json.loads(rendered)
+    fixed = env.from_string("{{ [{'role': 'assistant', 'content': input}] | tojson }}").render(input='he said "hi"\n')
+    assert json.loads(fixed) == [{'role': 'assistant', 'content': 'he said "hi"\n'}]
+
+
 # ---- R7, R27, R28 code nodes ----------------------------------------------------------------------------------------
 
 def code_node(source, structured=True):
