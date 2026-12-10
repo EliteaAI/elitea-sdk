@@ -8,6 +8,7 @@ of which the server filters to what the current user may see. A denied request i
 permission error and never as an empty result.
 """
 
+import asyncio
 import json
 import logging
 import posixpath
@@ -28,9 +29,11 @@ MAX_LIMIT = DEFAULT_LIMIT
 # Markers the platform puts in a run's internal tools list (they are settings, not tools)
 ARTIFACT_FILES_DISABLED_MARKER = "artifact_files_disabled"
 ARTIFACT_FILES_MAX_MARKER_PREFIX = "artifact_files_max:"
-# Bounds the work of one call: buckets scanned and listed files considered per bucket
+# Bounds the work of one call: buckets scanned, and the files read per bucket (pages of LIST_PAGE_SIZE)
 MAX_BUCKETS_SCANNED = 20
-MAX_FILES_PER_BUCKET = 1000
+LIST_PAGE_SIZE = 1000
+MAX_PAGES_PER_BUCKET = 5
+MAX_FILES_PER_BUCKET = LIST_PAGE_SIZE * MAX_PAGES_PER_BUCKET
 
 # The formats the Canvas can open, mirroring EliteaUI utils/filePreview.js (PREVIEWABLE_EXTENSIONS and the extensionless
 # names of canPreviewFile). A guard test fails when the two lists drift. Anything else is download-only.
@@ -105,12 +108,14 @@ class ArtifactFilesInput(BaseModel):
 
 
 def apply_artifact_files_markers(internal_tools: Optional[List[str]], is_pipeline: bool = False,
-                               mode_flags: frozenset = frozenset()) -> Tuple[List[str], Optional[int]]:
+                               mode_flags: frozenset = frozenset(), is_nested: bool = False,
+                               has_client: bool = True) -> Tuple[List[str], Optional[int]]:
     """Split a run's internal tools list into the real tools and the Artifact Files platform settings.
 
     The platform's admin configuration reaches the run as markers in the list (``artifact_files_disabled`` or
-    ``artifact_files_max:<n>``); they are settings, never tools. Artifact Files is on by default for every conversational
-    run, off when disabled, and never for pipelines (unattended, no Canvas).
+    ``artifact_files_max:<n>``); they are settings, never tools. Artifact Files is on by default for a top-level
+    conversational run that has a platform client, off when disabled, and never for pipelines (unattended, no
+    Canvas) or for an agent running as another agent's tool (``is_nested``): its tile payload never reaches the chat.
     Returns ``(tools, max_files)``; ``max_files`` is None when the platform sent none.
     """
     internal_tools = list(internal_tools or [])
@@ -127,7 +132,7 @@ def apply_artifact_files_markers(internal_tools: Optional[List[str]], is_pipelin
             tools.append(item)
     if disabled:
         tools = [t for t in tools if t != 'artifact_files']
-    elif not is_pipeline and 'artifact_files' not in tools:
+    elif not is_pipeline and not is_nested and has_client and 'artifact_files' not in tools:
         tools.append('artifact_files')
     return tools, max_files
 
@@ -158,7 +163,10 @@ def canvas_types() -> Dict[str, Any]:
 
 def _build_ref(bucket: str, key: str, size: Any, modified: Any) -> Dict[str, Any]:
     extension = _extension(key)
-    size = size if isinstance(size, int) else 0
+    try:
+        size = max(0, int(size))  # a listing may send the size as a string ("5242880")
+    except (TypeError, ValueError):
+        size = 0
     previewable = _is_previewable(key)
     fits = size <= MAX_CANVAS_BYTES or extension in SIZE_EXEMPT_EXTENSIONS
     compatible = previewable and fits
@@ -210,13 +218,42 @@ class ArtifactFilesTool(BaseTool):
     max_files: int = MAX_LIMIT
 
     def _list_bucket(self, bucket: str, folder: Optional[str]) -> Dict[str, Any]:
-        return self.elitea_client.list_artifacts_s3(bucket, prefix=folder or None, delimiter=None,
-                                                      max_keys=MAX_FILES_PER_BUCKET)
+        """The bucket's files, read page by page up to MAX_FILES_PER_BUCKET.
+
+        The listing is in key order, so the newest files can be anywhere in it: reading only the first page would
+        rank and filter a subset. ``incomplete`` is True when the bucket holds more than was read.
+        """
+        contents: List[Dict[str, Any]] = []
+        token: Optional[str] = None
+        for _ in range(MAX_PAGES_PER_BUCKET):
+            page = self.elitea_client.list_artifacts_s3(bucket, prefix=folder or None, delimiter=None,
+                                                        max_keys=LIST_PAGE_SIZE, continuation_token=token)
+            if "error" in page:
+                if not contents:
+                    return page
+                return {"contents": contents, "incomplete": True}  # keep what was read, say it is partial
+            contents.extend(page.get("contents") or [])
+            token = page.get("nextContinuationToken")
+            if not (page.get("isTruncated") and token):
+                return {"contents": contents, "incomplete": False}
+        return {"contents": contents, "incomplete": True}
 
     def _run_list(self, bucket_name: Optional[str], folder: Optional[str], name_contains: Optional[str],
                   limit: int) -> str:
         limit = max(1, min(int(limit or DEFAULT_LIMIT), self.max_files))
-        buckets = [bucket_name] if bucket_name else self.elitea_client.list_buckets()[:MAX_BUCKETS_SCANNED]
+        incomplete = False
+        if bucket_name:
+            buckets = [bucket_name]
+        else:
+            listed = self.elitea_client.list_buckets()
+            if "error" in listed:
+                # Not "no files": the user is told the buckets could not be read
+                if _is_denied(listed):
+                    return _error("You do not have permission to list the buckets.", "permission_denied")
+                return _error("The buckets could not be listed. Please try again later.", "list_failed")
+            all_buckets = listed.get("buckets") or []
+            buckets = all_buckets[:MAX_BUCKETS_SCANNED]
+            incomplete = len(all_buckets) > MAX_BUCKETS_SCANNED
         needle = (name_contains or "").lower()
 
         matches: List[Dict[str, Any]] = []
@@ -231,7 +268,8 @@ class ArtifactFilesTool(BaseTool):
                 elif bucket_name:
                     return _error(result["error"], result.get("code") or "list_failed")
                 continue
-            for item in (result.get("contents") or [])[:MAX_FILES_PER_BUCKET]:
+            incomplete = incomplete or bool(result.get("incomplete"))
+            for item in result.get("contents") or []:
                 key = item.get("key") or ""
                 if not key or key.endswith("/") or (needle and needle not in key.lower()):
                     continue
@@ -250,7 +288,9 @@ class ArtifactFilesTool(BaseTool):
             "files": shown,
             "total": len(matches),
             "shown": len(shown),
-            "truncated": len(matches) > len(shown),
+            # More than shown, or more files than one call reads (then total counts only what was read)
+            "truncated": len(matches) > len(shown) or incomplete,
+            "listing_incomplete": incomplete,
             "canvas_types": canvas_types(),
         }, ensure_ascii=False)
 
@@ -307,7 +347,9 @@ class ArtifactFilesTool(BaseTool):
             return self._run_list(bucket_name, folder, name_contains, limit)
         except Exception as e:  # the model gets a readable error instead of a crashed step
             logger.exception("[ARTIFACT_FILES] %s failed", mode)
-            return _error(f"Could not read artifact files: {e}", "list_failed")
+            # The details (URLs, parameters) stay in the log; the model and the user get a generic message
+            return _error("Could not read artifact files. Please try again later.", "list_failed")
 
     async def _arun(self, *args: Any, **kwargs: Any) -> str:
-        return self._run(*args, **kwargs)
+        # The listing makes blocking HTTP calls: off the event loop so streaming and parallel tool calls keep going
+        return await asyncio.to_thread(self._run, *args, **kwargs)

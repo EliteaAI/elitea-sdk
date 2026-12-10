@@ -1814,20 +1814,23 @@ class EliteAClient:
         except:
             return False
 
-    def list_buckets(self) -> list:
+    def list_buckets(self) -> dict:
         """Names of the buckets the current user can access in this project.
 
         Access is enforced server side, so a bucket the user has no permission for is never returned.
-        Returns an empty list when the buckets cannot be listed.
+        Returns ``{"buckets": [names]}``, or ``{"error": message, "code": "HTTP_<status>"}`` when the request is
+        refused or fails, so a denied listing is never mistaken for a project without buckets. A request that
+        cannot be sent at all raises.
         """
+        response = self._request('get', f'{self.bucket_url}', params={'with_size': 'false'}, headers=self.headers,
+                                 verify=False)
+        if response.status_code >= 400:
+            return {"error": "The buckets could not be listed", "code": f"HTTP_{response.status_code}"}
         try:
-            resp = self._process_requst(
-                self._request('get', f'{self.bucket_url}', params={'with_size': 'false'}, headers=self.headers, verify=False)
-            )
-            return [row['name'] for row in resp.get('rows', []) if row.get('name')]
-        except Exception as e:
-            logger.warning("Could not list buckets: %s", e)
-            return []
+            rows = response.json().get('rows', [])
+        except (ValueError, TypeError, AttributeError):
+            return {"error": "Invalid response from the buckets API", "code": "invalid_response"}
+        return {"buckets": [row['name'] for row in rows if row.get('name')]}
 
     def create_bucket(self, bucket_name, expiration_measure = "months", expiration_value = 1):
         post_data = {
@@ -1975,7 +1978,8 @@ class EliteAClient:
         message = template.format(bucket=bucket or 'unknown', key=key or 'unknown', resource=resource)
         return {"error": message, "code": error_code}
     
-    def list_artifacts_s3(self, bucket_name: str, prefix: str = None, delimiter: str = '/', max_keys: int = None) -> dict:
+    def list_artifacts_s3(self, bucket_name: str, prefix: str = None, delimiter: str = '/', max_keys: int = None,
+                          continuation_token: str = None) -> dict:
         """List artifacts via S3 API with optional prefix filtering.
         
         Args:
@@ -1985,6 +1989,7 @@ class EliteAClient:
             delimiter: Character to group common prefixes (default '/' for folder listing).
                       Set to None for recursive listing of all files.
             max_keys: Most files the response may hold (S3 ``max-keys``). Omit for the server default.
+            continuation_token: ``nextContinuationToken`` of the previous page, to read the next one.
         
         Returns:
             dict: Response with 'contents' (files) and 'commonPrefixes' (subfolders)
@@ -1999,6 +2004,8 @@ class EliteAClient:
             params["delimiter"] = delimiter
         if max_keys:
             params["max-keys"] = int(max_keys)
+        if continuation_token:
+            params["continuation-token"] = continuation_token
         
         response = self._request('get', url, headers=self.headers, params=params, verify=False)
 

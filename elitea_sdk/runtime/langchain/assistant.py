@@ -445,6 +445,7 @@ class Assistant:
         # reaches the run as markers in the list (not tools), see apply_artifact_files_markers
         actual_internal_tools, artifact_files_max = apply_artifact_files_markers(
             internal_tools_list, is_pipeline=self.app_type == APP_TYPE_PIPELINE,
+            is_nested=self.is_subgraph, has_client=elitea is not None,
             mode_flags=frozenset({'lazy_tools_mode', 'code_mode'}),
         )
 

@@ -18,10 +18,15 @@ def _apply(tools, **kwargs):
 
 
 def test_marker_names_match_what_elitea_core_sends():
-    core_file = Path(__file__).resolve().parents[4] / 'elitea_core' / 'utils' / 'artifact_files_utils.py'
-    if not core_file.exists():
-        pytest.skip('the elitea_core repository is not checked out next to elitea-sdk')
-    core = core_file.read_text()
+    # elitea_core is a pylon plugin: a top-level checkout in a developer workspace, or under a pylon's plugins folder
+    workspace = Path(__file__).resolve().parents[4]
+    candidates = [path for path in (
+        workspace / 'elitea_core' / 'utils' / 'artifact_files_utils.py',
+        *workspace.glob('centry/pylon_*/plugins/elitea_core/utils/artifact_files_utils.py'),
+    ) if path.exists()]
+    if not candidates:
+        pytest.skip('the elitea_core plugin is not checked out next to elitea-sdk')
+    core = candidates[0].read_text()
     assert f"DISABLED_MARKER = '{ARTIFACT_FILES_DISABLED_MARKER}'" in core
     assert f"MAX_MARKER_PREFIX = '{ARTIFACT_FILES_MAX_MARKER_PREFIX}'" in core
 
@@ -72,3 +77,16 @@ def test_artifact_files_tool_is_bound_directly_in_code_mode():
     )
     assert 'artifact_files' in DIRECT_BIND_INTERNAL_TOOLS
     assert is_direct_bind_tool(tool)
+
+
+def test_a_nested_agent_does_not_get_the_tool():
+    # Its tile payload never reaches the chat
+    assert _apply([], is_nested=True) == ([], None)
+
+
+def test_a_run_without_a_client_does_not_get_the_tool():
+    assert _apply([], has_client=False) == ([], None)
+
+
+def test_the_tool_can_still_be_asked_for_explicitly_by_a_top_level_run():
+    assert _apply(['artifact_files']) == (['artifact_files'], None)

@@ -10,7 +10,9 @@ from elitea_sdk.runtime.tools.artifact_files import (
     CANVAS_EXTENSIONS,
     CANVAS_FILENAMES,
     MAX_CANVAS_BYTES,
-    MAX_FILES_PER_BUCKET,
+    LIST_PAGE_SIZE,
+    MAX_BUCKETS_SCANNED,
+    MAX_PAGES_PER_BUCKET,
     MAX_LIMIT,
     ArtifactFilesTool,
     canvas_types,
@@ -23,9 +25,9 @@ def _file(key, size=100, modified='2026-01-01T00:00:00Z'):
 
 def _tool(buckets=None, listings=None, head=None):
     client = MagicMock()
-    client.list_buckets.return_value = buckets if buckets is not None else ['docs']
-    client.list_artifacts_s3.side_effect = lambda bucket, prefix=None, delimiter=None, max_keys=None: (listings or {}).get(
-        bucket, {'contents': []})
+    client.list_buckets.return_value = {'buckets': buckets if buckets is not None else ['docs']}
+    client.list_artifacts_s3.side_effect = lambda bucket, prefix=None, delimiter=None, max_keys=None, continuation_token=None: (
+        (listings or {}).get(bucket, {'contents': []}))
     client.head_artifact_s3.return_value = head if head is not None else {'exists': True, 'size': 10}
     return ArtifactFilesTool(elitea_client=client), client
 
@@ -168,7 +170,109 @@ class TestList:
     def test_folder_is_passed_as_prefix_with_recursive_listing(self):
         tool, client = _tool(listings={'docs': {'contents': []}})
         _run(tool, bucket_name='docs', folder='reports')
-        client.list_artifacts_s3.assert_called_once_with('docs', prefix='reports', delimiter=None, max_keys=MAX_FILES_PER_BUCKET)
+        client.list_artifacts_s3.assert_called_once_with('docs', prefix='reports', delimiter=None,
+                                                         max_keys=LIST_PAGE_SIZE, continuation_token=None)
+
+
+class TestBucketListing:
+    """A bucket listing that fails is reported, never shown as 'no files' (the real client's answers travel through)"""
+
+    @pytest.mark.parametrize('status,code', [(403, 'permission_denied'), (401, 'permission_denied'), (500, 'list_failed')])
+    def test_a_failed_bucket_listing_is_an_error_not_an_empty_list(self, status, code):
+        tool, client = _tool()
+        client.list_buckets.return_value = {'error': 'The buckets could not be listed', 'code': f'HTTP_{status}'}
+        result = _run(tool)
+        assert result['error_code'] == code and 'files' not in result
+
+    def test_the_real_client_reports_a_refused_bucket_listing(self):
+        import requests
+        EliteAClient = _import_real_client()
+        client = EliteAClient.__new__(EliteAClient)
+        client.bucket_url = 'http://platform/buckets'
+        client.headers = {}
+        response = requests.Response()
+        response.status_code = 403
+        client._request = lambda *a, **k: response
+        assert client.list_buckets() == {'error': 'The buckets could not be listed', 'code': 'HTTP_403'}
+
+    def test_the_real_client_lists_bucket_names(self):
+        import requests
+        EliteAClient = _import_real_client()
+        client = EliteAClient.__new__(EliteAClient)
+        client.bucket_url = 'http://platform/buckets'
+        client.headers = {}
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps({'rows': [{'name': 'docs'}, {'name': ''}, {'name': 'logs'}]}).encode()
+        client._request = lambda *a, **k: response
+        assert client.list_buckets() == {'buckets': ['docs', 'logs']}
+
+
+class TestLargeBuckets:
+    """The listing is in key order, so the newest file or a name match can be beyond the first page"""
+
+    @staticmethod
+    def _paged(pages):
+        calls = []
+
+        def list_s3(bucket, prefix=None, delimiter=None, max_keys=None, continuation_token=None):
+            calls.append(continuation_token)
+            index = int(continuation_token or 0)
+            return {'contents': pages[index], 'isTruncated': index + 1 < len(pages),
+                    **({'nextContinuationToken': str(index + 1)} if index + 1 < len(pages) else {})}
+
+        tool, client = _tool()
+        client.list_artifacts_s3.side_effect = list_s3
+        return tool, calls
+
+    def test_the_newest_file_on_a_later_page_is_found(self):
+        tool, calls = self._paged([[_file('a.md', modified='2026-01-01T00:00:00Z')],
+                                   [_file('z_report.md', modified='2026-12-01T00:00:00Z')]])
+        result = _run(tool, limit=1)
+        assert result['files'][0]['name'] == 'z_report.md' and calls == [None, '1']
+
+    def test_a_name_match_on_a_later_page_is_found(self):
+        tool, _ = self._paged([[_file('a.md')], [_file('z_report.md')]])
+        assert [f['name'] for f in _run(tool, name_contains='z_report')['files']] == ['z_report.md']
+
+    def test_reading_stops_at_the_page_bound_and_says_the_list_is_partial(self):
+        pages = [[_file(f'p{i}.md')] for i in range(MAX_PAGES_PER_BUCKET + 3)]
+        tool, calls = self._paged(pages)
+        result = _run(tool, limit=100)
+        assert len(calls) == MAX_PAGES_PER_BUCKET
+        assert result['listing_incomplete'] is True and result['truncated'] is True
+
+    def test_a_complete_listing_is_not_partial(self):
+        tool, _ = self._paged([[_file('a.md')], [_file('b.md')]])
+        result = _run(tool, limit=100)
+        assert result['listing_incomplete'] is False and result['truncated'] is False and result['total'] == 2
+
+    def test_a_failing_later_page_keeps_the_files_already_read(self):
+        tool, client = _tool()
+        client.list_artifacts_s3.side_effect = [
+            {'contents': [_file('a.md')], 'isTruncated': True, 'nextContinuationToken': '1'},
+            {'error': 'S3 error', 'code': 'InternalError'},
+        ]
+        result = _run(tool, limit=100)
+        assert [f['name'] for f in result['files']] == ['a.md'] and result['listing_incomplete'] is True
+
+    def test_more_buckets_than_scanned_is_partial(self):
+        buckets = [f'b{i}' for i in range(MAX_BUCKETS_SCANNED + 1)]
+        tool, client = _tool(buckets=buckets)
+        assert _run(tool)['listing_incomplete'] is True
+        assert client.list_artifacts_s3.call_count == MAX_BUCKETS_SCANNED
+
+
+class TestFileSize:
+    @pytest.mark.parametrize('size,expected', [('5242880', 5242880), (' 12 ', 12), (None, 0), ('n/a', 0), (-5, 0)])
+    def test_the_size_is_read_whatever_its_type(self, size, expected):
+        tool, _ = _tool(listings={'docs': {'contents': [_file('data.json', size=size)]}})
+        assert _run(tool)['files'][0]['size'] == expected
+
+    def test_a_large_file_sent_as_a_string_is_not_canvas_compatible(self):
+        tool, _ = _tool(listings={'docs': {'contents': [_file('big.json', size='5242880')]}})
+        ref = _run(tool)['files'][0]
+        assert ref['canvas_compatible'] is False and ref['download_only'] is True
 
 
 class TestAccessControl:
@@ -263,6 +367,21 @@ class TestRobustness:
         tool, client = _tool()
         client.list_buckets.side_effect = RuntimeError('boom')
         assert _run(tool)['error_code'] == 'list_failed'
+
+    def test_the_exception_text_never_reaches_the_model(self):
+        tool, client = _tool()
+        client.list_buckets.side_effect = RuntimeError('GET https://platform.example/api?token=secret failed')
+        result = tool._run(mode='list')
+        assert 'platform.example' not in result and 'secret' not in result
+
+    def test_the_async_run_does_not_block_the_event_loop(self):
+        import asyncio
+        import threading
+        tool, client = _tool()
+        threads = []
+        client.list_buckets.side_effect = lambda: threads.append(threading.current_thread()) or {'buckets': []}
+        asyncio.run(tool._arun(mode='list'))
+        assert threads and threads[0] is not threading.main_thread()
 
     def test_without_a_client_the_tool_reports_unavailable(self):
         assert _run(ArtifactFilesTool(), mode='list')['error_code'] == 'unavailable'
