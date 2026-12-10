@@ -43,6 +43,9 @@ STATE_OFF = "off"
 # The tree is copied into the index history, so its lists and descriptions are bounded.
 MAX_TREE_AREAS = 200
 MAX_TREE_SUB_AREAS = 1000
+# A list value that is no area name is a sub-area only when the items that carry it sit on at most this many
+# areas: a category (such as a policy family) is spread over many areas, a sub-area belongs to one or two
+MAX_SUB_AREA_PARENTS = 2
 # A place is one document id under one sub-area
 MAX_TREE_PLACES = 5000
 MAX_DESCRIPTION_CHARS = 1000
@@ -358,17 +361,28 @@ class ProfileRead:
     # comparison key of their title. Files take their area from the items, one file at a time.
     area_index: Any = None
     area_keys: Dict[str, str] = field(default_factory=dict)
+    # The tag-column rule only: the sub-areas of the column, by the comparison key of their name, each with
+    # its owner area and its display name
+    sub_owner: Dict[str, Tuple[str, str]] = field(default_factory=dict)
 
     @property
     def tags_areas(self) -> bool:
         return self.state in (STATE_OK, STATE_PARTIAL)
 
     def _tagged_areas(self, item_metadata: Dict[str, Any]) -> Pairs:
-        """The (area, "") pairs of the names in the area column of one list item; a name no area page has is ignored."""
-        value = item_metadata.get(TAG_KEY)
-        names = {self.area_keys.get(_title_key(text)) for text in (value if isinstance(value, list) else [value])
-                 if isinstance(text, str)}
-        return frozenset((name, "") for name in names if name)
+        """The (area, sub-area) pairs of one list item, from the values of its area column.
+
+        A name no area page has is ignored. Each area of the item pairs with the sub-areas it owns, or with an
+        empty sub-area when it owns none. A sub-area that another area owns adds nothing to this item.
+        """
+        texts = _column_texts(item_metadata.get(TAG_KEY))
+        areas = {self.area_keys[key] for key in map(_title_key, texts) if key in self.area_keys}
+        subs = {self.sub_owner[key] for key in map(_title_key, texts) if key in self.sub_owner}
+        pairs = set()
+        for area in areas:
+            owned = {name for owner, name in subs if owner == area}
+            pairs.update((area, name) for name in owned or {""})
+        return frozenset(pairs)
 
     def tag_file(self, item_id: Any, file_metadata: Dict[str, Any]) -> None:
         """Fill `file_pairs` for one file from the list item of the file, when the run reads the area column."""
@@ -402,6 +416,47 @@ def _title_key(text: Any) -> str:
     return " ".join(str(text).split()).casefold()
 
 
+def _column_texts(value: Any) -> List[str]:
+    """The names in one value of the area column: a text or a list of texts, white space collapsed.
+
+    Anything else, a blank text and a text with a NUL character (it cannot be stored) is dropped.
+    """
+    texts = [text for text in (value if isinstance(value, list) else [value])
+             if isinstance(text, str) and "\x00" not in text]
+    return [collapsed for collapsed in (" ".join(text.split()) for text in texts) if collapsed]
+
+
+def _sub_area_owners(profile: SiteProfile, index: Any, area_keys: Dict[str, str]) -> Dict[str, Tuple[str, str]]:
+    """The sub-areas of the column, by comparison key, each as (owner area, display name).
+
+    A value that is no area title is a sub-area when the items that carry it sit on 1 to
+    `MAX_SUB_AREA_PARENTS` areas that have a page; any other value is a category. The owner is the area with
+    most such items, and a tie goes to the first name in sorted order. The display name is the first spelling
+    in sorted order, so two runs over one list give one name.
+    """
+    titles = {_title_key(title) for title in profile.area_titles}
+    counts: Dict[str, Dict[str, int]] = {}
+    spellings: Dict[str, set] = {}
+    for entry in index.entries:
+        texts = _column_texts(entry.metadata.get(TAG_KEY))
+        item_areas = {area_keys[_title_key(text)] for text in texts if _title_key(text) in area_keys}
+        extras = {_title_key(text) for text in texts if _title_key(text) not in titles}
+        for text in texts:
+            if _title_key(text) in extras:
+                spellings.setdefault(_title_key(text), set()).add(text)
+        # A set of keys: a value repeated in one item counts once for each of its areas
+        for key in extras:
+            for area in item_areas:
+                counts.setdefault(key, {}).setdefault(area, 0)
+                counts[key][area] += 1
+    owners: Dict[str, Tuple[str, str]] = {}
+    for key, by_area in counts.items():
+        if 1 <= len(by_area) <= MAX_SUB_AREA_PARENTS:
+            owner = min(by_area, key=lambda area: (-by_area[area], area))
+            owners[key] = (owner, min(spellings[key]))
+    return owners
+
+
 def _tagged_area_pages(profile: SiteProfile, listed: List[SitePage]) -> Dict[str, List[SitePage]]:
     """The listed pages directly in the area folder whose title is a profile title, by profile title.
 
@@ -421,7 +476,8 @@ def _classify_by_tag_column(profile: SiteProfile, result: SitePagesResult, liste
                             read_library: Callable[[], Any]) -> ProfileRead:
     """The areas of a portal with no Areas page and no Home page: area pages by title, files by a list column.
 
-    The pages need to be listed, not read. A file takes its areas later, one at a time (`tag_file`).
+    The pages need to be listed, not read. A file takes its areas and sub-areas later, one at a time
+    (`tag_file`). The sub-areas are read from the same column, once, here: a failure there keeps the areas.
     """
     found = _tagged_area_pages(profile, listed)
     if not found:
@@ -429,6 +485,15 @@ def _classify_by_tag_column(profile: SiteProfile, result: SitePagesResult, liste
     read = ProfileRead(
         profile, STATE_OK, area_names=set(found), area_keys={_title_key(name): name for name in found},
         area_index=read_library())
+    try:
+        sub_owner = _sub_area_owners(profile, read.area_index, read.area_keys)
+    except Exception as exc:  # noqa: BLE001 - the sub-areas must not remove the areas
+        sub_owner = {}
+        # The class name only: a message may hold a column value
+        logger.warning("[SP-profile] the sub-areas could not be read: %s", type(exc).__name__)
+        read.warnings.append("The portal profile could not read the sub-areas: documents keep their areas only")
+    read.sub_owner = sub_owner
+    read.sub_area_pairs = set(sub_owner.values())
     if not any(read._tagged_areas(entry.metadata) for entry in read.area_index.entries):
         return _fallback(profile, REASON_NO_DOCUMENT_TAGGED)
     read_urls = {page.url for page in result.pages}

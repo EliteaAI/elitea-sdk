@@ -1026,7 +1026,9 @@ LIVE_INDEX = list_index(
     list_item("Privacy And Security.docx", ["Data Privacy", "Security"], "i-a"),
     list_item("Quality.pdf", ["corporate governance", "quality   management"], "i-b"),
     list_item("Governance.pdf", "Corporate Governance", "i-c"),
-    list_item("Viewer.docx", ["Security"], "i-d"))
+    list_item("Viewer.docx", ["Security"], "i-d"),
+    # a list item with no file in the run: it puts the category value on three areas, so it is no sub-area
+    list_item("Family.pdf", ["Risk Management", "Information Management", "Corporate Governance"], "i-e"))
 
 
 def live_read(index=LIVE_INDEX, pages=None):
@@ -1304,3 +1306,169 @@ class TestTagColumnAreas:
 
         assert tree["areas"] == [{"name": "Security", "documents": 2, "items": ["a"], "sub_areas": [
             {"name": "Audits", "documents": 1, "items": ["b"]}]}]
+
+
+PEOPLE = "Global People Management"
+
+
+def sub_read(*values, skip=(), tag=True):
+    """The read of a list with one item per value (file F<n>.pdf, drive item f<n>); each file is tagged when `tag`."""
+    index = list_index(*(list_item(f"F{number}.pdf", value, f"i{number}") for number, value in enumerate(values)))
+    read = classify(EPAM_POLICY, live_result(live_pages(skip=skip)), Reader(index))
+    if tag:
+        for number in range(len(values)):
+            read.tag_file(f"f{number}", library_file(f"F{number}.pdf", f"f{number}"))
+    return read
+
+
+class TestSubAreasFromTheColumn:
+    def test_a_value_on_one_area_is_a_sub_area_and_the_document_gets_the_pair(self):
+        read = sub_read([PEOPLE, "Background Check Screening"], [PEOPLE, "Hiring"])
+
+        assert read.file_pairs["f0"] == frozenset({(PEOPLE, "Background Check Screening")})
+        assert read.file_tags("f0") == {
+            "area": PEOPLE, "sub_area": "Background Check Screening",
+            "section_path": f"{PEOPLE} / Background Check Screening", "section": "Background Check Screening"}
+        assert read.sub_area_pairs == {(PEOPLE, "Background Check Screening"), (PEOPLE, "Hiring")}
+
+    def test_the_owner_is_the_area_with_most_items(self):
+        read = sub_read(["Security", "Audit"], ["Security", "Audit"], ["Data Privacy", "Audit"])
+
+        assert read.sub_owner == {"audit": ("Security", "Audit")}
+        assert read.file_pairs["f0"] == frozenset({("Security", "Audit")})
+
+    def test_an_owner_tie_goes_to_the_first_area_name_in_sorted_order(self):
+        read = sub_read(["Security", "Audit"], ["Data Privacy", "Audit"])
+
+        assert read.sub_owner == {"audit": ("Data Privacy", "Audit")}
+        assert read.file_pairs["f0"] == frozenset({("Security", "")})
+        assert read.file_pairs["f1"] == frozenset({("Data Privacy", "Audit")})
+
+    def test_a_sub_area_of_another_area_is_ignored_for_the_document(self):
+        read = sub_read(["Security", "Audit"], ["Security", "Audit"], ["Data Privacy", "Audit"])
+
+        assert read.file_pairs["f2"] == frozenset({("Data Privacy", "")})
+        assert read.file_tags("f2")["sub_area"] == ""
+
+    def test_a_document_in_an_area_with_no_sub_area_keeps_the_empty_pair(self):
+        read = sub_read(["Security"], ["Security", "Audit"])
+
+        assert read.file_pairs["f0"] == frozenset({("Security", "")})
+        assert read.file_tags("f0") == {"area": "Security", "sub_area": "", "section_path": "Security",
+                                        "section": "Security"}
+
+    def test_a_document_with_only_extra_values_stays_unassigned(self):
+        read = sub_read(["Security", "Audit"], ["Audit"])
+
+        assert "f1" not in read.file_pairs
+        assert read.file_tags("f1")["area"] == UNASSIGNED
+
+    def test_the_tree_lists_each_sub_area_under_its_owner_with_document_counts(self):
+        read = sub_read(["Security", "Audit"], ["Security", "Audit"], ["Security"])
+        tally = Tally()
+        for item_id, pairs in read.file_pairs.items():
+            tally.add(item_id, pairs)
+
+        tree = build_tree(EPAM_POLICY, read.state, read=read, tally=tally, built_at=BUILT_AT)
+
+        security = {area["name"]: area for area in tree["areas"]}["Security"]
+        assert security == {"name": "Security", "documents": 3, "items": ["f2"], "sub_areas": [
+            {"name": "Audit", "documents": 2, "items": ["f0", "f1"]}]}
+        assert json.loads(json.dumps(tree)) == tree
+
+    def test_a_sub_area_with_no_document_in_the_run_is_in_the_tree(self):
+        read = sub_read(["Security", "Audit"], tag=False)
+
+        tree = build_tree(EPAM_POLICY, read.state, read=read, tally=Tally(), built_at=BUILT_AT)
+
+        security = {area["name"]: area for area in tree["areas"]}["Security"]
+        assert security["sub_areas"] == [{"name": "Audit", "documents": 0, "items": []}]
+
+    def test_a_value_on_more_than_two_areas_is_a_category_and_no_sub_area(self):
+        read = sub_read(["Data Privacy", "Governance"], ["Security", "Governance"], ["Risk Management", "Governance"])
+
+        assert read.sub_owner == {} and read.sub_area_pairs == set()
+        assert read.file_pairs["f0"] == frozenset({("Data Privacy", "")})
+
+    def test_the_most_areas_of_a_sub_area_is_a_named_limit(self, monkeypatch):
+        values = (["Data Privacy", "Audit"], ["Security", "Audit"])
+        assert set(sub_read(*values).sub_owner) == {"audit"}
+
+        monkeypatch.setattr(site_profiles, "MAX_SUB_AREA_PARENTS", 1)
+
+        assert sub_read(*values).sub_owner == {}
+
+    def test_a_value_on_no_area_is_a_category(self):
+        read = sub_read(["Security"], ["Orphan"], ["Orphan"])
+
+        assert read.sub_owner == {} and read.sub_area_pairs == set()
+        assert "f1" not in read.file_pairs
+
+    def test_an_area_title_with_no_page_is_never_a_sub_area(self):
+        read = sub_read(["Security", "Risk Management", "Audit"], skip=("Risk Management",))
+
+        assert read.sub_area_pairs == {("Security", "Audit")}
+        assert read.file_pairs["f0"] == frozenset({("Security", "Audit")})
+
+    def test_the_sub_area_rule_reads_the_structure_each_run_with_no_fixed_list(self):
+        as_sub = sub_read(["Data Privacy", "Governance"], ["Data Privacy", "Governance"])
+        as_category = sub_read(["Data Privacy", "Governance"], ["Security", "Governance"],
+                               ["Risk Management", "Governance"])
+
+        assert as_sub.sub_area_pairs == {("Data Privacy", "Governance")}
+        assert as_category.sub_area_pairs == set()
+
+    def test_the_areas_page_rule_gives_no_sub_owner(self):
+        read = classify(EPAM_POLICY, walked(), Reader(error=AssertionError("the list must not be read")))
+
+        assert read.sub_owner == {}
+
+    def test_a_document_with_two_sub_areas_of_one_owner_keeps_both_joined_with_a_semicolon(self):
+        read = sub_read(["Security", "Hiring", "Audit"])
+
+        assert read.file_pairs["f0"] == frozenset({("Security", "Audit"), ("Security", "Hiring")})
+        assert read.file_tags("f0")["sub_area"] == "Audit; Hiring"
+
+    def test_a_document_with_two_areas_gets_one_pair_per_area(self):
+        read = sub_read(["Data Privacy", "X"], ["Security", "Y"], ["Data Privacy", "Security", "X", "Y"])
+
+        assert read.sub_owner == {"x": ("Data Privacy", "X"), "y": ("Security", "Y")}
+        assert read.file_pairs["f2"] == frozenset({("Data Privacy", "X"), ("Security", "Y")})
+
+    def test_a_value_repeated_in_one_item_counts_once(self):
+        read = sub_read(["Security", "X", "x", "X"], ["Data Privacy", "X"])
+
+        assert read.sub_owner == {"x": ("Data Privacy", "X")}
+
+    def test_spellings_that_differ_in_case_or_spaces_are_one_sub_area_with_the_first_sorted_spelling(self):
+        read = sub_read(["Security", "STRASSE AUDIT"], ["Security", "  Straße   Audit "], ["Security", "strasse audit"])
+
+        assert read.sub_area_pairs == {("Security", "STRASSE AUDIT")}
+        assert read.file_pairs["f1"] == frozenset({("Security", "STRASSE AUDIT")})
+
+    @pytest.mark.parametrize("extra", [None, 5, "", "   ", [None, 7, {"x": 1}], "Au\x00dit"])
+    def test_a_value_that_is_no_usable_text_is_no_sub_area(self, extra):
+        read = sub_read(["Security", extra], ["Security"])
+
+        assert read.sub_owner == {} and read.sub_area_pairs == set()
+        assert read.file_pairs["f0"] == frozenset({("Security", "")})
+
+    def test_a_list_with_one_item_gives_its_sub_area(self):
+        read = sub_read(["Security", "Audit"])
+
+        assert read.sub_area_pairs == {("Security", "Audit")}
+
+    def test_an_error_in_the_sub_area_step_warns_and_keeps_the_area_pairs(self, monkeypatch, caplog):
+        def broken(*args):
+            raise RuntimeError("secret-column-value")
+        monkeypatch.setattr(site_profiles, "_sub_area_owners", broken)
+
+        with caplog.at_level(logging.WARNING):
+            read = sub_read(["Security", "Audit"])
+
+        assert (read.state, read.reason) == (STATE_OK, "")
+        assert read.file_pairs["f0"] == frozenset({("Security", "")})
+        assert read.sub_area_pairs == set()
+        assert read.warnings == ["The portal profile could not read the sub-areas: documents keep their areas only"]
+        assert [(record.getMessage(), record.args) for record in caplog.records] == [
+            ("[SP-profile] the sub-areas could not be read: RuntimeError", ("RuntimeError",))]

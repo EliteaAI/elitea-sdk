@@ -10,6 +10,7 @@ from elitea_sdk.tools.base_indexer_toolkit import stored_metadata_form
 from elitea_sdk.tools.sharepoint.api_wrapper import SharepointApiWrapper
 from elitea_sdk.tools.sharepoint.library_metadata import JoinCounts, LibraryEntry, LibraryIndex, LibrarySettings
 from elitea_sdk.tools.sharepoint.site_pages import SitePagesSettingError
+from elitea_sdk.tools.sharepoint import site_profiles
 from elitea_sdk.tools.sharepoint.site_profiles import EPAM_POLICY, UNASSIGNED
 from tests.tools.sharepoint.helpers import Backend, listed_file
 from tests.tools.sharepoint.portal_recording import FILES, LIBRARY_BASE, PAGE_BASE, SITE, PortalBackend, file_url
@@ -312,6 +313,8 @@ LIVE_AREAS = {"Privacy And Security.docx": ["Data Privacy", "Security"],
 # file name -> title of the area pages in the Parent Pages folder; the file name of Health & Safety drops the "&"
 LIVE_TITLES = {"Health  Safety Management": "Health & Safety Management", "Generative AI": "AI Compliance",
                "Corporate Governance": "Corporate Governance"}
+# list items with no file in the run: they put the category value on three areas, so it is no sub-area
+LIVE_LIST_ONLY = {"Family.pdf": ["Risk Management", "Information Management", "Corporate Governance"]}
 
 
 class LiveBackend(PortalBackend):
@@ -344,9 +347,12 @@ class LiveBackend(PortalBackend):
         return [(name, {"id": "list-1", "webUrl": LIBRARY_BASE}) for name in names]
 
     def list_items(self, list_id, budget):
-        return [{"id": f"item-{number}", "webUrl": file_url(folder, name),
-                 "fields": {"FileLeafRef": name, "DocumentArea": self.areas[name]}}
-                for number, (folder, name, _) in enumerate(self.library_files) if name in self.areas]
+        items = [{"id": f"item-{number}", "webUrl": file_url(folder, name),
+                  "fields": {"FileLeafRef": name, "DocumentArea": self.areas[name]}}
+                 for number, (folder, name, _) in enumerate(self.library_files) if name in self.areas]
+        return items + [{"id": f"only-{number}", "webUrl": file_url("", name),
+                         "fields": {"FileLeafRef": name, "DocumentArea": value}}
+                        for number, (name, value) in enumerate(LIVE_LIST_ONLY.items())]
 
 
 class TestAreasFromTheDocumentAreaColumn:
@@ -424,6 +430,80 @@ class TestAreasFromTheDocumentAreaColumn:
         run(toolkit)
 
         assert toolkit._run_facts_to_record()["site_profile_tree"]["state"] == "ok"
+
+
+PEOPLE = "Global People Management"
+SCREENING = "Background Check Screening"
+SUB_AREA_FILES = (("", "EPAM_BackgroundCheckScreening-DE.pdf", "d-bg"), ("", "Hiring.pdf", "d-hire"),
+                  ("", "Plain.pdf", "d-plain"), ("", "Category.pdf", "d-cat"))
+# DocumentArea per file: one sub-area on one area, two sub-areas, an area alone, a category on three areas
+SUB_AREA_COLUMN = {"EPAM_BackgroundCheckScreening-DE.pdf": [PEOPLE, SCREENING],
+                   "Hiring.pdf": [PEOPLE, "Hiring", SCREENING],
+                   "Plain.pdf": ["Security"],
+                   "Category.pdf": ["Security", "Data Privacy", "Risk Management", "Corporate Governance"]}
+
+
+def sub_area_run(**changes):
+    toolkit = portal_toolkit(LiveBackend(areas=SUB_AREA_COLUMN, files=SUB_AREA_FILES))
+    return toolkit, run(toolkit, **changes)
+
+
+class TestSubAreasFromTheDocumentAreaColumn:
+    def test_a_document_has_its_area_and_its_sub_area_in_the_chunk_keys(self):
+        _, documents = sub_area_run()
+
+        files = files_of(documents)
+        keys = ("area", "sub_area", "section_path", "section")
+        assert [files["d-bg"].metadata[key] for key in keys] == [PEOPLE, SCREENING, f"{PEOPLE} / {SCREENING}", SCREENING]
+        assert files["d-hire"].metadata["sub_area"] == f"{SCREENING}; Hiring"
+        assert files["d-plain"].metadata["sub_area"] == ""
+        assert files["d-cat"].metadata["area"] == "Data Privacy; Risk Management; Security"
+        assert files["d-cat"].metadata["sub_area"] == ""
+
+    def test_the_sub_area_key_holds_the_name_the_search_filter_matches(self):
+        _, documents = sub_area_run()
+
+        stored = stored_metadata_form(files_of(documents)["d-bg"].metadata)
+
+        assert stored["sub_area"] == SCREENING
+
+    def test_the_saved_tree_lists_the_sub_areas_with_their_documents(self):
+        toolkit, _ = sub_area_run()
+
+        tree = toolkit._run_facts_to_record()["site_profile_tree"]
+
+        by_name = {area["name"]: area for area in tree["areas"]}
+        assert by_name[PEOPLE]["sub_areas"] == [{"name": SCREENING, "documents": 2, "items": ["d-bg", "d-hire"]},
+                                                {"name": "Hiring", "documents": 1, "items": ["d-hire"]}]
+        assert by_name[PEOPLE]["documents"] == 2
+        assert by_name["Security"]["sub_areas"] == [] and by_name["Security"]["items"] == ["d-cat", "d-plain"]
+        assert "Corporate Governance" not in by_name
+        assert json.loads(json.dumps(tree)) == tree
+
+    def test_a_stored_document_with_an_empty_sub_area_is_stored_again_and_a_second_run_stores_nothing(self):
+        first, documents = sub_area_run()
+        stored = stored_rows(documents)
+        old_rows = {key: {"metadata": dict(row["metadata"])} for key, row in stored.items()}
+        old_rows["d-bg"]["metadata"]["sub_area"] = ""
+
+        assert changed(first, documents, old_rows) == {"d-bg"}
+        second, again = sub_area_run()
+        assert changed(second, again, stored) == set()
+
+    def test_an_error_in_the_sub_area_step_keeps_the_areas_and_the_run_state(self, monkeypatch):
+        def broken(*args):
+            raise RuntimeError("secret-column-value")
+        monkeypatch.setattr(site_profiles, "_sub_area_owners", broken)
+
+        toolkit, documents = sub_area_run()
+
+        files = files_of(documents)
+        assert files["d-bg"].metadata["area"] == PEOPLE and files["d-bg"].metadata["sub_area"] == ""
+        tree = toolkit._run_facts_to_record()["site_profile_tree"]
+        assert (tree["state"], tree["reason"]) == ("ok", "")
+        assert all(area["sub_areas"] == [] for area in tree["areas"])
+        warnings = toolkit._indexing_stats.source_warnings
+        assert warnings == ["The portal profile could not read the sub-areas: documents keep their areas only"]
 
 
 class TestSearchFilter:
