@@ -511,6 +511,23 @@ def test_r38_a_bare_placeholder_between_two_keys_is_fine():
     assert not r38(template, output='info') and not r38(template, output='info', severity='warnings')
 
 
+@pytest.mark.parametrize('template,shown', [
+    ('{{ {"a": {"b": input}} }}', '{"a": {"b": input}}'),              # `}}` inside: not cut off
+    ('{{- {"a": input} -}}', '{"a": input}'),                            # whitespace control dashes dropped
+])
+def test_r38_message_and_fix_show_the_whole_expression(template, shown):
+    found = r38(template, output='info')
+    assert f'`{shown}`' in found[0]['message']
+    assert f'{{{{ {shown} | tojson }}}}' in found[0]['suggestion']  # a fix that is valid Jinja
+
+
+def test_r38_if_else_branches_each_ending_in_tojson_are_not_an_error():
+    template = ('{% if input %}{{ [{"role": "assistant", "content": input}] | tojson }}'
+                '{% else %}{{ [] | tojson }}{% endif %}')
+    assert not r38(template)                    # no error: the pipeline can be saved
+    assert r38(template, severity='warnings')   # can't prove each branch, so a warning
+
+
 def test_r38_template_classification_is_linear_time():
     import time
     start = time.time()

@@ -747,6 +747,14 @@ def _output_expressions(template: str) -> Optional[list]:
     return expressions
 
 
+def _prints_literal_text(template: str) -> bool:
+    try:
+        body = Environment().parse(template)
+    except (TemplateSyntaxError, RecursionError):
+        return True
+    return any(data.data.strip() for data in body.find_all(jinja_nodes.TemplateData))
+
+
 def _expression_shape(expression, state: dict) -> str:
     if isinstance(expression, jinja_nodes.Filter) and expression.name == 'tojson':
         return 'json'
@@ -772,15 +780,16 @@ def _template_shape(template: str, state: dict) -> Tuple[str, str]:
     text = template.strip()
     expressions = _output_expressions(text)
     if expressions is not None and len(expressions) == 1:
-        placeholders = _PLACEHOLDER.findall(text)
-        detail = placeholders[-1].strip() if placeholders else ''
+        # the parser proved there is one expression: it is everything between the first `{{` and the last `}}`
+        detail = text.split('{{', 1)[-1].rsplit('}}', 1)[0].strip(' \t\r\n-')
         return _expression_shape(expressions[0], state), detail
     if text[:1] == '[' or (text[:1] == '{' and text[1:2] not in ('{', '%', '#')):
         # Every placeholder inside a real JSON string literal, `| tojson` included: tojson adds its own quotes.
         quoted = [placeholder.group('expr').strip() for string in _JSON_STRING.finditer(text)
                   for placeholder in _PLACEHOLDER.finditer(string.group())]
         return ('fragile', quoted[0]) if quoted else ('json', '')
-    return 'text', ''
+    # Only a template that prints literal text is `text`; `{% if %}` branches that each print `{{ }}` are unknown.
+    return ('text', '') if _prints_literal_text(text) else ('unknown', '')
 
 
 def _r38_state_modifier_json_output(state, nodes, ids, findings):
