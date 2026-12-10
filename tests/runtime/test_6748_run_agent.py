@@ -241,13 +241,14 @@ def test_a_refused_call_keeps_the_arguments_the_model_sent_and_is_stamped_with_n
     assert 'discovered_ref' not in start['metadata']
 
 
-def test_the_child_receives_neither_the_registry_nor_the_fetch_callable():
-    _, client, _, _ = _run(_step(_call('pipeline:51')))
+def test_the_child_receives_neither_the_registry_nor_the_callables_of_the_run():
+    _, client, _, _ = _run(_step(_call('pipeline:51')), config={'capability_ranker': lambda texts: [None] * len(texts)})
     child_configurable = client.children[51].calls[0]['config']['configurable']
 
     assert child_configurable['thread_id'] == 'parent:pipeline:51'
     assert 'project_capabilities' not in child_configurable
     assert 'capability_fetcher' not in child_configurable
+    assert 'capability_ranker' not in child_configurable
 
 
 def test_the_application_is_built_once_per_run_and_its_child_rebuilt_per_call():
