@@ -32,7 +32,7 @@ from ..middleware.tool_exception_handler import (
 from ..middleware.base import Middleware, MiddlewareManager
 from ..middleware.builder import BuilderMiddleware, builder_action
 from ..models.agent_response import AgentResponse
-from ..tools.artifact_files import apply_artifact_files_markers
+from ..tools.artifact_files import ARTIFACT_FILES_TOOL_NAME, apply_artifact_files_markers
 from ..tools.discovered_toolkits import DiscoveredToolkitBuilder
 from ..tools.run_agent import DiscoveredApplicationBuilder
 from ..tools.tool_binding import build_tool_binding_plan
@@ -746,12 +746,16 @@ class Assistant:
         task_delegation_addon = TASK_DELEGATION_ADDON if agent_tools else ""
         web_search_addon = WEB_SEARCH_ADDON if 'web_search' in tool_names else ""
 
+        # The native artifact files tool is bound by default and has nothing to do with writing files, so it must
+        # not switch on the file editing instructions by itself (a bare chat without tools sends no system message)
+        has_file_tools = any(name != ARTIFACT_FILES_TOOL_NAME for name in tool_names)
+
         # Functional, tool-gated addons. Shared verbatim by 'bare' and the agent/predict
         # branch so both stay in lock-step.
         functional_addons = "\n\n---\n\n".join(filter(None, [
             plan_addon,
             search_index_addon,
-            FILE_HANDLING_INSTRUCTIONS if simple_tools else "",
+            FILE_HANDLING_INSTRUCTIONS if has_file_tools else "",
             pyodite_addon,
             data_analysis_addon,
             web_search_addon,

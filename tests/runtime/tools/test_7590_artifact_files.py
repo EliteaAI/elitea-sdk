@@ -304,7 +304,9 @@ class TestCompatibleTypes:
 
     def test_the_list_is_in_step_with_the_ui(self):
         from pathlib import Path
-        source = next(p for p in Path(__file__).resolve().parents[4].glob('EliteaUI/src/utils/filePreview.js'))
+        source = next(iter(Path(__file__).resolve().parents[4].glob('EliteaUI/src/utils/filePreview.js')), None)
+        if source is None:
+            pytest.skip('the EliteaUI repository is not checked out next to elitea-sdk')
         text = source.read_text()
         import re
         body = text[text.index('export const PREVIEWABLE_EXTENSIONS'):]

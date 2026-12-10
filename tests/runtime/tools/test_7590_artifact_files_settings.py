@@ -18,7 +18,10 @@ def _apply(tools, **kwargs):
 
 
 def test_marker_names_match_what_elitea_core_sends():
-    core = (Path(__file__).resolve().parents[4] / 'elitea_core' / 'utils' / 'artifact_files_utils.py').read_text()
+    core_file = Path(__file__).resolve().parents[4] / 'elitea_core' / 'utils' / 'artifact_files_utils.py'
+    if not core_file.exists():
+        pytest.skip('the elitea_core repository is not checked out next to elitea-sdk')
+    core = core_file.read_text()
     assert f"DISABLED_MARKER = '{ARTIFACT_FILES_DISABLED_MARKER}'" in core
     assert f"MAX_MARKER_PREFIX = '{ARTIFACT_FILES_MAX_MARKER_PREFIX}'" in core
 
