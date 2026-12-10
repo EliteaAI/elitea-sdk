@@ -590,18 +590,20 @@ def test_a_loaded_toolkit_that_left_the_registry_or_is_refused_is_no_longer_avai
     assert fetcher.refs == [] and toolkits.calls == [] and refused_toolkits.calls == []
 
 
-def test_toolkits_built_for_one_registry_are_dropped_when_the_run_hands_over_another():
+def test_what_was_built_for_one_registry_is_dropped_when_the_run_hands_over_another():
     cache = CapabilityRunCache()
     skills = SkillRegistry.from_sources(None, None)
     first = _capabilities()
     cache.registry(first, None, None, skills)
     cache.toolkits[135] = 'built for the first sender'
+    cache.applications[42] = 'built for the first sender'
 
     cache.registry(first, None, None, skills)
-    kept = dict(cache.toolkits)
+    kept = (dict(cache.toolkits), dict(cache.applications))
     cache.registry(_capabilities(), None, None, skills)
 
-    assert kept == {135: 'built for the first sender'} and cache.toolkits == {}
+    assert kept == ({135: 'built for the first sender'}, {42: 'built for the first sender'})
+    assert (cache.toolkits, cache.applications) == ({}, {})
 
 
 # --- MCP sign-in (D6) -----------------------------------------------------------------------------------------------

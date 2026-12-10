@@ -31,8 +31,10 @@ from ..langchain.constants import (
 )
 from ..toolkits.application import ApplicationToolkit
 from ..utils.constants import DISCOVERED_REF_META, DISCOVERED_VIA_META
+from ..utils.mcp_oauth import McpAuthorizationRequired
 from .application import Application
 from .credential_consent import ConsentGate, ConsentRefused, consent_stamps, fetch_consented
+from .lazy_tools import reraise_control_flow
 
 logger = logging.getLogger(__name__)
 
@@ -189,6 +191,10 @@ def fetch_application(capability, fetcher: Optional[Callable], build: Callable) 
     try:
         return build(capability, reply['entity'])
     except Exception as error:  # pylint: disable=W0718
+        # The build asks for no MCP sign-in today: the child is built when the agent runs. Should a build ever ask,
+        # it stays a build failure, as no caller can turn it into the sign-in prompt while a call is being resolved
+        if not isinstance(error, McpAuthorizationRequired):
+            reraise_control_flow(error)
         logger.warning("[Capabilities] Building %s failed: %s", capability.ref, type(error).__name__)
         raise RunAgentRefused(RUN_AGENT_FETCH_REFUSALS['build_failed']) from error
 
@@ -238,7 +244,8 @@ def resolve_run_agent_call(  # pylint: disable=R0913
 @dataclass(frozen=True)
 class DiscoveredApplicationBuilder:
     """Builds a discovered agent's Application from its fetched entity the way the run builds an attached one, from
-    the version details the entity carries and never from a detail request."""
+    the version details the entity carries and never from a detail request. Of the run's approvals only
+    approve-everything reaches it: an approval pair names a toolkit of the configured agent, not of a discovered one."""
 
     client: Any
     llm: Any = None
@@ -247,6 +254,7 @@ class DiscoveredApplicationBuilder:
     mcp_tokens: Optional[dict] = None
     ignored_mcp_servers: Optional[list] = None
     user_declined_mcp_servers: Optional[list] = None
+    approve_every_sensitive_action: bool = False
 
     def __call__(self, capability, entity: dict) -> Application:
         subtree = entity.get('subagent_version_details') or {}
@@ -261,5 +269,6 @@ class DiscoveredApplicationBuilder:
             is_subgraph=True, memory=self.memory, fallback_llm=self.llm, conversation_id=self.conversation_id,
             mcp_tokens=self.mcp_tokens, ignored_mcp_servers=self.ignored_mcp_servers,
             user_declined_mcp_servers=self.user_declined_mcp_servers,
+            auto_approve_sensitive_actions=self.approve_every_sensitive_action,
         ).get_tools()[0]
         return application.model_copy(update={'name': RUN_AGENT_TOOL_NAME, 'thread_key': capability.ref})

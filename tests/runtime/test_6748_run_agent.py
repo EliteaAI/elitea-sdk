@@ -1,4 +1,6 @@
 """run_agent: a discovered agent or pipeline, called by reference, runs as an attached agent does (#6748, step 4)."""
+import re
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -6,8 +8,10 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.errors import GraphInterrupt
 
 from elitea_sdk.runtime.clients.client import EliteAClient
+from elitea_sdk.runtime.exceptions import BudgetExceededError, InputGuardrailBlocked
 from elitea_sdk.runtime.langchain.assistant import Assistant
 from elitea_sdk.runtime.langchain.constants import (
     RUN_AGENT_CONVERSATION_LIMIT,
@@ -23,7 +27,8 @@ from elitea_sdk.runtime.toolkits.security import configure_sensitive_tools, rese
 from elitea_sdk.runtime.tools.application import Application
 from elitea_sdk.runtime.tools.llm import LLMNode
 from elitea_sdk.runtime.tools.lazy_tools import ToolRegistry
-from elitea_sdk.runtime.tools.run_agent import DiscoveredApplicationBuilder
+from elitea_sdk.runtime.tools.run_agent import DiscoveredApplicationBuilder, RunAgentRefused, fetch_application
+from elitea_sdk.runtime.utils.mcp_oauth import McpAuthorizationRequired
 from tests.runtime.fixtures_6748_shipped_skill_turns import RELEASE_REQUEST, RecordingChat, capture_turn
 from tests.runtime.test_6748_capability_discovery import CORE_SETTINGS, GITHUB, PROJECT_SKILLS
 from tests.runtime.test_nested_application_hitl import ChildToolCallingLLM, DummyEliteARuntime
@@ -295,6 +300,41 @@ def test_a_build_failure_hides_the_exception_text():
     result = _results(llm)['call-1']
 
     assert (result.content, result.status) == (_refused(RUN_AGENT_FETCH_REFUSALS['build_failed']), 'error')
+
+
+@pytest.mark.parametrize('run_setting, approves_everything', [
+    (True, True), (False, False), ([('GitHub', 'create_issue')], False),
+])
+def test_a_discovered_agent_is_built_with_the_runs_approve_everything_setting(run_setting, approves_everything):
+    client = PlatformClient()
+    assistant = Assistant(elitea=client, data={'instructions': 'x', 'tools': [], 'meta': {}}, client=MagicMock(),
+                          tools=[], memory=MemorySaver(), app_type='predict',
+                          auto_approve_sensitive_actions=run_setting)
+
+    agent = assistant.discovered_application_builder(SimpleNamespace(kind='agent', ref='agent:42'), _entity(DRAFTER))
+
+    assert agent.args_runnable['auto_approve_sensitive_actions'] is approves_everything
+
+
+@pytest.mark.parametrize('stop', [
+    GraphInterrupt(), BudgetExceededError('The budget has been reached'), InputGuardrailBlocked(categories=['secret']),
+], ids=['interrupt', 'budget', 'input guardrail'])
+def test_what_must_stop_the_run_while_building_an_agent_is_not_turned_into_a_build_failure(stop):
+    def stopped(capability, entity):
+        raise stop
+
+    with pytest.raises(type(stop)) as raised:
+        fetch_application(SimpleNamespace(ref='agent:42', consent=None), RecordingFetcher(), stopped)
+
+    assert raised.value is stop
+
+
+def test_a_sign_in_requirement_while_building_an_agent_is_a_build_failure():
+    def needs_sign_in(capability, entity):
+        raise McpAuthorizationRequired('Sign in', server_url='https://mcp.example')
+
+    with pytest.raises(RunAgentRefused, match=re.escape(RUN_AGENT_FETCH_REFUSALS['build_failed'])):
+        fetch_application(SimpleNamespace(ref='agent:42', consent=None), RecordingFetcher(), needs_sign_in)
 
 
 def test_an_entity_without_its_own_version_details_is_never_fetched_over_http():

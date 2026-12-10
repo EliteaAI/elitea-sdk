@@ -330,7 +330,7 @@ class LoadSkillDiscoveryInput(BaseModel):
 class CapabilityRunCache:
     """The run's capability registry, rebuilt only when the configuration hands over different source objects, and
     the Applications and toolkits built for its discovered entities, by entity id, with the toolkit builds that
-    failed. Toolkits were built for the sender of the registry they came with, so a new registry drops them."""
+    failed. All of them were built for the sender of the registry they came with, so a new registry drops them."""
 
     def __init__(self):
         self._sources = None
@@ -346,6 +346,7 @@ class CapabilityRunCache:
         if self._sources is None or any(current is not cached for current, cached in zip(sources, self._sources)):
             self._sources = sources
             self._registry = CapabilityRegistry.from_sources(project_capabilities, skill_registry)
+            self.applications = {}
             self.toolkits = {}
             self.toolkit_build_failures = {}
         return self._registry

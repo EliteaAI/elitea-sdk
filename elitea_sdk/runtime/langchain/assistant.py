@@ -516,6 +516,7 @@ class Assistant:
             client=elitea, llm=self.client, memory=self.memory, conversation_id=conversation_id,
             mcp_tokens=mcp_tokens, ignored_mcp_servers=ignored_mcp_servers,
             user_declined_mcp_servers=user_declined_mcp_servers or data.get("user_declined_mcp_servers"),
+            approve_every_sensitive_action=auto_approve_sensitive_actions is True,
         )
         self.discovered_toolkit_builder = DiscoveredToolkitBuilder(
             client=elitea, llm=self.client, memory_store=self.store, memory=self.memory,
