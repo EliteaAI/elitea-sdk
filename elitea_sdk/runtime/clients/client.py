@@ -1975,7 +1975,7 @@ class EliteAClient:
         message = template.format(bucket=bucket or 'unknown', key=key or 'unknown', resource=resource)
         return {"error": message, "code": error_code}
     
-    def list_artifacts_s3(self, bucket_name: str, prefix: str = None, delimiter: str = '/') -> dict:
+    def list_artifacts_s3(self, bucket_name: str, prefix: str = None, delimiter: str = '/', max_keys: int = None) -> dict:
         """List artifacts via S3 API with optional prefix filtering.
         
         Args:
@@ -1984,6 +1984,7 @@ class EliteAClient:
                    with keys starting with this prefix.
             delimiter: Character to group common prefixes (default '/' for folder listing).
                       Set to None for recursive listing of all files.
+            max_keys: Most files the response may hold (S3 ``max-keys``). Omit for the server default.
         
         Returns:
             dict: Response with 'contents' (files) and 'commonPrefixes' (subfolders)
@@ -1996,6 +1997,8 @@ class EliteAClient:
             params["prefix"] = prefix if prefix.endswith('/') else f"{prefix}/"
         if delimiter:
             params["delimiter"] = delimiter
+        if max_keys:
+            params["max-keys"] = int(max_keys)
         
         response = self._request('get', url, headers=self.headers, params=params, verify=False)
 

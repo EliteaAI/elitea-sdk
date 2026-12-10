@@ -210,7 +210,8 @@ class ArtifactFilesTool(BaseTool):
     max_files: int = MAX_LIMIT
 
     def _list_bucket(self, bucket: str, folder: Optional[str]) -> Dict[str, Any]:
-        return self.elitea_client.list_artifacts_s3(bucket, prefix=folder or None, delimiter=None)
+        return self.elitea_client.list_artifacts_s3(bucket, prefix=folder or None, delimiter=None,
+                                                      max_keys=MAX_FILES_PER_BUCKET)
 
     def _run_list(self, bucket_name: Optional[str], folder: Optional[str], name_contains: Optional[str],
                   limit: int) -> str:

@@ -10,6 +10,7 @@ from elitea_sdk.runtime.tools.artifact_files import (
     CANVAS_EXTENSIONS,
     CANVAS_FILENAMES,
     MAX_CANVAS_BYTES,
+    MAX_FILES_PER_BUCKET,
     MAX_LIMIT,
     ArtifactFilesTool,
     canvas_types,
@@ -23,7 +24,7 @@ def _file(key, size=100, modified='2026-01-01T00:00:00Z'):
 def _tool(buckets=None, listings=None, head=None):
     client = MagicMock()
     client.list_buckets.return_value = buckets if buckets is not None else ['docs']
-    client.list_artifacts_s3.side_effect = lambda bucket, prefix=None, delimiter=None: (listings or {}).get(
+    client.list_artifacts_s3.side_effect = lambda bucket, prefix=None, delimiter=None, max_keys=None: (listings or {}).get(
         bucket, {'contents': []})
     client.head_artifact_s3.return_value = head if head is not None else {'exists': True, 'size': 10}
     return ArtifactFilesTool(elitea_client=client), client
@@ -167,7 +168,7 @@ class TestList:
     def test_folder_is_passed_as_prefix_with_recursive_listing(self):
         tool, client = _tool(listings={'docs': {'contents': []}})
         _run(tool, bucket_name='docs', folder='reports')
-        client.list_artifacts_s3.assert_called_once_with('docs', prefix='reports', delimiter=None)
+        client.list_artifacts_s3.assert_called_once_with('docs', prefix='reports', delimiter=None, max_keys=MAX_FILES_PER_BUCKET)
 
 
 class TestAccessControl:
