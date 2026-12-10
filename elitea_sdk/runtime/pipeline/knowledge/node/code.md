@@ -11,7 +11,8 @@ Use for deterministic work: parse or validate input, compute, build exact string
 ## How it behaves
 
 - The Python runs in a sandbox as a module. `elitea_state` (a dict of state) and `elitea_client`
-  are pre-defined; do not define or import them.
+  are pre-defined; do not define or import them. Load `pattern:code_client` for every
+  `elitea_client` function (files, secrets, user, agents, MCP).
 - The node receives only the variables listed in `input` (except `messages`). With no `input`, or
   `input: [messages]`, it receives every state variable.
 - The value of the **last top-level expression** is the result. `return` at top level is a syntax

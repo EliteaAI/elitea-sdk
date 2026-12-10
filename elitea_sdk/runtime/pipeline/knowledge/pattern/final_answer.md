@@ -11,7 +11,10 @@ end the path on a node that writes `messages`:
 - a `code` node with `output: [messages]` and `structured_output: true` that returns
   `{"messages": [{"role": "assistant", "content": text}]}`. Use this for exact content (links, ids,
   tables) that a model must not rewrite. Without `structured_output` the reply would be the raw
-  result wrapper (`{"result": ...}`), not your text.
+  result wrapper (`{"result": ...}`), not your text, or
+- a `state_modifier` with `output: [messages]` whose template renders the message list as JSON:
+  `'{{ [{"role": "assistant", "content": report}] | tojson }}'`. Without `| tojson` (or with plain
+  text) the result is added as a user message and the run returns "No response was returned".
 
 ```yaml
 - id: build_report
