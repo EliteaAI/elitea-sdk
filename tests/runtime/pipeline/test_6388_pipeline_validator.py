@@ -484,6 +484,40 @@ def test_r38_leaves_str_outputs_and_tojson_alone():
     assert not r38('{{ input }}', output='items', severity='warnings')
 
 
+# Review of #1118: templates are read with Jinja's parser, not a regex.
+
+@pytest.mark.parametrize('template', [
+    '{% set m = [{"role": "assistant", "content": input}] %}{{ m | tojson }}',
+    '{{ [{"role": "assistant", "content": input}] | tojson }}{# end #}',
+    '{{ [{"role": "assistant", "content": {"x": input}}] | tojson }}',      # `}}` inside the expression
+])
+def test_r38_valid_tojson_templates_pass(template):
+    assert not r38(template) and not r38(template, severity='warnings')
+
+
+@pytest.mark.parametrize('template', ['{{ items + [input] }}', '{{ items | map("upper") | list }}',
+                                      '{{ input | split_by_words(1) }}'])
+def test_r38_list_producing_expressions_without_tojson_are_errors(template):
+    assert r38(template, output='items')
+
+
+def test_r38_tojson_inside_json_quotes_is_flagged():
+    # tojson adds its own quotes: {"a": ""go""} is not JSON
+    assert r38('{"a": "{{ input | tojson }}"}', output='info', severity='warnings')
+
+
+def test_r38_a_bare_placeholder_between_two_keys_is_fine():
+    template = '{"count": {{ input }}, "name": "a"}'
+    assert not r38(template, output='info') and not r38(template, output='info', severity='warnings')
+
+
+def test_r38_template_classification_is_linear_time():
+    import time
+    start = time.time()
+    r38('{' + '"{{' * 13000, output='info', severity='warnings')  # 40 KB of quotes and braces
+    assert time.time() - start < 1
+
+
 def test_r38_runs_on_the_runtime_shape():
     # what StateModifierNode does, without the SDK runtime: the reported template yields a string, tojson a list
     import json

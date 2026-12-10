@@ -19,6 +19,8 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
+from jinja2 import Environment, nodes as jinja_nodes
+from jinja2.exceptions import TemplateSyntaxError
 
 from .registry import END, inline_construct, node_spec, node_types, required_paths
 
@@ -43,9 +45,8 @@ _NODE_LEVEL_FIELDS = frozenset({
 _FSTRING_PLACEHOLDER = re.compile(r'(?<!\{)\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}(?!\})')
 _STATE_READ = re.compile(r"\b(?:elitea_state|alita_state)\s*(?:\.get\s*\(|\[)\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]")
 # A state_modifier template that is one `{{ ... }}` expression, and a `{{ ... }}` written inside JSON quotes.
-_SINGLE_EXPRESSION = re.compile(r'^\{\{(?P<expr>(?:(?!\{\{|\}\}).)*)\}\}$', re.S)
-_QUOTED_PLACEHOLDER = re.compile(r'"[^"\n]*\{\{(?P<expr>(?:(?!\}\}).)*)\}\}[^"\n]*"')
-_TOJSON = re.compile(r'\|\s*tojson\b')
+_JSON_STRING = re.compile(r'"(?:[^"\\\n]|\\.)*"')
+_PLACEHOLDER = re.compile(r'\{\{(?P<expr>.*?)\}\}', re.S)
 
 
 class ValidationContext:
@@ -716,11 +717,48 @@ def _declared_type(state: dict, name: str) -> Optional[str]:
     return kind.strip().lower() if isinstance(kind, str) else None
 
 
-_IDENTIFIER = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
-_FROM_JSON = re.compile(r'\|\s*from_json\b')
+# Filters that return a list or dict, so printing them without `| tojson` gives Python form.
+_CONTAINER_FILTERS = frozenset({'from_json', 'list', 'map', 'select', 'reject', 'selectattr', 'rejectattr', 'sort',
+                                'unique', 'items', 'dictsort', 'batch', 'slice', 'split_by_words', 'split_by_regex'})
 _MESSAGES_FIX = ('Render the message list as one expression ending in `| tojson`: '
                  '`{{ [{"role": "assistant", "content": text}] | tojson }}`, or write the text to a str variable '
                  'and show it with a final llm or code node (pattern:final_answer).')
+
+
+def _output_expressions(template: str) -> Optional[list]:
+    """The `{{ }}` expressions of a template that prints nothing else (`{% set %}` and comments allowed), or None.
+
+    Parsed with Jinja itself, so nested braces, `{% set %}` and `{# #}` are read the way the runtime reads them."""
+    try:
+        body = Environment().parse(template).body
+    except (TemplateSyntaxError, RecursionError):
+        return None
+    expressions = []
+    for node in body:
+        if isinstance(node, jinja_nodes.Assign):
+            continue
+        if not isinstance(node, jinja_nodes.Output):
+            return None
+        for child in node.nodes:
+            if not isinstance(child, jinja_nodes.TemplateData):
+                expressions.append(child)
+            elif child.data.strip():
+                return None
+    return expressions
+
+
+def _expression_shape(expression, state: dict) -> str:
+    if isinstance(expression, jinja_nodes.Filter) and expression.name == 'tojson':
+        return 'json'
+    if isinstance(expression, jinja_nodes.Filter) and expression.name in _CONTAINER_FILTERS:
+        return 'python'
+    if isinstance(expression, (jinja_nodes.List, jinja_nodes.Dict)):
+        return 'python'
+    if isinstance(expression, jinja_nodes.Add) and isinstance(expression.right, jinja_nodes.List):
+        return 'python'
+    if isinstance(expression, jinja_nodes.Name) and _declared_type(state, expression.name) in ('list', 'dict'):
+        return 'python'
+    return 'unknown'
 
 
 def _template_shape(template: str, state: dict) -> Tuple[str, str]:
@@ -732,19 +770,15 @@ def _template_shape(template: str, state: dict) -> Tuple[str, str]:
     variable that may already hold JSON).
     """
     text = template.strip()
-    single = _SINGLE_EXPRESSION.match(text)
-    if single:
-        expr = single.group('expr').strip()
-        if _TOJSON.search(expr):
-            return 'json', expr
-        if expr[:1] in ('[', '{') or _FROM_JSON.search(expr):
-            return 'python', expr
-        if _IDENTIFIER.match(expr) and _declared_type(state, expr) in ('list', 'dict'):
-            return 'python', expr
-        return 'unknown', expr
+    expressions = _output_expressions(text)
+    if expressions is not None and len(expressions) == 1:
+        placeholders = _PLACEHOLDER.findall(text)
+        detail = placeholders[-1].strip() if placeholders else ''
+        return _expression_shape(expressions[0], state), detail
     if text[:1] == '[' or (text[:1] == '{' and text[1:2] not in ('{', '%', '#')):
-        quoted = [m.group('expr').strip() for m in _QUOTED_PLACEHOLDER.finditer(text)
-                  if not _TOJSON.search(m.group('expr'))]
+        # Every placeholder inside a real JSON string literal, `| tojson` included: tojson adds its own quotes.
+        quoted = [placeholder.group('expr').strip() for string in _JSON_STRING.finditer(text)
+                  for placeholder in _PLACEHOLDER.finditer(string.group())]
         return ('fragile', quoted[0]) if quoted else ('json', '')
     return 'text', ''
 
