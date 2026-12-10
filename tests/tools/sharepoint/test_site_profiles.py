@@ -1441,7 +1441,8 @@ class TestSubAreasFromTheColumn:
         assert read.sub_owner == {"x": ("Data Privacy", "X")}
 
     def test_spellings_that_differ_in_case_or_spaces_are_one_sub_area_with_the_first_sorted_spelling(self):
-        read = sub_read(["Security", "STRASSE AUDIT"], ["Security", "  Straße   Audit "], ["Security", "strasse audit"])
+        read = sub_read(["Security", "STRASSE AUDIT"], ["Security", "  Straße   Audit "],
+                        ["Security", "strasse audit"])
 
         assert read.sub_area_pairs == {("Security", "STRASSE AUDIT")}
         assert read.file_pairs["f1"] == frozenset({("Security", "STRASSE AUDIT")})
