@@ -32,6 +32,7 @@ from ..middleware.tool_exception_handler import (
 from ..middleware.base import Middleware, MiddlewareManager
 from ..middleware.builder import BuilderMiddleware, builder_action
 from ..models.agent_response import AgentResponse
+from ..tools.artifact_files import apply_artifact_files_markers
 from ..tools.discovered_toolkits import DiscoveredToolkitBuilder
 from ..tools.run_agent import DiscoveredApplicationBuilder
 from ..tools.tool_binding import build_tool_binding_plan
@@ -440,9 +441,12 @@ class Assistant:
         meta = data.get('meta', {})
         internal_tools_list = data.get('internal_tools', []) or meta.get('internal_tools', [])
 
-        # Filter out mode flags that aren't actual tools
-        mode_flags = {'lazy_tools_mode', 'code_mode'}
-        actual_internal_tools = [t for t in internal_tools_list if t not in mode_flags]
+        # Mode flags aren't actual tools. Artifact Files (elitea_issues#7590) is native and on by default; the platform's admin configuration
+        # reaches the run as markers in the list (not tools), see apply_artifact_files_markers
+        actual_internal_tools, artifact_files_max = apply_artifact_files_markers(
+            internal_tools_list, is_pipeline=self.app_type == APP_TYPE_PIPELINE,
+            mode_flags=frozenset({'lazy_tools_mode', 'code_mode'}),
+        )
 
         if actual_internal_tools:
             # Find bucket from artifact toolkit marked with is_attachment flag
@@ -464,6 +468,8 @@ class Assistant:
                 tool_config = {"type": "internal_tool", "name": internal_tool_name, "settings": {}}
                 if bucket_name:
                     tool_config["settings"]["bucket_name"] = bucket_name
+                if internal_tool_name == 'artifact_files' and artifact_files_max is not None:
+                    tool_config["settings"]["max_files"] = artifact_files_max
                 internal_tool_configs.append(tool_config)
 
             # Insert internal tools at the FRONT of version_tools

@@ -61,6 +61,7 @@ INTERNAL_TOOL_DISPLAY_NAMES: dict = {
     'planner':         'Planner',               # deprecated no-op; no chip event
     'pyodide':         'Python sandbox',        # SandboxToolkit — chip injected
     'ask_user':        'Ask User',              # AskUserTool — clarifying question
+    'artifact_files':    'Artifact Files',          # ArtifactFilesTool — clickable artifact tiles / open in Canvas
     'swarm':           'Swarm Mode',            # mode flag; no chip event
     'lazy_tools_mode': 'Smart Tools Selection', # mode flag; no chip event
     'code_mode': 'Code Mode',  # mode flag; no chip event
@@ -816,6 +817,14 @@ def get_tools(tools_list: list, elitea_client=None, llm=None, memory_store: Base
                     from ..tools.ask_user import AskUserTool
                     from ..middleware.sensitive_tool_guard import normalize_auto_approve
                     internal_tools = [AskUserTool(auto_skip=normalize_auto_approve(auto_approve_sensitive_actions) is True)]
+                elif tool['name'] == 'artifact_files':
+                    # Artifact files as clickable chat tiles / Canvas opening (elitea_issues#7590).
+                    # Reads through the platform client, so the user's own bucket permissions apply.
+                    from ..tools.artifact_files import ArtifactFilesTool
+                    max_files = (tool.get('settings') or {}).get('max_files')
+                    internal_tools = [ArtifactFilesTool(
+                        elitea_client=elitea_client, **({'max_files': max_files} if max_files else {}),
+                    )]
                 # Inject display metadata so FE chips show human-readable names
                 if internal_tools:
                     internal_display_name = INTERNAL_TOOL_DISPLAY_NAMES.get(

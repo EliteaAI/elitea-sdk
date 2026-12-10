@@ -1814,6 +1814,21 @@ class EliteAClient:
         except:
             return False
 
+    def list_buckets(self) -> list:
+        """Names of the buckets the current user can access in this project.
+
+        Access is enforced server side, so a bucket the user has no permission for is never returned.
+        Returns an empty list when the buckets cannot be listed.
+        """
+        try:
+            resp = self._process_requst(
+                self._request('get', f'{self.bucket_url}', params={'with_size': 'false'}, headers=self.headers, verify=False)
+            )
+            return [row['name'] for row in resp.get('rows', []) if row.get('name')]
+        except Exception as e:
+            logger.warning("Could not list buckets: %s", e)
+            return []
+
     def create_bucket(self, bucket_name, expiration_measure = "months", expiration_value = 1):
         post_data = {
             "name": bucket_name,

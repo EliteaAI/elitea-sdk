@@ -63,8 +63,9 @@ def read_code_mode_limits() -> Dict[str, int]:
     }
 
 
-# ask_user must reach the user via HITL; the sandbox tools would nest a sandbox in the sandbox.
-DIRECT_BIND_INTERNAL_TOOLS = {"ask_user", "pyodide", "data_analysis"}
+# ask_user must reach the user via HITL; the sandbox tools would nest a sandbox in the sandbox;
+# artifact_files returns a payload the chat UI renders as tiles, so the model must call it directly.
+DIRECT_BIND_INTERNAL_TOOLS = {"ask_user", "pyodide", "data_analysis", "artifact_files"}
 
 
 def is_direct_bind_tool(tool: BaseTool) -> bool:
