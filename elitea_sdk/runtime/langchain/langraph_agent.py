@@ -36,6 +36,7 @@ from ..utils.constants import TOOLKIT_NAME_META
 from ..tools.function import (
     FunctionTool, LAST_TOOL_OUTCOME_KEY, PIPELINE_BLOCKED_KEY, TOOL_OUTCOMES_KEY,
 )
+from ..tools.credential_consent import CONSENT_INTERRUPT_KEY, consent_answer
 from ..tools.hitl import (
     HITLNode,
     HITL_INTERRUPT_ID_KEY,
@@ -1636,6 +1637,9 @@ def create_graph(
                     independent_parallel_hitl=independent_parallel_hitl,
                     parallel_hitl_max_concurrency=parallel_hitl_max_concurrency,
                     elitea_client=kwargs.get('elitea_client', None),
+                    discovered_application_builder=kwargs.get('discovered_application_builder'),
+                    discovered_toolkit_builder=kwargs.get('discovered_toolkit_builder'),
+                    credential_consent_prompts=kwargs.get('credential_consent_prompts', True),
                 ))
             elif node_type in ['router', 'decision']:
                 if node_type == 'router':
@@ -2402,6 +2406,9 @@ class LangGraphAgentRunnable(CompiledStateGraph):
                             'action_label': hitl_interrupt.get('action_label', ''),
                             'user_feedback': hitl_resume_value.get('value', ''),
                         }
+                        consent = consent_answer(hitl_interrupt, hitl_resume_value)
+                        if consent is not None:
+                            resume_ctx[CONSENT_INTERRUPT_KEY] = decision[CONSENT_INTERRUPT_KEY] = consent
                         self.update_state(config, {'hitl_decisions': [decision]})
                         logger.info(
                             "[HITL] Persisted sensitive-tool decision to state: %s %s",

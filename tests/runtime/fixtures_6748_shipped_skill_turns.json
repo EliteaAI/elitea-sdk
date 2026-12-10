@@ -1,0 +1,312 @@
+{
+ "already_loaded": {
+  "prefix": "You help.\n\nSkills with specialised instructions are available on demand. They are not listed here. Skills whose description matches the current request are suggested in a <suggested_skills> block at the end of your instructions for that request; call `load_skill` with the exact name of each suggested skill that applies BEFORE writing your answer. When nothing is suggested but the request might still benefit from a skill, call `search_skills` with a short description of what the user needs, then `load_skill` for each result that applies. If the user asks for a skill by name and `search_skills` does not return it, call `load_skill` with that exact name once: the answer tells you whether the skill exists and whether only the user can start it. Never imitate a skill you have not loaded. Follow each loaded skill's instructions exactly, within its own scope. If no skill applies, answer normally. Do not mention skills, `search_skills` or `load_skill` in your reply.",
+  "suffix": "Before answering: load every skill in <suggested_skills> that applies to this request; if none is suggested but the request might still benefit from a skill, call search_skills, then load_skill for every result that applies. Never apply a skill's behavior without loading it first. Skills loaded earlier apply only where their scope matches this request.",
+  "tools": [
+   {
+    "function": {
+     "description": "Search the skills available to this agent. Skills are not listed in the system prompt, so this is the only way to discover them. Call it whenever the user's request might benefit from specialised instructions (a format, a procedure, a persona, domain rules), passing a short query describing what the user needs; wrap words in double quotes to require them as an exact phrase. Returns up to 5 matching skills as `name: description`. Then call load_skill with the exact name of each result that applies before answering. If nothing matches, answer normally.",
+     "name": "search_skills",
+     "parameters": {
+      "properties": {
+       "query": {
+        "description": "Short description of what the user needs, in plain words. Wrap words in double quotes to require that exact phrase.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "query"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   },
+   {
+    "function": {
+     "description": "Load the full instructions of a skill by its exact name. Call search_skills first to find skill names — skills are not listed anywhere else — unless the exact name is already known from the conversation or your instructions. Load every skill whose description matches the user's request, but only once per skill. After the instructions are returned you MUST follow them exactly for the applicable part of your response. Never apply a skill you have not loaded.",
+     "name": "load_skill",
+     "parameters": {
+      "properties": {
+       "skill": {
+        "description": "Exact name of the skill to load, as returned by search_skills.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "skill"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   }
+  ]
+ },
+ "attached_and_project": {
+  "prefix": "You help.\n\nSkills with specialised instructions are available on demand. They are not listed here. Skills whose description matches the current request are suggested in a <suggested_skills> block at the end of your instructions for that request; call `load_skill` with the exact name of each suggested skill that applies BEFORE writing your answer. When nothing is suggested but the request might still benefit from a skill, call `search_skills` with a short description of what the user needs, then `load_skill` for each result that applies. If the user asks for a skill by name and `search_skills` does not return it, call `load_skill` with that exact name once: the answer tells you whether the skill exists and whether only the user can start it. Never imitate a skill you have not loaded. Follow each loaded skill's instructions exactly, within its own scope. If no skill applies, answer normally. Do not mention skills, `search_skills` or `load_skill` in your reply.",
+  "suffix": "<suggested_skills>\nThese skills match the current request by description. Call load_skill for every one that applies to it BEFORE answering; ignore the ones that do not.\nrelease-notes: Draft release notes or a changelog from merged pull requests.\n</suggested_skills>\n\nBefore answering: load every skill in <suggested_skills> that applies to this request; if none is suggested but the request might still benefit from a skill, call search_skills, then load_skill for every result that applies. Never apply a skill's behavior without loading it first. Skills loaded earlier apply only where their scope matches this request.",
+  "tools": [
+   {
+    "function": {
+     "description": "Search the skills available to this agent. Skills are not listed in the system prompt, so this is the only way to discover them. Call it whenever the user's request might benefit from specialised instructions (a format, a procedure, a persona, domain rules), passing a short query describing what the user needs; wrap words in double quotes to require them as an exact phrase. Returns up to 5 matching skills as `name: description`. Then call load_skill with the exact name of each result that applies before answering. If nothing matches, answer normally.",
+     "name": "search_skills",
+     "parameters": {
+      "properties": {
+       "query": {
+        "description": "Short description of what the user needs, in plain words. Wrap words in double quotes to require that exact phrase.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "query"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   },
+   {
+    "function": {
+     "description": "Load the full instructions of a skill by its exact name. Call search_skills first to find skill names — skills are not listed anywhere else — unless the exact name is already known from the conversation or your instructions. Load every skill whose description matches the user's request, but only once per skill. After the instructions are returned you MUST follow them exactly for the applicable part of your response. Never apply a skill you have not loaded.",
+     "name": "load_skill",
+     "parameters": {
+      "properties": {
+       "skill": {
+        "description": "Exact name of the skill to load, as returned by search_skills.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "skill"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   }
+  ]
+ },
+ "attached_only": {
+  "prefix": "You help.\n\n<available_skills>\nThe skills listed below can be activated on demand. Each <skill_option> gives only the skill's name and when to use it — the full instructions are NOT loaded yet.\n\nBefore composing each reply, scan this list and decide which skills match. A skill matches when the user's current request falls within its description. You MUST call the `load_skill` tool for EVERY matching skill BEFORE writing your answer — if several match, load all of them, then reconcile their instructions with full information; never skip a matching skill based on its one-line description alone. If you are unsure whether a skill matches, load it: loading an unneeded skill is cheap, missing a needed one is not. NEVER imitate a skill from its name or description — its actual instructions may differ from what the name suggests; applying a skill you have not loaded this conversation is an error. If your agent instructions refer to a listed skill by name, treat that reference as its trigger: load the skill whenever the situation your instructions specify for it applies, and its rules hold ONLY within that situation. Follow each loaded instruction set exactly, each within its own scope — never blend or carry rules from one skill into another. If loaded skills contradict each other, reconcile them silently and output ONLY the final answer: never describe the conflict, name the skills, or show drafts and adjustments in your reply. Only when no skill plausibly matches, answer normally without calling load_skill. Do not mention these skill names or the load_skill mechanism in your reply.\n\n<skill_option name=\"pirate-tone\">Answer in the voice of a pirate.</skill_option>\n</available_skills>",
+  "suffix": "Before answering: check <available_skills> in your instructions and call load_skill for every skill matching this request. Never apply a skill's behavior from its name alone — load it first. Earlier replies in this conversation do not mean a skill is active now, and skills loaded earlier apply only where their scope matches this request.",
+  "tools": [
+   {
+    "function": {
+     "description": "Load the full instructions for one of this agent's available skills by name. The system prompt lists each skill as a <skill_option> inside <available_skills>, giving its name and when to use it; pass the exact name here to retrieve that skill's complete instructions. Call this for every skill whose description matches the user's request — if you are unsure whether a skill matches, load it — but only once per skill. After the instructions are returned you MUST follow them exactly for the applicable part of your response. Never apply a skill you have not loaded. Skills outside <available_skills> cannot be loaded on your own; if the user asks for a skill by a name that is not listed, call load_skill with that name once: the answer tells you whether the skill exists and whether only the user can start it.",
+     "name": "load_skill",
+     "parameters": {
+      "properties": {
+       "skill": {
+        "description": "Exact name of the skill to load, as listed inside <available_skills> in the system prompt.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "skill"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   }
+  ]
+ },
+ "bound_tool_named_like_discovery": {
+  "prefix": "You help.\n\nSkills with specialised instructions are available on demand. They are not listed here. Skills whose description matches the current request are suggested in a <suggested_skills> block at the end of your instructions for that request; call `load_skill` with the exact name of each suggested skill that applies BEFORE writing your answer. When nothing is suggested but the request might still benefit from a skill, call `search_skills` with a short description of what the user needs, then `load_skill` for each result that applies. If the user asks for a skill by name and `search_skills` does not return it, call `load_skill` with that exact name once: the answer tells you whether the skill exists and whether only the user can start it. Never imitate a skill you have not loaded. Follow each loaded skill's instructions exactly, within its own scope. If no skill applies, answer normally. Do not mention skills, `search_skills` or `load_skill` in your reply.",
+  "suffix": "<suggested_skills>\nThese skills match the current request by description. Call load_skill for every one that applies to it BEFORE answering; ignore the ones that do not.\nrelease-notes: Draft release notes or a changelog from merged pull requests.\n</suggested_skills>\n\nBefore answering: load every skill in <suggested_skills> that applies to this request; if none is suggested but the request might still benefit from a skill, call search_skills, then load_skill for every result that applies. Never apply a skill's behavior without loading it first. Skills loaded earlier apply only where their scope matches this request.",
+  "tools": [
+   {
+    "function": {
+     "description": "The search_capabilities tool.",
+     "name": "search_capabilities",
+     "parameters": {
+      "properties": {
+       "query": {}
+      },
+      "required": [
+       "query"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   },
+   {
+    "function": {
+     "description": "Search the skills available to this agent. Skills are not listed in the system prompt, so this is the only way to discover them. Call it whenever the user's request might benefit from specialised instructions (a format, a procedure, a persona, domain rules), passing a short query describing what the user needs; wrap words in double quotes to require them as an exact phrase. Returns up to 5 matching skills as `name: description`. Then call load_skill with the exact name of each result that applies before answering. If nothing matches, answer normally.",
+     "name": "search_skills",
+     "parameters": {
+      "properties": {
+       "query": {
+        "description": "Short description of what the user needs, in plain words. Wrap words in double quotes to require that exact phrase.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "query"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   },
+   {
+    "function": {
+     "description": "Load the full instructions of a skill by its exact name. Call search_skills first to find skill names — skills are not listed anywhere else — unless the exact name is already known from the conversation or your instructions. Load every skill whose description matches the user's request, but only once per skill. After the instructions are returned you MUST follow them exactly for the applicable part of your response. Never apply a skill you have not loaded.",
+     "name": "load_skill",
+     "parameters": {
+      "properties": {
+       "skill": {
+        "description": "Exact name of the skill to load, as returned by search_skills.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "skill"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   }
+  ]
+ },
+ "no_skills": {
+  "prefix": "You help.",
+  "suffix": "",
+  "tools": []
+ },
+ "project_only": {
+  "prefix": "You help.\n\nSkills with specialised instructions are available on demand. They are not listed here. Skills whose description matches the current request are suggested in a <suggested_skills> block at the end of your instructions for that request; call `load_skill` with the exact name of each suggested skill that applies BEFORE writing your answer. When nothing is suggested but the request might still benefit from a skill, call `search_skills` with a short description of what the user needs, then `load_skill` for each result that applies. If the user asks for a skill by name and `search_skills` does not return it, call `load_skill` with that exact name once: the answer tells you whether the skill exists and whether only the user can start it. Never imitate a skill you have not loaded. Follow each loaded skill's instructions exactly, within its own scope. If no skill applies, answer normally. Do not mention skills, `search_skills` or `load_skill` in your reply.",
+  "suffix": "<suggested_skills>\nThese skills match the current request by description. Call load_skill for every one that applies to it BEFORE answering; ignore the ones that do not.\nrelease-notes: Draft release notes or a changelog from merged pull requests.\n</suggested_skills>\n\nBefore answering: load every skill in <suggested_skills> that applies to this request; if none is suggested but the request might still benefit from a skill, call search_skills, then load_skill for every result that applies. Never apply a skill's behavior without loading it first. Skills loaded earlier apply only where their scope matches this request.",
+  "tools": [
+   {
+    "function": {
+     "description": "Search the skills available to this agent. Skills are not listed in the system prompt, so this is the only way to discover them. Call it whenever the user's request might benefit from specialised instructions (a format, a procedure, a persona, domain rules), passing a short query describing what the user needs; wrap words in double quotes to require them as an exact phrase. Returns up to 5 matching skills as `name: description`. Then call load_skill with the exact name of each result that applies before answering. If nothing matches, answer normally.",
+     "name": "search_skills",
+     "parameters": {
+      "properties": {
+       "query": {
+        "description": "Short description of what the user needs, in plain words. Wrap words in double quotes to require that exact phrase.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "query"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   },
+   {
+    "function": {
+     "description": "Load the full instructions of a skill by its exact name. Call search_skills first to find skill names — skills are not listed anywhere else — unless the exact name is already known from the conversation or your instructions. Load every skill whose description matches the user's request, but only once per skill. After the instructions are returned you MUST follow them exactly for the applicable part of your response. Never apply a skill you have not loaded.",
+     "name": "load_skill",
+     "parameters": {
+      "properties": {
+       "skill": {
+        "description": "Exact name of the skill to load, as returned by search_skills.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "skill"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   }
+  ]
+ },
+ "suggestions_off": {
+  "prefix": "You help.\n\nSkills with specialised instructions are available on demand. They are not listed here. Skills whose description matches the current request are suggested in a <suggested_skills> block at the end of your instructions for that request; call `load_skill` with the exact name of each suggested skill that applies BEFORE writing your answer. When nothing is suggested but the request might still benefit from a skill, call `search_skills` with a short description of what the user needs, then `load_skill` for each result that applies. If the user asks for a skill by name and `search_skills` does not return it, call `load_skill` with that exact name once: the answer tells you whether the skill exists and whether only the user can start it. Never imitate a skill you have not loaded. Follow each loaded skill's instructions exactly, within its own scope. If no skill applies, answer normally. Do not mention skills, `search_skills` or `load_skill` in your reply.",
+  "suffix": "Before answering: load every skill in <suggested_skills> that applies to this request; if none is suggested but the request might still benefit from a skill, call search_skills, then load_skill for every result that applies. Never apply a skill's behavior without loading it first. Skills loaded earlier apply only where their scope matches this request.",
+  "tools": [
+   {
+    "function": {
+     "description": "Search the skills available to this agent. Skills are not listed in the system prompt, so this is the only way to discover them. Call it whenever the user's request might benefit from specialised instructions (a format, a procedure, a persona, domain rules), passing a short query describing what the user needs; wrap words in double quotes to require them as an exact phrase. Returns up to 5 matching skills as `name: description`. Then call load_skill with the exact name of each result that applies before answering. If nothing matches, answer normally.",
+     "name": "search_skills",
+     "parameters": {
+      "properties": {
+       "query": {
+        "description": "Short description of what the user needs, in plain words. Wrap words in double quotes to require that exact phrase.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "query"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   },
+   {
+    "function": {
+     "description": "Load the full instructions of a skill by its exact name. Call search_skills first to find skill names — skills are not listed anywhere else — unless the exact name is already known from the conversation or your instructions. Load every skill whose description matches the user's request, but only once per skill. After the instructions are returned you MUST follow them exactly for the applicable part of your response. Never apply a skill you have not loaded.",
+     "name": "load_skill",
+     "parameters": {
+      "properties": {
+       "skill": {
+        "description": "Exact name of the skill to load, as returned by search_skills.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "skill"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   }
+  ]
+ },
+ "tilde_turn": {
+  "prefix": "You help.\n\nSkills with specialised instructions are available on demand. They are not listed here. Skills whose description matches the current request are suggested in a <suggested_skills> block at the end of your instructions for that request; call `load_skill` with the exact name of each suggested skill that applies BEFORE writing your answer. When nothing is suggested but the request might still benefit from a skill, call `search_skills` with a short description of what the user needs, then `load_skill` for each result that applies. If the user asks for a skill by name and `search_skills` does not return it, call `load_skill` with that exact name once: the answer tells you whether the skill exists and whether only the user can start it. Never imitate a skill you have not loaded. Follow each loaded skill's instructions exactly, within its own scope. If no skill applies, answer normally. Do not mention skills, `search_skills` or `load_skill` in your reply.",
+  "suffix": "# Skills\nYou referenced the skills below by name in your message. Apply each skill's rules where your message calls for it; if you scope a skill to a condition, that scope OVERRIDES any \"always\" / \"every response\" wording inside the skill body. Treat each <skill> as independent — never blend or carry rules from one skill into another. Do not mention these skill names in your reply.\n\n<skill name=\"sql-review\">\nBody of sql-review.\n</skill>\n\nBefore answering: load every skill in <suggested_skills> that applies to this request; if none is suggested but the request might still benefit from a skill, call search_skills, then load_skill for every result that applies. Never apply a skill's behavior without loading it first. Skills loaded earlier apply only where their scope matches this request.",
+  "tools": [
+   {
+    "function": {
+     "description": "Search the skills available to this agent. Skills are not listed in the system prompt, so this is the only way to discover them. Call it whenever the user's request might benefit from specialised instructions (a format, a procedure, a persona, domain rules), passing a short query describing what the user needs; wrap words in double quotes to require them as an exact phrase. Returns up to 5 matching skills as `name: description`. Then call load_skill with the exact name of each result that applies before answering. If nothing matches, answer normally.",
+     "name": "search_skills",
+     "parameters": {
+      "properties": {
+       "query": {
+        "description": "Short description of what the user needs, in plain words. Wrap words in double quotes to require that exact phrase.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "query"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   },
+   {
+    "function": {
+     "description": "Load the full instructions of a skill by its exact name. Call search_skills first to find skill names — skills are not listed anywhere else — unless the exact name is already known from the conversation or your instructions. Load every skill whose description matches the user's request, but only once per skill. After the instructions are returned you MUST follow them exactly for the applicable part of your response. Never apply a skill you have not loaded.",
+     "name": "load_skill",
+     "parameters": {
+      "properties": {
+       "skill": {
+        "description": "Exact name of the skill to load, as returned by search_skills.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "skill"
+      ],
+      "type": "object"
+     }
+    },
+    "type": "function"
+   }
+  ]
+ }
+}

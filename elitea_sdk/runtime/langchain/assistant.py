@@ -32,6 +32,8 @@ from ..middleware.tool_exception_handler import (
 from ..middleware.base import Middleware, MiddlewareManager
 from ..middleware.builder import BuilderMiddleware, builder_action
 from ..models.agent_response import AgentResponse
+from ..tools.discovered_toolkits import DiscoveredToolkitBuilder
+from ..tools.run_agent import DiscoveredApplicationBuilder
 from ..tools.tool_binding import build_tool_binding_plan
 from ..utils.toolkit_identity import is_local_mcp
 
@@ -508,6 +510,18 @@ class Assistant:
             ),
             auto_approve_sensitive_actions=auto_approve_sensitive_actions,
         )
+        # Approve-everything marks a run nobody watches, so it cannot ask for a personal credential (#6748)
+        self.credential_consent_prompts = auto_approve_sensitive_actions is not True
+        self.discovered_application_builder = DiscoveredApplicationBuilder(
+            client=elitea, llm=self.client, memory=self.memory, conversation_id=conversation_id,
+            mcp_tokens=mcp_tokens, ignored_mcp_servers=ignored_mcp_servers,
+            user_declined_mcp_servers=user_declined_mcp_servers or data.get("user_declined_mcp_servers"),
+        )
+        self.discovered_toolkit_builder = DiscoveredToolkitBuilder(
+            client=elitea, llm=self.client, memory_store=self.store, memory=self.memory,
+            conversation_id=conversation_id, mcp_tokens=mcp_tokens, ignored_mcp_servers=ignored_mcp_servers,
+            user_declined_mcp_servers=user_declined_mcp_servers or data.get("user_declined_mcp_servers"),
+        )
         if tools:
             # Deduplicate keeping the last occurrence, scoped per (name, toolkit_name) so that
             # two toolkits with same-named tools (e.g. GitHub's create_issue and
@@ -922,6 +936,9 @@ class Assistant:
             child_dispatcher=self.child_dispatcher,  # Parallel sub-agent dispatch seam (#4993 Track 2)
             independent_parallel_hitl=self.independent_parallel_hitl,
             parallel_hitl_max_concurrency=self.parallel_hitl_max_concurrency,
+            discovered_application_builder=self.discovered_application_builder,
+            discovered_toolkit_builder=self.discovered_toolkit_builder,
+            credential_consent_prompts=self.credential_consent_prompts,
         )
 
         return agent

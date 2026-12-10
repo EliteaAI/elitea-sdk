@@ -3,6 +3,7 @@ from uuid import uuid4
 
 from ..langchain.constants import ELITEA_RS, PRINTER_NODE_RS
 from ..models.agent_response import AgentResponse
+from ..utils.constants import DISCOVERY_CALL_META
 from ..utils.utils import clean_string
 from ..tool_outcome import RUN_FAILURE_NOTICE_KEY, run_failure_message
 from ..tool_result_bounds import bound_and_record, toolkit_type_of
@@ -234,6 +235,10 @@ class Application(BaseTool):
     metadata: dict = {}
     is_subgraph: Optional[bool] = False
     variable_defaults: dict = {}  # Default values for agent variables (from version_details)
+    # A discovered agent runs under the name run_agent and names repeat, so its child checkpoints key on its reference
+    thread_key: Optional[str] = None
+    # Resume replays the call the model made, so interrupts carry that call's own arguments
+    outer_call_args: Optional[dict] = None
 
     @model_validator(mode='before')
     @classmethod
@@ -404,6 +409,15 @@ class Application(BaseTool):
     def _display_name(self) -> str:
         return (self.metadata or {}).get('original_name') or self.name
 
+    @property
+    def child_key(self) -> str:
+        """What the child's checkpoints are keyed by under the parent's thread."""
+        return self.thread_key or self.name
+
+    def _interrupted_call_args(self, kwargs: dict) -> dict:
+        """The arguments resume replays: the model's own call when it differs from this tool's input."""
+        return self.outer_call_args or {'task': kwargs.get('task', '')}
+
     def _run(self, *args, config: RunnableConfig = None, **kwargs):
         # `config` is injected by BaseTool.run() because of the RunnableConfig type annotation
         # (via _get_runnable_config_param). It carries the parent's metadata (toolkit_name,
@@ -550,6 +564,8 @@ class Application(BaseTool):
         # child graph, where a later sequential Application hop could inherit it
         # and be mislabeled as another parallel sibling.
         _sibling_ordinal = nested_metadata.pop('sibling_ordinal', None)
+        for wrapper_only_key in DISCOVERY_CALL_META:
+            nested_metadata.pop(wrapper_only_key, None)
         _current_call_id = (
             _hitl_parallel_call_id
             or nested_metadata.get('parent_agent_call_id')
@@ -588,6 +604,8 @@ class Application(BaseTool):
             (self.args_runnable.get('version_details') or {}).get('project_skills') or []
         )
         child_configurable.pop('project_skill_summary', None)
+        child_configurable.pop('project_capabilities', None)
+        child_configurable.pop('capability_fetcher', None)
         child_configurable['invoked_skills'] = []
         if self.client and self.args_runnable:
             # Standalone child runs as a root graph with its own checkpointer.
@@ -607,10 +625,10 @@ class Application(BaseTool):
             # siblings' checkpoints. Sequential/single path is unchanged.
             if _hitl_parallel_call_id:
                 child_configurable['thread_id'] = (
-                    f"{parent_thread_id}:{self.name}:{_hitl_parallel_call_id}"
+                    f"{parent_thread_id}:{self.child_key}:{_hitl_parallel_call_id}"
                 )
             else:
-                child_configurable['thread_id'] = f"{parent_thread_id}:{self.name}"
+                child_configurable['thread_id'] = f"{parent_thread_id}:{self.child_key}"
         nested_config['configurable'] = child_configurable
         if nested_metadata:
             nested_config['metadata'] = nested_metadata
@@ -720,7 +738,7 @@ class Application(BaseTool):
                             }:
                                 continue
                             value.setdefault('_parent_tool_name', self.name)
-                            value.setdefault('_parent_tool_args', {'task': kwargs.get('task', '')})
+                            value.setdefault('_parent_tool_args', self._interrupted_call_args(kwargs))
                             if _current_call_id:
                                 value.setdefault('_parent_tool_call_id', _current_call_id)
                             if nested_metadata.get('parent_agent_path'):
@@ -838,7 +856,7 @@ class Application(BaseTool):
             # non-nested single-tool pause).
             child_hitl_for_parent.setdefault('_parent_tool_name', self.name)
             child_hitl_for_parent.setdefault(
-                '_parent_tool_args', {'task': kwargs.get('task', '')}
+                '_parent_tool_args', self._interrupted_call_args(kwargs)
             )
             if _current_call_id:
                 child_hitl_for_parent.setdefault('_parent_tool_call_id', _current_call_id)
