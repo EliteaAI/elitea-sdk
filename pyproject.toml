@@ -89,6 +89,10 @@ runtime = [
     "chromadb>=1.0.20,<2.0.0",
     "pgvector==0.2.5",
     "unstructured[local-inference]==0.24.1",
+    # weasel 1.1+ (via spacy) and huggingface-hub 2.x need httpx2 -> h11>=0.16, which
+    # httpcore==1.0.7 (h11<0.15) forbids; pip then backtracks to greenlet 0.2 and fails.
+    "weasel<1.1",
+    "huggingface-hub<2",
     "nh3==0.3.7",
     "unstructured_pytesseract==0.3.15",
     "unstructured_inference==1.6.12",
