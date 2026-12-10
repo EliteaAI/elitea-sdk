@@ -121,6 +121,11 @@ def _find_pipeline_toolkit_name(
 _APP_LOAD_STACK: contextvars.ContextVar[frozenset] = contextvars.ContextVar(
     '_app_load_stack', default=frozenset(),
 )
+# True while an agent is being built as another agent's tool (Application._build_child). The child is rebuilt as a
+# standalone root graph (is_subgraph=False), so this is the only signal that it is not a top-level conversation.
+_NESTED_AGENT_BUILD: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    '_nested_agent_build', default=False,
+)
 # Anti-runaway backstop only — NOT the business nesting limit. Keep aligned with
 # MAX_SUB_AGENT_DEPTH in pylon_main elitea_core/utils/publish_utils.py.
 _MAX_APP_NESTING_BACKSTOP = 25

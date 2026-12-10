@@ -90,3 +90,41 @@ def test_a_run_without_a_client_does_not_get_the_tool():
 
 def test_the_tool_can_still_be_asked_for_explicitly_by_a_top_level_run():
     assert _apply(['artifact_files']) == (['artifact_files'], None)
+
+
+class _ChildClient:
+    """Stands in for the platform client: records whether the child was built as a nested agent"""
+    def __init__(self):
+        self.nested_during_build = None
+
+    def application(self, **kwargs):
+        from elitea_sdk.runtime.toolkits.tools import _NESTED_AGENT_BUILD
+        self.nested_during_build = _NESTED_AGENT_BUILD.get()
+        return 'child'
+
+
+def test_an_agent_built_as_another_agents_tool_is_marked_nested_and_the_mark_is_cleared():
+    from elitea_sdk.runtime.toolkits.tools import _NESTED_AGENT_BUILD
+    from elitea_sdk.runtime.tools.application import Application
+
+    client = _ChildClient()
+    tool = Application(name='child', description='d', client=client, args_runnable={'application_id': 1})
+    assert _NESTED_AGENT_BUILD.get() is False
+    assert tool._build_child({'application_id': 1}, {}) == 'child'
+    assert client.nested_during_build is True
+    assert _NESTED_AGENT_BUILD.get() is False  # a top-level run after it is not nested
+
+
+def test_the_mark_is_cleared_when_the_child_build_fails():
+    from elitea_sdk.runtime.toolkits.tools import _NESTED_AGENT_BUILD
+    from elitea_sdk.runtime.tools.application import Application
+    from langchain_core.tools import ToolException
+
+    class Failing(_ChildClient):
+        def application(self, **kwargs):
+            raise RuntimeError('boom')
+
+    tool = Application(name='child', description='d', client=Failing(), args_runnable={'application_id': 1})
+    with pytest.raises(ToolException):
+        tool._build_child({'application_id': 1}, {})
+    assert _NESTED_AGENT_BUILD.get() is False

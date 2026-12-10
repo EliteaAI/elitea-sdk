@@ -431,7 +431,7 @@ class Assistant:
             self.store = None
 
         # Lazy import to avoid circular dependency
-        from ..toolkits.tools import get_tools
+        from ..toolkits.tools import _NESTED_AGENT_BUILD, get_tools
         from ..utils.mcp_oauth import McpContext
         version_tools = data['tools']
 
@@ -445,7 +445,7 @@ class Assistant:
         # reaches the run as markers in the list (not tools), see apply_artifact_files_markers
         actual_internal_tools, artifact_files_max = apply_artifact_files_markers(
             internal_tools_list, is_pipeline=self.app_type == APP_TYPE_PIPELINE,
-            is_nested=self.is_subgraph, has_client=elitea is not None,
+            is_nested=self.is_subgraph or _NESTED_AGENT_BUILD.get(), has_client=elitea is not None,
             mode_flags=frozenset({'lazy_tools_mode', 'code_mode'}),
         )
 

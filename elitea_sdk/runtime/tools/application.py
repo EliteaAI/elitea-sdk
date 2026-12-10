@@ -386,9 +386,10 @@ class Application(BaseTool):
         from langgraph.errors import GraphBubbleUp
         from ..credential_slots import GovernedCredentialError
         from ..exceptions import InputGuardrailBlocked, budget_exceeded_from
-        from ..toolkits.tools import _APP_LOAD_STACK
+        from ..toolkits.tools import _APP_LOAD_STACK, _NESTED_AGENT_BUILD
         from ..utils.mcp_oauth import McpAuthorizationRequired
         stack_token = _APP_LOAD_STACK.set(self.load_path)
+        nested_token = _NESTED_AGENT_BUILD.set(True)
         try:
             return self.client.application(**runnable_args, application_variables=application_variables)
         except GovernedCredentialError as refused:
@@ -404,6 +405,7 @@ class Application(BaseTool):
             logger.error("Sub-agent '%s' could not be loaded: %s", self._display_name(), exc)
             raise ToolException(f"Sub-agent '{self._display_name()}' could not be loaded: {exc}") from exc
         finally:
+            _NESTED_AGENT_BUILD.reset(nested_token)
             _APP_LOAD_STACK.reset(stack_token)
 
     def _display_name(self) -> str:
