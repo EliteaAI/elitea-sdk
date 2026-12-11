@@ -102,7 +102,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Update Pyodide sandbox from repo
         run: cp infra/data/sandbox/main.ts /app/data/sandbox/main.ts
@@ -126,7 +126,7 @@ jobs:
           sandbox-subdir: '.elitea/tests/test_pipelines'
 
       - name: Setup gh CLI
-        uses: dev-hanz-ops/install-gh-cli-action@v0.1.0
+        uses: dev-hanz-ops/install-gh-cli-action@v0.3.0
 
       - name: Ensure jq and yq are available
         run: |
@@ -258,7 +258,7 @@ jobs:
 
       - name: Download PR change context
         if: ${{ always() && steps.wait_tests.outputs.tests_failed == 'true' }}
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: pr-change-context
           path: .elitea/tests/test_pipelines/
@@ -1063,7 +1063,7 @@ jobs:
 
       - name: Upload test results as artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-results-${{ inputs.test_cases_dir }}
           path: .elitea/tests/test_pipelines/test_results/suites/${{ inputs.test_cases_dir }}/

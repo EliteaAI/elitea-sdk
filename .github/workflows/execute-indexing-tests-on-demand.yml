@@ -86,7 +86,7 @@ jobs:
       has-tests: ${{ steps.set-matrix.outputs.has-tests }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           sparse-checkout: |
             tests/runtime/langchain/document_loaders/
@@ -278,7 +278,7 @@ jobs:
     
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Verify environment secrets
         env:
@@ -407,14 +407,14 @@ jobs:
           echo "::endgroup::"
 
       - name: PUBLISH TEST REPORT
-        uses: mikepenz/action-junit-report@v4
+        uses: mikepenz/action-junit-report@v6
         if: always()
         with:
           report_paths: 'tests/reports/test-results.xml'
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-results-${{ matrix.data.loader }}
           path: |
@@ -468,7 +468,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Make source available
         run: echo "PYTHONPATH=$GITHUB_WORKSPACE:${PYTHONPATH}" >> $GITHUB_ENV
@@ -521,14 +521,14 @@ jobs:
           echo "::endgroup::"
 
       - name: PUBLISH TEST REPORT
-        uses: mikepenz/action-junit-report@v4
+        uses: mikepenz/action-junit-report@v6
         if: always()
         with:
           report_paths: 'tests/reports/test-results.xml'
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-results-indexer-db
           path: ./tests/reports/
@@ -580,7 +580,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Make source available
         run: echo "PYTHONPATH=$GITHUB_WORKSPACE:${PYTHONPATH}" >> $GITHUB_ENV
@@ -644,14 +644,14 @@ jobs:
           echo "::endgroup::"
 
       - name: PUBLISH TEST REPORT
-        uses: mikepenz/action-junit-report@v4
+        uses: mikepenz/action-junit-report@v6
         if: always()
         with:
           report_paths: 'tests/reports/test-results.xml'
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-results-indexer-rag
           path: ./tests/reports/
