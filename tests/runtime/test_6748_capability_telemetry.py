@@ -191,3 +191,14 @@ def test_a_search_reports_how_many_entries_it_returned_and_when_it_found_nothing
     assert call_outcome('search_capabilities', found, failed=False) == {'outcome': 'ok', 'results': 1}
     assert call_outcome('search_capabilities', missed, failed=False) == {'outcome': 'no_result', 'results': 0}
     assert call_outcome('search_capabilities', search.invoke({}), failed=False) == {'outcome': 'no_query', 'results': 0}
+
+
+def test_a_toolkit_loaded_before_it_was_searched_says_it_was_searched_once_it_was():
+    search = {'id': 'search-1', 'name': 'search_capabilities', 'args': {'query': 'Jira access'}}
+    first = _invoke('toolkit:136', 'get_issue', {'issue_number': 1})
+    second = {**_invoke('toolkit:136', 'get_issue', {'issue_number': 2}), 'id': 'invoke-2'}
+    _events, starts = _turn(_step(_load('toolkit:136')), _step(first), _step(search), _step(second),
+                            settings=SUGGESTION_MODE)
+
+    assert [start['metadata'].get('discovered_via') for start in starts if start['name'] == 'get_issue'] == [
+        None, 'searched']
