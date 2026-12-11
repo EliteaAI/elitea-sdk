@@ -2811,3 +2811,16 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 "ref": self.onenote_read_attachment,
             },
         ]
+
+
+class SharepointIndexReader(SharepointApiWrapper):
+    """The wrapper of the index read tools when no sign-in is available.
+
+    It builds no SharePoint client, so a tool that reads the source has nothing to call. The toolkit factory picks it
+    only for a selection of index read tools; no setting can turn it on.
+    """
+
+    @model_validator(mode='after')
+    def build_backend(self):
+        # The same name as the parent validator, so the parent one is replaced and builds no client.
+        return self

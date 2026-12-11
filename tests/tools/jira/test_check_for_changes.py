@@ -328,6 +328,33 @@ class TestCheckReport:
         assert report["counts"]["unchanged"] == 3
 
 
+class TestRerunWithNewSettings:
+    """A re-run with other settings makes the check list the source with those settings."""
+
+    def test_a_rerun_without_jql_is_checked_against_all_issues(self, world):
+        toolkit, jira, _ = world
+        index(toolkit, jql="project = AAA")
+        jira.put(104, "BBB-4")
+        index(toolkit)
+
+        report = checked(toolkit)
+
+        assert report["status"] == check.STATUS_UP_TO_DATE
+        assert report["counts"]["unchanged"] == 4
+        assert "saved scope differs" not in report["reason"]
+
+    def test_a_new_issue_after_a_rerun_with_new_settings_is_added(self, world):
+        toolkit, jira, _ = world
+        index(toolkit, jql="project = AAA")
+        index(toolkit)
+        jira.put(105, "BBB-5")
+
+        report = checked(toolkit)
+
+        assert report["status"] == check.STATUS_ADD_ONLY
+        assert report["items"] == {"added": ["BBB-5"], "changed": [], "removed": []}
+
+
 class TestListingTrust:
 
     def test_a_capped_listing_is_incomplete(self, world):

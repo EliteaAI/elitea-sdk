@@ -166,6 +166,16 @@ def test_no_legacy_names_or_line_citations():
         assert not re.search(r'langraph_agent\.py:\d', entry.body), key
 
 
+def test_code_client_page_names_every_sandbox_client_method():
+    """pattern:code_client lists what elitea_client offers in a code node; a new or renamed method must show up."""
+    from elitea_sdk.runtime.tools.sandbox_client_bridge import ARTIFACT_METHODS, CLIENT_METHODS
+    body = ENTRIES['pattern:code_client'].body
+    # \b: 'artifact(' must not match inside 'create_artifact(', nor 'get(' inside another '...get('
+    missing = [m for m in (*CLIENT_METHODS, *ARTIFACT_METHODS, 'artifact') if not re.search(rf'\b{m}\(', body)]
+    assert not missing, f'pattern:code_client does not name {missing}'
+    assert 'pattern:code_client' in ENTRIES['node:code'].body
+
+
 def test_prose_does_not_restate_required_fields():
     """Required fields come from the registry; a hand-written 'Required:' line would drift."""
     for key, entry in ENTRIES.items():

@@ -19,6 +19,8 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
+from jinja2 import Environment, nodes as jinja_nodes
+from jinja2.exceptions import TemplateSyntaxError
 
 from .registry import END, inline_construct, node_spec, node_types, required_paths
 
@@ -42,6 +44,9 @@ _NODE_LEVEL_FIELDS = frozenset({
 })
 _FSTRING_PLACEHOLDER = re.compile(r'(?<!\{)\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}(?!\})')
 _STATE_READ = re.compile(r"\b(?:elitea_state|alita_state)\s*(?:\.get\s*\(|\[)\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]")
+# A state_modifier template that is one `{{ ... }}` expression, and a `{{ ... }}` written inside JSON quotes.
+_JSON_STRING = re.compile(r'"(?:[^"\\\n]|\\.)*"')
+_PLACEHOLDER = re.compile(r'\{\{(?P<expr>.*?)\}\}', re.S)
 
 
 class ValidationContext:
@@ -214,6 +219,7 @@ def _run_rules(doc: dict, context: ValidationContext, findings: _Findings) -> No
     _r6_structured_llm_output(nodes, ids, findings)
     _r7_code_result_captured(nodes, ids, findings)
     _r12_state_modifier_single_output(nodes, ids, findings)
+    _r38_state_modifier_json_output(state, nodes, ids, findings)
     _r29_messages_discipline(nodes, ids, findings)
 
 
@@ -701,6 +707,130 @@ def _r12_state_modifier_single_output(nodes, ids, findings):
             findings.error('R12', f'state_modifier `{nid}` lists {len(output)} outputs; only `{output[0]}` is '
                                   'written and the rest stay empty.',
                            'Keep one output; use a code node to set several variables.', node_id=nid, field='output')
+
+
+def _declared_type(state: dict, name: str) -> Optional[str]:
+    if name == 'messages':
+        return 'list'
+    entry = state.get(name)
+    kind = entry.get('type') if isinstance(entry, dict) else None
+    return kind.strip().lower() if isinstance(kind, str) else None
+
+
+# Filters that return a list or dict, so printing them without `| tojson` gives Python form.
+_CONTAINER_FILTERS = frozenset({'from_json', 'list', 'map', 'select', 'reject', 'selectattr', 'rejectattr', 'sort',
+                                'unique', 'items', 'dictsort', 'batch', 'slice', 'split_by_words', 'split_by_regex'})
+_MESSAGES_FIX = ('Render the message list as one expression ending in `| tojson`: '
+                 '`{{ [{"role": "assistant", "content": text}] | tojson }}`, or write the text to a str variable '
+                 'and show it with a final llm or code node (pattern:final_answer).')
+
+
+def _output_expressions(template: str) -> Optional[list]:
+    """The `{{ }}` expressions of a template that prints nothing else (`{% set %}` and comments allowed), or None.
+
+    Parsed with Jinja itself, so nested braces, `{% set %}` and `{# #}` are read the way the runtime reads them."""
+    try:
+        body = Environment().parse(template).body
+    except (TemplateSyntaxError, RecursionError):
+        return None
+    expressions = []
+    for node in body:
+        if isinstance(node, jinja_nodes.Assign):
+            continue
+        if not isinstance(node, jinja_nodes.Output):
+            return None
+        for child in node.nodes:
+            if not isinstance(child, jinja_nodes.TemplateData):
+                expressions.append(child)
+            elif child.data.strip():
+                return None
+    return expressions
+
+
+def _prints_literal_text(template: str) -> bool:
+    try:
+        body = Environment().parse(template)
+    except (TemplateSyntaxError, RecursionError):
+        return True
+    return any(data.data.strip() for data in body.find_all(jinja_nodes.TemplateData))
+
+
+def _expression_shape(expression, state: dict) -> str:
+    if isinstance(expression, jinja_nodes.Filter) and expression.name == 'tojson':
+        return 'json'
+    if isinstance(expression, jinja_nodes.Filter) and expression.name in _CONTAINER_FILTERS:
+        return 'python'
+    if isinstance(expression, (jinja_nodes.List, jinja_nodes.Dict)):
+        return 'python'
+    if isinstance(expression, jinja_nodes.Add) and isinstance(expression.right, jinja_nodes.List):
+        return 'python'
+    if isinstance(expression, jinja_nodes.Name) and _declared_type(state, expression.name) in ('list', 'dict'):
+        return 'python'
+    return 'unknown'
+
+
+def _template_shape(template: str, state: dict) -> Tuple[str, str]:
+    """How a state_modifier template renders, for an output parsed with json.loads.
+
+    ``(shape, detail)``; shape is one of ``json`` (renders JSON), ``python`` (a list or dict printed without
+    ``| tojson``: Python form, single quotes), ``fragile`` (hand-written JSON around a quoted ``{{ }}``),
+    ``text`` (plain text) or ``unknown`` (one expression whose value the validator can't see, such as a str
+    variable that may already hold JSON).
+    """
+    text = template.strip()
+    expressions = _output_expressions(text)
+    if expressions is not None and len(expressions) == 1:
+        # the parser proved there is one expression: it is everything between the first `{{` and the last `}}`
+        detail = text.split('{{', 1)[-1].rsplit('}}', 1)[0].strip(' \t\r\n-')
+        return _expression_shape(expressions[0], state), detail
+    if text[:1] == '[' or (text[:1] == '{' and text[1:2] not in ('{', '%', '#')):
+        # Every placeholder inside a real JSON string literal, `| tojson` included: tojson adds its own quotes.
+        quoted = [placeholder.group('expr').strip() for string in _JSON_STRING.finditer(text)
+                  for placeholder in _PLACEHOLDER.finditer(string.group())]
+        return ('fragile', quoted[0]) if quoted else ('json', '')
+    # Only a template that prints literal text is `text`; `{% if %}` branches that each print `{{ }}` are unknown.
+    return ('text', '') if _prints_literal_text(text) else ('unknown', '')
+
+
+def _r38_state_modifier_json_output(state, nodes, ids, findings):
+    """A list or dict output (``messages`` included) is parsed with json.loads; when that fails the node keeps
+    the rendered text as a plain string and reports nothing (StateModifierNode.invoke). Jinja prints a list or
+    dict in Python form (single quotes), so without ``| tojson`` the value is lost. In ``messages`` the string
+    is added as a user message, and a run that ends on it returns "No response was returned"."""
+    for nid, node in zip(ids, nodes):
+        outputs = _as_list(node.get('output'))
+        template = node.get('template')
+        if node.get('type') != 'state_modifier' or not outputs or not isinstance(template, str):
+            continue
+        target = outputs[0]
+        kind = _declared_type(state, target)
+        if kind not in ('list', 'dict'):
+            continue
+        shape, detail = _template_shape(template, state)
+        to_messages = target == 'messages'
+        lost = (' is added as a user message, so the run ends with no answer' if to_messages and
+                _is_end(node.get('transition')) else ' is added as a user message, not as an answer'
+                if to_messages else f' is kept as a plain string, not a {kind}')
+        fix = _MESSAGES_FIX if to_messages else f'End the expression with `| tojson`, e.g. `{{{{ {detail or "value"} | tojson }}}}`.'
+        if shape == 'python':
+            findings.error('R38', f'state_modifier `{nid}` prints `{detail}` without `| tojson`. Jinja writes a list '
+                                  f'or dict in Python form (single quotes, whatever quotes the template uses), '
+                                  f'which is not JSON, so the result{lost}.',
+                           fix, node_id=nid, field='template')
+        elif shape == 'fragile':
+            findings.warning('R38', f'state_modifier `{nid}` writes JSON by hand with `{{{{ {detail} }}}}` inside '
+                                    f'quotes. A value with a quote or a line break (a webhook body, a model answer) '
+                                    f'breaks the JSON, and then the result{lost}.',
+                             'Build the value as one expression ending in `| tojson`, which escapes quotes and line '
+                             'breaks, e.g. `{{ [{"role": "assistant", "content": ' + detail + '}] | tojson }}`.'
+                             if to_messages else 'Build the value as one expression ending in `| tojson`, which '
+                                                 'escapes quotes and line breaks.',
+                             node_id=nid, field='template')
+        elif shape == 'text' or (shape == 'unknown' and to_messages):
+            severity = findings.error if to_messages and _is_end(node.get('transition')) and shape == 'text' \
+                else findings.warning
+            severity('R38', f'state_modifier `{nid}` renders text into `{target}`; unless the text is JSON, '
+                            f'the result{lost}.', fix, node_id=nid, field='template')
 
 
 def _r29_messages_discipline(nodes, ids, findings):

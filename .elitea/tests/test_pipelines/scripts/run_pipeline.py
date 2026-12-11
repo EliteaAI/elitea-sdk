@@ -1257,7 +1257,7 @@ def main():
         parser.error("Either pipeline_id or --name is required")
 
     # Load configuration
-    base_url = args.base_url or load_base_url_from_env() or "http://192.168.68.115"
+    base_url = args.base_url or load_base_url_from_env() or "http://localhost"
     project_id = args.project_id or load_project_id_from_env() or 2
     headers = get_auth_headers()
 
