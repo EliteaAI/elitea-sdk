@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       environment:
-        description: "Target environment (uses secrets: DEPLOYMENT_URL_<ENV>, ELITEA_API_KEY_<ENV>, PROJECT_ID_<ENV>)"
+        description: "Target environment (uses the GitHub Environment of the same name: DEPLOYMENT_URL, ELITEA_API_KEY, PROJECT_ID)"
         required: true
         type: choice
         default: dev
@@ -15,12 +15,12 @@ on:
           - prod
           - custom
       custom_environment:
-        description: "Custom environment name (only when environment=custom). Requires matching secrets."
+        description: "Custom environment name (only when environment=custom). Requires a GitHub Environment with this name."
         required: false
         type: string
         default: ""
       project_id:
-        description: "Project ID override (leave empty to use secret PROJECT_ID_<ENV>)"
+        description: "Project ID override (leave empty to use PROJECT_ID from the selected GitHub Environment)"
         required: false
         type: string
         default: ""
@@ -67,6 +67,7 @@ on:
 jobs:
   cleanup:
     runs-on: ubuntu-latest
+    environment: ${{ inputs.environment == 'custom' && inputs.custom_environment || inputs.environment }}
     permissions:
       contents: read
 
@@ -100,10 +101,8 @@ jobs:
             ENV_NAME="${{ inputs.environment }}"
           fi
 
-          ENV_UPPER=$(echo "$ENV_NAME" | tr '[:lower:]' '[:upper:]')
-          echo "name=$ENV_NAME"   >> "$GITHUB_OUTPUT"
-          echo "upper=$ENV_UPPER" >> "$GITHUB_OUTPUT"
-          echo "Resolved environment: $ENV_NAME (secrets suffix: $ENV_UPPER)"
+          echo "name=$ENV_NAME" >> "$GITHUB_OUTPUT"
+          echo "Resolved environment: $ENV_NAME"
 
       - name: Build cleanup flags
         id: flags
@@ -141,14 +140,14 @@ jobs:
 
       - name: Run CI cleanup
         env:
-          API_KEY: ${{ secrets[format('ELITEA_API_KEY_{0}', steps.env.outputs.upper)] }}
-          SECRET_BASE_URL: ${{ secrets[format('DEPLOYMENT_URL_{0}', steps.env.outputs.upper)] }}
-          SECRET_PROJECT_ID: ${{ secrets[format('PROJECT_ID_{0}', steps.env.outputs.upper)] }}
+          API_KEY: ${{ secrets.ELITEA_API_KEY }}
+          SECRET_BASE_URL: ${{ secrets.DEPLOYMENT_URL }}
+          SECRET_PROJECT_ID: ${{ secrets.PROJECT_ID }}
         run: |
           # Resolve base URL from secret
           BASE_URL="${SECRET_BASE_URL}"
-          if [ -z "$BASE_URL" ]; then
-            echo "::error::No DEPLOYMENT_URL_${{ steps.env.outputs.upper }} secret found"
+          if [ -z "$BASE_URL" ] || [ -z "$API_KEY" ]; then
+            echo "::error::GitHub Environment '${{ steps.env.outputs.name }}' is missing or has no DEPLOYMENT_URL / ELITEA_API_KEY"
             exit 1
           fi
 
@@ -161,7 +160,7 @@ jobs:
             PROJECT_ID="$SECRET_PROJECT_ID"
             echo "Using project ID from secret"
           else
-            echo "::error::No project ID provided and no PROJECT_ID_${{ steps.env.outputs.upper }} secret found"
+            echo "::error::No project ID provided and no PROJECT_ID secret in the Environment"
             exit 1
           fi
 

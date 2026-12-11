@@ -16,7 +16,7 @@ on:
           - prod
           - custom
       custom_environment:
-        description: 'Custom environment name (used only when environment=custom). Requires secrets: DEPLOYMENT_URL_<NAME>, ELITEA_API_KEY_<NAME>, PROJECT_ID_<NAME>'
+        description: 'Custom environment name (used only when environment=custom). Requires a GitHub Environment with this name (secrets: DEPLOYMENT_URL, ELITEA_API_KEY, PROJECT_ID)'
         required: false
         type: string
         default: ''
@@ -252,6 +252,7 @@ jobs:
     # Skip this job for indexer tests - they run in dedicated jobs with Docker-in-Docker
     if: needs.configure-matrix.outputs.has-tests == 'true' && inputs.test_suites != 'indexer_db' && inputs.test_suites != 'indexer_rag'
     runs-on: ubuntu-latest
+    environment: ${{ inputs.environment == 'local' && 'stage' || (inputs.environment == 'custom' && inputs.custom_environment || inputs.environment) }}
     permissions:
       contents: read
       packages: read
@@ -279,29 +280,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve environment secrets
+      - name: Verify environment secrets
+        env:
+          DEPLOYMENT_URL: ${{ secrets.DEPLOYMENT_URL }}
+          ELITEA_API_KEY: ${{ secrets.ELITEA_API_KEY }}
         run: |
-          # Resolve custom environment if selected
-          if [ "${{ inputs.environment }}" = "custom" ]; then
-            ENV_NAME="${{ inputs.custom_environment }}"
-          else
-            ENV_NAME="${{ inputs.environment }}"
+          if [ -z "$DEPLOYMENT_URL" ] || [ -z "$ELITEA_API_KEY" ]; then
+            echo "::error::GitHub Environment '${{ inputs.environment == 'local' && 'stage' || (inputs.environment == 'custom' && inputs.custom_environment || inputs.environment) }}' is missing or has no DEPLOYMENT_URL / ELITEA_API_KEY"
+            exit 1
           fi
-
-          # Map local to STAGE, otherwise uppercase the environment name
-          if [ "$ENV_NAME" = "local" ]; then
-            ENV_UPPER="STAGE"
-          else
-            ENV_UPPER=$(echo "$ENV_NAME" | tr '[:lower:]' '[:upper:]')
-          fi
-          echo "ENV_UPPER=${ENV_UPPER}" >> $GITHUB_ENV
 
       - name: Setup test environment
         uses: ./.github/actions/setup-test-environment
         with:
-          deployment-url: ${{ secrets[format('DEPLOYMENT_URL_{0}', env.ENV_UPPER)] }}
-          api-token: ${{ secrets[format('ELITEA_API_KEY_{0}', env.ENV_UPPER)] }}
-          project-id: ${{ secrets[format('PROJECT_ID_{0}', env.ENV_UPPER)] }}
+          deployment-url: ${{ secrets.DEPLOYMENT_URL }}
+          api-token: ${{ secrets.ELITEA_API_KEY }}
+          project-id: ${{ secrets.PROJECT_ID }}
 
       - name: Set ReportPortal launch name
         shell: bash
