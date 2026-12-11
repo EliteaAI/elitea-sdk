@@ -61,6 +61,7 @@ from .skill_tools import (
     append_skill_file_tools,
     build_request_query,
     build_skill_ranker,
+    extract_request_text,
     parse_skill_query,
 )
 
@@ -100,6 +101,7 @@ class Capability:
     variables: tuple = ()
     personal_credential: bool = False
     consent: Optional[CredentialConsent] = None
+    skill_id: Optional[int] = None
 
     @classmethod
     def from_payload(cls, entry: dict) -> "Capability":
@@ -113,12 +115,20 @@ class Capability:
         )
 
     @classmethod
-    def from_skill(cls, skill: dict) -> "Capability":
-        return cls(kind=SKILL_KIND, name=_single_line(skill.get('name')), description=_single_line(skill.get('description')))
+    def from_skill(cls, skill: dict, rankable: bool = False) -> "Capability":
+        """A skill; only a skill of the chat's project is scored by the platform, which keys it by its id."""
+        return cls(kind=SKILL_KIND, name=_single_line(skill.get('name')),
+                   description=_single_line(skill.get('description')),
+                   skill_id=skill.get('skill_id') if rankable else None)
 
     @property
     def sort_key(self) -> tuple:
         return self.kind, self.name.casefold(), self.ref or ''
+
+    @property
+    def ranking_ref(self) -> Optional[str]:
+        """What the platform's similarity scores name this entry by; a skill has no reference of its own."""
+        return self.ref or (f'{SKILL_KIND}:{self.skill_id}' if self.skill_id is not None else None)
 
     def composed_text(self) -> str:
         """What the ranker reads besides the name: kind, description, toolkit type and tool names."""
@@ -150,6 +160,27 @@ def render_capability_line(capability: Capability, description_chars: int, tool_
     )
 
 
+def is_named_by(capability: Capability, query: str) -> bool:
+    return capability.name.casefold() == query.strip().strip('"').strip().casefold()
+
+
+def combine_rankings(query: str, keyword: list, similar: list, similarities: dict, keyword_share: float) -> list:
+    """Keyword matches and entries similar to the query in one order: an entry the query names, the best keyword
+    match, the similar entries best first, then keyword matches that have no similarity score. An entry is never
+    left out for lacking a score, and a keyword match with a score below the floor is left to the similar ones."""
+    named = [capability for _score, capability in keyword if is_named_by(capability, query)]
+    best = [capability for _score, capability in keyword[:1]]
+    unscored = [
+        capability for score, capability in keyword
+        if capability.ranking_ref not in similarities and score >= keyword[0][0] * keyword_share
+    ]
+    # By identity: an entry that carries a consent holds dicts and has no hash
+    ordered = {}
+    for capability in [*named, *best, *similar, *unscored]:
+        ordered.setdefault(id(capability), capability)
+    return list(ordered.values())
+
+
 def select_with_reserved_slots(scored: list, limit: int) -> list:
     """The best entry of each kind first, then the remaining slots by score, returned in score order."""
     best_of_kind = {}
@@ -164,24 +195,34 @@ class CapabilityRegistry:
     """The turn's skills, agents, pipelines and toolkits; agents, pipelines and toolkits are resolved by reference.
     It also keeps, for the run, the references its suggestions offered and its searches returned."""
 
-    def __init__(self, capabilities: list, settings: Optional[dict] = None, counts: Optional[dict] = None):
+    def __init__(self, capabilities: list, settings: Optional[dict] = None, counts: Optional[dict] = None,
+                 ranking: Optional[dict] = None, ranker: Optional[Callable] = None):
         self.capabilities = tuple(sorted(capabilities, key=lambda capability: capability.sort_key))
         self.settings = settings or {}
         self.counts = counts or {}
+        self.similarity_floor = (ranking or {}).get('floor')
+        self._ranker = ranker if isinstance(self.similarity_floor, (int, float)) and callable(ranker) else None
+        self._similarities = {}
         self._by_ref = {capability.ref: capability for capability in self.capabilities if capability.ref}
         self._ranked_requests = {}
         self.suggested_refs = ()
         self.searched_refs = set()
 
     @classmethod
-    def from_sources(cls, project_capabilities: dict, skill_registry: SkillRegistry) -> "CapabilityRegistry":
+    def from_sources(cls, project_capabilities: dict, skill_registry: SkillRegistry,
+                     ranker: Optional[Callable] = None, project_skills=None) -> "CapabilityRegistry":
         referenced, seen_refs = [], set()
         for entry in project_capabilities.get('entries') or []:
             if _is_referenced_entry(entry) and str(entry['ref']) not in seen_refs:
                 seen_refs.add(str(entry['ref']))
                 referenced.append(Capability.from_payload(entry))
-        skills = [Capability.from_skill(skill) for skill in skill_registry.disclosable]
-        return cls(referenced + skills, project_capabilities.get('settings'), project_capabilities.get('counts'))
+        scored_skills = {(skill.get('skill_project_id'), skill.get('skill_id'))
+                         for skill in project_skills or [] if isinstance(skill, dict)}
+        skills = [Capability.from_skill(skill, (skill.get('skill_project_id'), skill.get('skill_id')) in scored_skills)
+                  for skill in skill_registry.disclosable]
+        ranking = project_capabilities.get('ranking')
+        return cls(referenced + skills, project_capabilities.get('settings'), project_capabilities.get('counts'),
+                   ranking if isinstance(ranking, dict) and ranking.get('mode') == 'embeddings' else None, ranker)
 
     def __len__(self) -> int:
         return len(self.capabilities)
@@ -225,8 +266,39 @@ class CapabilityRegistry:
             self._ranked_requests[query] = self.rank(query) if query else []
         return self._ranked_requests[query]
 
+    def fetch_similarities(self, texts: list) -> None:
+        """Ask once for the similarity scores of texts not asked before; whatever comes back is kept for the run,
+        so a text is ranked the same way every time. A text the platform cannot score is ranked by keywords."""
+        missing = [text for text in dict.fromkeys(texts) if text and text not in self._similarities]
+        if self._ranker is None or not missing:
+            return
+        try:
+            scored = self._ranker(missing)
+        except Exception as error:  # pylint: disable=W0718
+            logger.warning("[Capabilities] No similarity scores this time (%s)", type(error).__name__)
+            scored = None
+        answers = scored if isinstance(scored, list) and len(scored) == len(missing) else [None] * len(missing)
+        self._similarities.update(
+            (text, answer if isinstance(answer, dict) else None) for text, answer in zip(missing, answers))
+
+    def similarities(self, text: str) -> Optional[dict]:
+        """``{ranking reference: cosine}`` of the entries the platform scored for this text; None means keywords."""
+        self.fetch_similarities([text])
+        return self._similarities.get(text)
+
+    def similar(self, similarities: dict) -> list:
+        """The entries at or above the similarity floor, most similar first."""
+        scored = [(similarities[capability.ranking_ref], capability) for capability in self.capabilities
+                  if isinstance(similarities.get(capability.ranking_ref), (int, float))]
+        return [capability for score, capability in sorted(scored, key=lambda pair: -pair[0])
+                if score >= self.similarity_floor]
+
     def search(self, query: str, kind: Optional[str] = None, limit: int = SEARCH_SKILLS_RESULT_LIMIT) -> list:
-        return [capability for _score, capability in self.rank(query) if kind is None or capability.kind == kind][:limit]
+        keyword = self.rank(query)
+        similarities = self.similarities(query)
+        found = [capability for _score, capability in keyword] if similarities is None else combine_rankings(
+            query, keyword, self.similar(similarities), similarities, keyword_share=0)
+        return [capability for capability in found if kind is None or capability.kind == kind][:limit]
 
     def offered_refs(self) -> tuple:
         """``(how, references)`` of the agents, pipelines and toolkits the prompt offered: all of them when listed,
@@ -293,6 +365,7 @@ class SearchCapabilitiesTool(BaseTool):
         distinct = list(dict.fromkeys(requested))[:SEARCH_CAPABILITIES_QUERY_LIMIT]
         if not distinct:
             return SEARCH_CAPABILITIES_NO_QUERY
+        self.registry.fetch_similarities(distinct)
         if len(distinct) == 1:
             return self._search_one(distinct[0], kind)
         return '\n\n'.join(
@@ -341,11 +414,11 @@ class CapabilityRunCache:
         self._wrapped_originals = []
 
     def registry(self, project_capabilities: dict, attached_skills, project_skills,
-                 skill_registry: SkillRegistry) -> CapabilityRegistry:
+                 skill_registry: SkillRegistry, ranker: Optional[Callable] = None) -> CapabilityRegistry:
         sources = (project_capabilities, attached_skills, project_skills)
         if self._sources is None or any(current is not cached for current, cached in zip(sources, self._sources)):
             self._sources = sources
-            self._registry = CapabilityRegistry.from_sources(project_capabilities, skill_registry)
+            self._registry = CapabilityRegistry.from_sources(project_capabilities, skill_registry, ranker, project_skills)
             self.applications = {}
             self.toolkits = {}
             self.toolkit_build_failures = {}
@@ -375,11 +448,13 @@ def discovery_tool_names(bound_tools) -> set:
 def build_discovery_tools(
     run_cache: CapabilityRunCache, project_capabilities: dict, attached_skills=None, invoked_skills=None,
     project_skills=None, skill_search=None, skill_body_fetcher=None, skill_file_fetcher=None, skill_script_runner=None,
+    capability_ranker=None,
 ) -> List[BaseTool]:
     """search_capabilities, the tools of the kinds the registry holds, then load_skill and its file tools when the
     turn has skills. Nothing at all when the registry is empty: there is nothing to search."""
     skill_registry = SkillRegistry.from_sources(attached_skills, project_skills, build_skill_ranker(skill_search))
-    registry = run_cache.registry(project_capabilities, attached_skills, project_skills, skill_registry)
+    registry = run_cache.registry(project_capabilities, attached_skills, project_skills, skill_registry,
+                                  capability_ranker)
     if not len(registry):
         return []
     tools = [SearchCapabilitiesTool(registry=registry)] + [
@@ -407,15 +482,24 @@ def render_capability_suggestions(registry: CapabilityRegistry, task, excluded_s
                                   skills_suggested: bool = True) -> str:
     """The entries matching the request above the floor, one slot reserved per kind; skills only when allowed."""
     excluded = {(name or '').strip().lower() for name in excluded_skill_names}
-    eligible = [
-        (score, capability) for score, capability in registry.rank_request(task)
-        if capability.kind != SKILL_KIND or (skills_suggested and capability.name.lower() not in excluded)
-    ]
-    if not eligible:
+
+    def may_be_suggested(capability: Capability) -> bool:
+        return capability.kind != SKILL_KIND or (skills_suggested and capability.name.lower() not in excluded)
+
+    eligible = [(score, capability) for score, capability in registry.rank_request(task) if may_be_suggested(capability)]
+    request = extract_request_text(task)
+    similarities = registry.similarities(request)
+    if similarities is None:
+        qualified = [capability for score, capability in eligible
+                     if score >= eligible[0][0] * SKILL_SUGGESTIONS_SCORE_FLOOR]
+    else:
+        qualified = combine_rankings(
+            request, eligible, [capability for capability in registry.similar(similarities) if may_be_suggested(capability)],
+            similarities, SKILL_SUGGESTIONS_SCORE_FLOOR)
+    if not qualified:
         return ''
-    floor = eligible[0][0] * SKILL_SUGGESTIONS_SCORE_FLOOR
     selected = select_with_reserved_slots(
-        [(score, capability) for score, capability in eligible if score >= floor], CAPABILITY_SUGGESTIONS_LIMIT,
+        [(position, capability) for position, capability in enumerate(qualified)], CAPABILITY_SUGGESTIONS_LIMIT,
     )
     registry.suggested_refs = tuple(capability.ref for capability in selected if capability.ref)
     logger.info("[Capabilities] Suggesting %d of %d capabilities for this request", len(selected), len(registry))

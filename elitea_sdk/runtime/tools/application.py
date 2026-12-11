@@ -606,6 +606,7 @@ class Application(BaseTool):
         child_configurable.pop('project_skill_summary', None)
         child_configurable.pop('project_capabilities', None)
         child_configurable.pop('capability_fetcher', None)
+        child_configurable.pop('capability_ranker', None)
         child_configurable['invoked_skills'] = []
         if self.client and self.args_runnable:
             # Standalone child runs as a root graph with its own checkpointer.

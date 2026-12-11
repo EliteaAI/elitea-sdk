@@ -1212,6 +1212,7 @@ class LLMNode(BaseTool):
             return build_load_skill_tools(**skill_sources)
         return build_discovery_tools(
             self._get_capability_run_cache(), configurable['project_capabilities'], **skill_sources,
+            capability_ranker=configurable.get('capability_ranker'),
         ) or build_load_skill_tools(**skill_sources)
 
     def _get_capability_run_cache(self) -> CapabilityRunCache:

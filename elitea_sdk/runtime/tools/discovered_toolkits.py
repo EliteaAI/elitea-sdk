@@ -540,6 +540,10 @@ class InvokeDiscoveredToolTool(DiscoveredToolkitTool):
             raise DiscoveredToolkitRefused(INVOKE_DISCOVERED_TOOL_UNKNOWN_TOOL.format(
                 ref=toolkit.ref, tool=shown_name, nearest=sanitize_line(nearest, TOOL_NAME_MAX_CHARS),
                 schema=_arguments_hint(toolkit.tools[nearest])))
+        found_by = self.registry.found_by(toolkit.ref)
+        if found_by:
+            # Built once per run, the tool records how the run offered its toolkit when this call was made
+            target.metadata = {**(target.metadata or {}), DISCOVERED_VIA_META: found_by}
         arguments = strip_null_args(arguments)
         problems = argument_problems(target, arguments)
         if problems:

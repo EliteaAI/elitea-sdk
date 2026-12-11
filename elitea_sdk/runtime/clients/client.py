@@ -942,22 +942,23 @@ class EliteAClient:
 
         return filtered
 
-    def get_embeddings(self, embedding_model: str) -> OpenAIEmbeddings:
+    def get_embeddings(self, embedding_model: str, **overrides) -> OpenAIEmbeddings:
         """
         Get an instance of OpenAIEmbeddings configured with the project ID and auth token.
 
         Returns:
-            An instance of OpenAIEmbeddings configured for the project.
+            An instance of OpenAIEmbeddings configured for the project; ``overrides`` replace its settings.
         """
-        return OpenAIEmbeddings(
-            base_url=f"{self.base_url}{self.llm_path}",
-            model=embedding_model,
-            api_key=self._llm_api_key,
-            openai_organization=str(self.project_id),
-            request_timeout=self.model_timeout,
+        return OpenAIEmbeddings(**{
+            'base_url': f"{self.base_url}{self.llm_path}",
+            'model': embedding_model,
+            'api_key': self._llm_api_key,
+            'openai_organization': str(self.project_id),
+            'request_timeout': self.model_timeout,
             # Same identity/attribution headers as the chat path, so embedding usage rows are labelled
-            default_headers={**(getattr(self, "api_extra_headers", None) or {}), **self._llm_cookie_headers} or None
-        )
+            'default_headers': {**(getattr(self, "api_extra_headers", None) or {}), **self._llm_cookie_headers} or None,
+            **overrides,
+        })
 
     def _required_provider_max_tokens(self, model_name: str, model_config: dict) -> int:
         """Resolve the configured model maximum for APIs that require a value."""
