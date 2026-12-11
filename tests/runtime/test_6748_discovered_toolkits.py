@@ -801,7 +801,9 @@ def _smart_tools_turn(count, discovery):
     configurable = {'thread_id': f'lazy-{count}-{discovery}'}
     if discovery:
         configurable.update({'project_capabilities': _capabilities(), 'capability_fetcher': Fetcher()})
-    result = Assistant(elitea=DummyEliteARuntime(), data={'instructions': 'Use tools', 'tools': [], 'meta': {}},
+    # The default Artifact Files tool is switched off here: this acceptance is about the discovery tools alone
+    meta = {'internal_tools': ['artifact_files_disabled']}
+    result = Assistant(elitea=DummyEliteARuntime(), data={'instructions': 'Use tools', 'tools': [], 'meta': meta},
                        client=llm, tools=_attached_tools(count), memory=MemorySaver(), app_type='predict',
                        lazy_tools_mode=True).runnable().invoke(
         {'messages': [HumanMessage(content='Please help me.')]}, config={'configurable': configurable})
