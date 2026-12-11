@@ -12,6 +12,7 @@ from langchain_core.messages.base import message_to_dict
 from langchain_core.tools import BaseTool
 from langgraph.types import interrupt
 
+from ..utils.constants import DISCOVERED_REF_META
 from .base import Middleware
 from .tool_patching import rebind_invoke_after_copy
 
@@ -44,6 +45,36 @@ def normalize_auto_approve(value: Any) -> Union[bool, frozenset]:
             raise ValueError(f"auto_approve pair must be two non-empty strings, got {item!r}")
         pairs.append((item[0], item[1] if item[1] == '*' else normalize_tool_name(item[1])))
     return frozenset(pairs)
+
+
+def pause_for_review(interrupt_payload: dict) -> Any:
+    """Interrupt the run for a human answer and return the resume value."""
+    # Capture intermediate messages accumulated by __perform_tool_calling
+    # before the interrupt.  These will be stored in the checkpoint and
+    # injected back into graph state on HITL resume so the LLM retains
+    # awareness of all previously completed tool calls.
+    from ..tools.llm import _PENDING_TOOL_MESSAGES
+    pending_msgs = _PENDING_TOOL_MESSAGES.get([])
+    serialized_pending: list[dict] = []
+    if pending_msgs:
+        for msg in pending_msgs:
+            try:
+                serialized_pending.append(message_to_dict(msg))
+            except Exception:
+                pass
+        if serialized_pending:
+            logger.info(
+                "[HITL] Captured %d intermediate messages for checkpoint restore",
+                len(serialized_pending),
+            )
+
+    # Store pending messages in interrupt payload (internal only). This field
+    # is explicitly filtered/stripped by downstream interrupt/UI handling
+    # logic to ensure it is never exposed to end users.
+    if serialized_pending:
+        interrupt_payload = {**interrupt_payload, '_pending_messages': serialized_pending}
+
+    return interrupt(interrupt_payload)
 
 
 class SensitiveToolGuardMiddleware(Middleware):
@@ -239,6 +270,10 @@ class SensitiveToolGuardMiddleware(Middleware):
             registry = getattr(tool_to_execute, 'registry', None)
             known = registry is not None and toolkit_name and registry.get_toolkit_type(toolkit_name)
             approval_toolkit = toolkit_name if known else None
+        # Pairs name a toolkit, and a discovered toolkit may share its name with an attached one (#6748)
+        discovered_ref = self._get_tool_metadata_value(tool_to_execute, DISCOVERED_REF_META)
+        if discovered_ref:
+            approval_toolkit = None
 
         if not resolved_tool_name:
             return None
@@ -261,6 +296,7 @@ class SensitiveToolGuardMiddleware(Middleware):
             'policy_message': policy['policy_message'],
             'tool_args': self._mask_sensitive_tool_args(display_args),
             'tool_args_raw': display_args,
+            'discovered_ref': discovered_ref,
         }
 
     def _is_approved_pair(self, sensitive_tool_context: dict[str, Any]) -> bool:
@@ -294,25 +330,6 @@ class SensitiveToolGuardMiddleware(Middleware):
             )
             return {'action': 'approve', 'value': ''}
 
-        # Capture intermediate messages accumulated by __perform_tool_calling
-        # before the interrupt.  These will be stored in the checkpoint and
-        # injected back into graph state on HITL resume so the LLM retains
-        # awareness of all previously completed tool calls.
-        from ..tools.llm import _PENDING_TOOL_MESSAGES
-        pending_msgs = _PENDING_TOOL_MESSAGES.get([])
-        serialized_pending: list[dict] = []
-        if pending_msgs:
-            for msg in pending_msgs:
-                try:
-                    serialized_pending.append(message_to_dict(msg))
-                except Exception:
-                    pass
-            if serialized_pending:
-                logger.info(
-                    "[HITL] Captured %d intermediate messages for checkpoint restore",
-                    len(serialized_pending),
-                )
-
         interrupt_payload = {
             'type': 'hitl',
             # Unique per logical sensitive invocation and persisted inside the
@@ -334,14 +351,11 @@ class SensitiveToolGuardMiddleware(Middleware):
             'tool_args_raw': sensitive_tool_context.get('tool_args_raw', sensitive_tool_context['tool_args']),
             'policy_message': sensitive_tool_context['policy_message'],
         }
+        if sensitive_tool_context.get('discovered_ref'):
+            interrupt_payload['discovered'] = True
+            interrupt_payload['capability_ref'] = sensitive_tool_context['discovered_ref']
 
-        # Store pending messages in interrupt payload (internal only). This field
-        # is explicitly filtered/stripped by downstream interrupt/UI handling
-        # logic to ensure it is never exposed to end users.
-        if serialized_pending:
-            interrupt_payload['_pending_messages'] = serialized_pending
-
-        resume_value = interrupt(interrupt_payload)
+        resume_value = pause_for_review(interrupt_payload)
         if not isinstance(resume_value, dict):
             # Non-dict resume payloads are treated as approve.  Each sensitive
             # tool call is reviewed independently — approving one invocation

@@ -406,6 +406,7 @@ class LoadSkillTool(BaseTool):
     invoked_skills: list = Field(default_factory=list, exclude=True)
     body_fetcher: Optional[Any] = Field(default=None, exclude=True)
     listed: bool = Field(default=False, exclude=True)
+    unknown_message: str = Field(default=LOAD_SKILL_UNKNOWN, exclude=True)
     scripts_runnable: bool = Field(default=False, exclude=True)
     metadata: dict = {
         "toolkit_type": "internal",
@@ -422,7 +423,7 @@ class LoadSkillTool(BaseTool):
             if self.listed:
                 available = _disclosable_names(self.registry.entries)
                 return LOAD_SKILL_UNKNOWN_LISTED.format(name=skill, available=', '.join(available) or '(none)')
-            return LOAD_SKILL_UNKNOWN.format(name=skill)
+            return self.unknown_message.format(name=skill)
         name = matched.get('name')
         normalized_name = _normalize_skill_name(matched)
         if self._is_invoked(matched):
@@ -944,47 +945,59 @@ def _matches_query_terms(query_terms: List[str], document: Counter, name_terms: 
     return any(term in name_terms for term in query_terms)
 
 
+class BM25Index:
+    """Name and description tokens of each document, tokenised once and ranked against any number of queries."""
+
+    def __init__(self, documents: list):
+        self.documents = list(documents)
+        self._name_tokens = [_tokenize(document.get('name')) for document in self.documents]
+        self._description_tokens = [_tokenize(document.get('description')) for document in self.documents]
+        self._term_counts = [
+            Counter(names * SEARCH_SKILLS_NAME_WEIGHT + description)
+            for names, description in zip(self._name_tokens, self._description_tokens)
+        ]
+        self._lengths = [sum(term_counts.values()) for term_counts in self._term_counts]
+        self._average_length = (sum(self._lengths) / len(self._lengths) if self._lengths else 0) or 1
+
+    def rank_scored(self, query: str, limit: Optional[int] = SEARCH_SKILLS_RESULT_LIMIT) -> list:
+        query_terms, phrases = parse_skill_query(query)
+        if not query_terms or not self.documents:
+            return []
+        document_frequencies = {
+            term: sum(1 for term_counts in self._term_counts if term in term_counts) for term in query_terms
+        }
+        inverse_document_frequency = {
+            term: math.log(1 + (len(self.documents) - frequency + 0.5) / (frequency + 0.5))
+            for term, frequency in document_frequencies.items()
+        }
+        phrase_boost = sum(
+            PHRASE_SCORE_MULTIPLIER * sum(inverse_document_frequency.get(term, 0.0) for term in phrase)
+            for phrase in phrases
+        )
+        ranked = []
+        for index, (term_counts, length, names, description) in enumerate(
+            zip(self._term_counts, self._lengths, self._name_tokens, self._description_tokens)
+        ):
+            if not all(_contains_phrase(names + description, phrase) for phrase in phrases):
+                continue
+            if not _matches_query_terms(query_terms, term_counts, set(names)):
+                continue
+            length_normalization = BM25_K1 * (1 - BM25_B + BM25_B * length / self._average_length)
+            score = sum(
+                inverse_document_frequency[term]
+                * term_counts[term] * (BM25_K1 + 1) / (term_counts[term] + length_normalization)
+                for term in query_terms if term_counts[term]
+            ) + phrase_boost
+            if score > 0:
+                ranked.append((score, index))
+        ranked.sort(key=lambda item: (-item[0], item[1]))
+        return [(score, self.documents[index]) for score, index in ranked[:limit]]
+
+
 def rank_skills_scored(query: str, skills: list, limit: int = SEARCH_SKILLS_RESULT_LIMIT) -> list:
-    query_terms, phrases = parse_skill_query(query)
-    if not query_terms or not skills:
+    if not parse_skill_query(query)[0] or not skills:
         return []
-    name_tokens = [_tokenize(skill.get('name')) for skill in skills]
-    description_tokens = [_tokenize(skill.get('description')) for skill in skills]
-    documents = [
-        Counter(names * SEARCH_SKILLS_NAME_WEIGHT + description)
-        for names, description in zip(name_tokens, description_tokens)
-    ]
-    lengths = [sum(document.values()) for document in documents]
-    average_length = (sum(lengths) / len(lengths)) or 1
-    document_frequencies = {
-        term: sum(1 for document in documents if term in document) for term in query_terms
-    }
-    inverse_document_frequency = {
-        term: math.log(1 + (len(documents) - frequency + 0.5) / (frequency + 0.5))
-        for term, frequency in document_frequencies.items()
-    }
-    phrase_boost = sum(
-        PHRASE_SCORE_MULTIPLIER * sum(inverse_document_frequency.get(term, 0.0) for term in phrase)
-        for phrase in phrases
-    )
-    ranked = []
-    for index, (document, length, names, description) in enumerate(
-        zip(documents, lengths, name_tokens, description_tokens)
-    ):
-        if not all(_contains_phrase(names + description, phrase) for phrase in phrases):
-            continue
-        if not _matches_query_terms(query_terms, document, set(names)):
-            continue
-        length_normalization = BM25_K1 * (1 - BM25_B + BM25_B * length / average_length)
-        score = sum(
-            inverse_document_frequency[term]
-            * document[term] * (BM25_K1 + 1) / (document[term] + length_normalization)
-            for term in query_terms if document[term]
-        ) + phrase_boost
-        if score > 0:
-            ranked.append((score, index))
-    ranked.sort(key=lambda item: (-item[0], item[1]))
-    return [(score, skills[index]) for score, index in ranked[:limit]]
+    return BM25Index(skills).rank_scored(query, limit)
 
 
 def build_load_skill_tools(
@@ -1009,10 +1022,17 @@ def build_load_skill_tools(
             SearchSkillsTool(registry=registry),
             LoadSkillTool(registry=registry, invoked_skills=invoked_skills or [], body_fetcher=skill_body_fetcher),
         ]
+    return append_skill_file_tools(
+        registry, tools, tools[-1], invoked_skills, skill_file_fetcher, skill_script_runner,
+    )
+
+
+def append_skill_file_tools(registry, tools, loader, invoked_skills=None, skill_file_fetcher=None,
+                            skill_script_runner=None) -> List[BaseTool]:
+    """The tools, followed by the skill file and script tools when a registry skill has files or Python scripts."""
     if not any(select_skill_files(skill.get('files')) for skill in registry.entries):
         return tools
     logger.debug("[Skills] Binding read_skill_file + list_skill_files: a registry skill has files")
-    loader = tools[-1]
     tools = tools + [
         ReadSkillFileTool(
             registry=registry, invoked_skills=invoked_skills or [], loader=loader, file_fetcher=skill_file_fetcher,
@@ -1102,11 +1122,16 @@ def extract_request_text(task) -> str:
     return ''
 
 
-def render_skill_suggestions(registry: SkillRegistry, task, excluded_names=()) -> str:
-    query = ' '.join(
+def build_request_query(task) -> str:
+    """The user's request as a ranking query, without digits, short ASCII words or anything but text blocks."""
+    return ' '.join(
         term for term in _tokenize(extract_request_text(task))
         if len(term) >= SKILL_SUGGESTIONS_MIN_TOKEN_CHARS or not term.isascii()
     )
+
+
+def render_skill_suggestions(registry: SkillRegistry, task, excluded_names=()) -> str:
+    query = build_request_query(task)
     if not query or not len(registry):
         return ""
     excluded = {(name or '').strip().lower() for name in excluded_names}

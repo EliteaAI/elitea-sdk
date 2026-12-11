@@ -24,6 +24,7 @@ except ImportError:
     _SCRATCHPAD_KEY = '__pregel_scratchpad'
 
 from ..langchain.constants import (
+    CAPABILITY_UNUSED_EVENT,
     ELITEA_RS,
     SKILL_REMINDER_SUFFIX,
     SKILL_SEARCH_REMINDER_SUFFIX,
@@ -159,6 +160,20 @@ from .hitl import (
     HITL_VIA_CALL_ID_KEY,
     PendingHITLEntry,
 )
+from .capability_tools import (
+    CapabilityRunCache,
+    SearchCapabilitiesTool,
+    build_discovery_tools,
+    collides_with_discovery,
+    discovery_tool_names,
+    is_discovery_requested,
+    render_capability_prefix,
+    render_capability_suffix,
+    unused_offer,
+)
+from .credential_consent import CONSENT_ANSWERS_KEY, CONSENT_INTERRUPT_KEY, ConsentGate, answers_of
+from .discovered_toolkits import DiscoveredToolkitBuilder, DiscoveredToolkitSession, DiscoveredToolkitTool
+from .run_agent import DiscoveredApplicationBuilder, RunAgentTool, resolve_run_agent_call
 from .skill_script_runner import ScriptRunContext, SkillScriptRunner, is_canonical_uuid
 from .skill_tools import (
     LoadSkillTool,
@@ -378,8 +393,27 @@ class LLMNode(BaseTool):
         description='Maximum concurrently executing in-process Application children '
                     'when the independent parallel HITL supervisor is enabled.'
     )
+    discovered_application_builder: Optional[Any] = Field(
+        default=None,
+        exclude=True,
+        description='Builds the Application of an agent or pipeline found through capability discovery the way '
+                    'the run builds an attached one (#6748). Without it the platform client and this LLM are used.'
+    )
+    discovered_toolkit_builder: Optional[Any] = Field(
+        default=None,
+        exclude=True,
+        description='Builds the tools of a toolkit found through capability discovery the way the run builds an '
+                    'attached one (#6748). Without it the platform client and this LLM are used.'
+    )
+    credential_consent_prompts: bool = Field(
+        default=True,
+        exclude=True,
+        description='Whether this run can ask its user to let a discovered capability use their personal '
+                    'credential (#6748). A run that cannot ask refuses such a capability.'
+    )
     _meta_tools: Optional[List[BaseTool]] = None  # Cached meta-tools
     _code_mode_tools: Optional[List[BaseTool]] = None
+    _capability_run_cache: Optional[CapabilityRunCache] = None
 
     def _prepare_structured_output_params(self) -> dict:
         """
@@ -830,18 +864,9 @@ class LLMNode(BaseTool):
             List of filtered tools (or meta-tools + always-bind tools in lazy mode)
         """
         configurable = config.get('configurable', {}) if isinstance(config, dict) and config else {}
-        # Rebuilt per call: closes over this turn's attached_skills/project_skills/invoked_skills.
-        skill_tools = build_load_skill_tools(
-            configurable.get('attached_skills'),
-            configurable.get('invoked_skills'),
-            configurable.get('project_skills'),
-            skill_search=configurable.get('skill_search'),
-            skill_body_fetcher=self._resolve_skill_body_fetcher(configurable),
-            skill_file_fetcher=getattr(self.elitea_client, 'get_skill_file', None),
-            skill_script_runner=self._build_skill_script_runner(configurable),
-        )
 
         def merge_skill_tools(tools):
+            skill_tools = self._build_turn_skill_tools(configurable, tools)
             if not skill_tools:
                 return tools
             merged = list(tools)
@@ -1168,13 +1193,100 @@ class LLMNode(BaseTool):
             return fetcher
         return getattr(self.elitea_client, 'get_skill_body', None)
 
+    def _build_turn_skill_tools(self, configurable: dict, bound_tools) -> List[BaseTool]:
+        """Rebuilt per model call: the discovery tools when the run carries a capability registry that holds
+        something and whose tool names no bound tool takes, today's skill tools otherwise."""
+        skill_sources = dict(
+            attached_skills=configurable.get('attached_skills'),
+            invoked_skills=configurable.get('invoked_skills'),
+            project_skills=configurable.get('project_skills'),
+            skill_search=configurable.get('skill_search'),
+            skill_body_fetcher=self._resolve_skill_body_fetcher(configurable),
+            skill_file_fetcher=getattr(self.elitea_client, 'get_skill_file', None),
+            skill_script_runner=self._build_skill_script_runner(configurable),
+        )
+        if not is_discovery_requested(configurable):
+            return build_load_skill_tools(**skill_sources)
+        if collides_with_discovery(bound_tools):
+            logger.warning("[Capabilities] A bound tool takes a discovery tool's name; using the skill tools this turn")
+            return build_load_skill_tools(**skill_sources)
+        return build_discovery_tools(
+            self._get_capability_run_cache(), configurable['project_capabilities'], **skill_sources,
+        ) or build_load_skill_tools(**skill_sources)
+
+    def _get_capability_run_cache(self) -> CapabilityRunCache:
+        if self._capability_run_cache is None:
+            self._capability_run_cache = CapabilityRunCache()
+        return self._capability_run_cache
+
+    def _discovery_tool_names(self, config) -> set:
+        """The discovery tools this node binds on this turn; resume replays their calls like its own tools'."""
+        configurable = config.get('configurable', {}) if isinstance(config, dict) and config else {}
+        if not is_discovery_requested(configurable):
+            return set()
+        return {normalize_tool_name(name) for name in discovery_tool_names(self.get_filtered_tools(config=config))}
+
+    def _discovered_toolkit_session(self, configurable: dict) -> DiscoveredToolkitSession:
+        """The run's discovered toolkits, built with the fetch callable and wrapped like the attached tools."""
+        run_cache = self._get_capability_run_cache()
+        return DiscoveredToolkitSession(
+            fetcher=configurable.get('capability_fetcher'),
+            build=self.discovered_toolkit_builder or DiscoveredToolkitBuilder(self.elitea_client, self.client),
+            wrap=lambda tool: run_cache.wrapped(tool, self._wrap_discovered_tool),
+            toolkits=run_cache.toolkits, build_failures=run_cache.toolkit_build_failures,
+        )
+
+    def _wrap_discovered_tool(self, tool: BaseTool) -> BaseTool:
+        """Every middleware of the run, the sensitive-tool guard included, as for an attached tool."""
+        return self.middleware_manager.wrap_tool(tool) if self.middleware_manager is not None else tool
+
+    def _credential_consent_gate(self, configurable: dict, may_prompt: bool) -> ConsentGate:
+        """How a discovery call gets the user's consent to run on their personal credential."""
+        # Local: the middleware package imports this module.
+        from ..middleware.sensitive_tool_guard import pause_for_review
+        return ConsentGate(
+            ask=pause_for_review if self.credential_consent_prompts else None,
+            answers=configurable.get(CONSENT_ANSWERS_KEY) or (), may_prompt=may_prompt,
+        )
+
+    def _resolve_call_to_execute(self, tool_name, tool_args, tool_call_id, messages, config, may_prompt=True):
+        """The tool a call runs and the arguments it runs with; a run_agent call runs its agent's Application, a
+        toolkit discovery call runs bound to this conversation and the run's discovered toolkits. A call that needs
+        the user's consent first pauses the run here, or answers with a refusal when ``may_prompt`` is off."""
+        tool = self._resolve_tool_to_execute(tool_name, config)
+        configurable = config.get('configurable', {}) if isinstance(config, dict) and config else {}
+        if isinstance(tool, DiscoveredToolkitTool):
+            session = self._discovered_toolkit_session(configurable)
+            return tool.for_call(tool_call_id, tool_args, messages, session).consented(
+                self._credential_consent_gate(configurable, may_prompt)), tool_args
+        if not isinstance(tool, RunAgentTool):
+            return tool, tool_args
+        return resolve_run_agent_call(
+            tool, tool_args, tool_call_id, messages, configurable.get('capability_fetcher'),
+            self._get_capability_run_cache().applications,
+            self.discovered_application_builder or DiscoveredApplicationBuilder(self.elitea_client, self.client),
+            self._credential_consent_gate(configurable, may_prompt),
+        )
+
+    @staticmethod
+    def _report_unused_capabilities(registry, messages, config) -> None:
+        """At the end of a discovery turn, one event naming what the prompt offered and the turn did not use."""
+        unused = unused_offer(registry, messages) if registry is not None else None
+        if not unused:
+            return
+        try:
+            dispatch_custom_event(CAPABILITY_UNUSED_EVENT, unused, config=config)
+        except Exception as error:  # pylint: disable=W0718
+            logger.debug("[Capabilities] The unused-capabilities event was not dispatched: %s", type(error).__name__)
+
     def _should_bind_tools(self, configurable: dict) -> bool:
         return (
             len(self.tool_names or []) > 0 or
             self._uses_tool_index() or
             bool(self.available_tools) or  # Bind available tools even when lazy mode auto-disabled
             bool(configurable.get('attached_skills')) or  # Bind search_skills + load_skill for on-demand disclosure
-            bool(configurable.get('project_skills'))
+            bool(configurable.get('project_skills')) or
+            is_discovery_requested(configurable)
         )
 
     def _report_overhead_estimate(self, state: dict, config: Optional[RunnableConfig]) -> None:
@@ -1561,6 +1673,7 @@ class LLMNode(BaseTool):
                 # that prefixed/aliased names (e.g. github___tool) still
                 # match the base name from the HITL interrupt payload.
                 own_tool_names = {normalize_tool_name(t.name) for t in (self.available_tools or [])}
+                own_tool_names |= self._discovery_tool_names(config)
                 if normalize_tool_name(ctx_tool) not in own_tool_names:
                     logger.info(
                         "[HITL] Ignoring stale _hitl_resume_context for tool '%s' "
@@ -1570,8 +1683,13 @@ class LLMNode(BaseTool):
                     )
                     hitl_ctx = None
 
+        configurable[CONSENT_ANSWERS_KEY] = answers_of(
+            hitl_ctx, state.get('hitl_decisions') if isinstance(state, dict) else None,
+        )
+
         # Set in the system branch (gates the skill registry), reused at bind time.
         prebuilt_filtered_tools = None
+        capability_registry = None
 
         # there are 2 possible flows here: LLM node from pipeline (with prompt and task)
         # or standalone LLM node for chat (with messages only)
@@ -1596,7 +1714,15 @@ class LLMNode(BaseTool):
             # instruction would point the model at the imposter tool.
             skill_registry_advertised = False
             search_only = bool(configurable.get('project_skills'))
-            if configurable.get('attached_skills') or search_only:
+            if is_discovery_requested(configurable):
+                prebuilt_filtered_tools = self.get_filtered_tools(config=config)
+                capability_registry = next(
+                    (t.registry for t in prebuilt_filtered_tools if isinstance(t, SearchCapabilitiesTool)), None,
+                )
+            if capability_registry is not None:
+                capability_prefix = render_capability_prefix(capability_registry)
+                system_content = f"{system_content}\n\n{capability_prefix}" if system_content else capability_prefix
+            elif configurable.get('attached_skills') or search_only:
                 prebuilt_filtered_tools = self.get_filtered_tools(config=config)
                 required_skill_tools = (SearchSkillsTool, LoadSkillTool) if search_only else (LoadSkillTool,)
                 if all(
@@ -1631,6 +1757,14 @@ class LLMNode(BaseTool):
             skills_section = self._build_invoked_skills_section(configurable.get('invoked_skills'))
             if skills_section:
                 logger.info("[Skills] Injected per-turn skills section into system prompt")
+            if capability_registry is not None:
+                capability_suffix = render_capability_suffix(
+                    capability_registry,
+                    func_args.get('task'),
+                    self._collect_active_skill_names(configurable, func_args.get('chat_history')),
+                    self._should_suggest_skills(configurable),
+                )
+                skills_section = f"{skills_section}\n\n{capability_suffix}" if skills_section else capability_suffix
             if skill_registry_advertised and search_only and self._should_suggest_skills(configurable):
                 suggestions = render_skill_suggestions(
                     next(t.registry for t in prebuilt_filtered_tools if isinstance(t, SearchSkillsTool)),
@@ -2090,6 +2224,14 @@ class LLMNode(BaseTool):
                         )
                         break
 
+            if hitl_ctx.get(CONSENT_INTERRUPT_KEY):
+                # The answer to a consent question is read from the resume context, never by a second
+                # interrupt(): left pending, it would answer the next reviewed tool call instead.
+                try:
+                    _langgraph_interrupt({'__replay_consumer__': True})
+                except Exception as exc:
+                    logger.warning("[HITL] The consent answer was not pending at resume (%s)", type(exc).__name__)
+
             # Create synthetic AIMessage with the reviewed tool call.
             #
             # Anthropic tool-calling turns can carry provider-specific content
@@ -2172,6 +2314,8 @@ class LLMNode(BaseTool):
             )
 
             output_msgs = {"messages": self._prepare_output_messages(new_messages, middleware_updates)}
+            if not parked_holder.get('parked'):
+                self._report_unused_capabilities(capability_registry, new_messages, config)
             if parked_holder.get('parked'):
                 # Parallel fan-out parked for durable dispatch. Write the child
                 # specs into the parallel_tasks state channel so they survive the
@@ -2271,6 +2415,7 @@ class LLMNode(BaseTool):
             if value:
                 ai_message_kwargs[attr] = value
         ai_message = AIMessage(**ai_message_kwargs)
+        self._report_unused_capabilities(capability_registry, [*messages, ai_message], config)
 
         # Try to extract JSON if output variables are specified (but exclude 'messages' which is handled separately)
         json_output_vars = [var for var in (self.output_variables or []) if var != 'messages']
@@ -3450,7 +3595,10 @@ class LLMNode(BaseTool):
             # neither count toward the batch nor re-execute.
             if tool_call_id and self._tool_call_already_completed(tool_call_id, messages):
                 continue
-            tool = self._resolve_tool_to_execute(tool_name, config)
+            # A call that still needs the user's consent resolves to a refusal here, so its step runs sequentially
+            tool, tool_args = self._resolve_call_to_execute(
+                tool_name, tool_args, tool_call_id, messages, config, may_prompt=False,
+            )
             if not isinstance(tool, Application):
                 return None  # a non-Application call → sequential path
             specs.append((tool_name, tool_args, tool_call_id, tool))
@@ -3497,7 +3645,7 @@ class LLMNode(BaseTool):
         for index, (tool_name, tool_args, tool_call_id, tool) in enumerate(app_specs):
             app_name = getattr(tool, 'name', None) or tool_name
             child_thread_id = (
-                f"{parent_thread_id}:{dispatch_epoch}:{app_name}:{tool_call_id}"
+                f"{parent_thread_id}:{dispatch_epoch}:{getattr(tool, 'child_key', app_name)}:{tool_call_id}"
                 if parent_thread_id else None
             )
             # Display label for the UI card, mirroring the gather aggregate's
@@ -4560,7 +4708,11 @@ class LLMNode(BaseTool):
                 # available_tools → tool_registry). Extracted so the parallel
                 # fan-out partition (#4993) and the sequential loop resolve
                 # tools identically.
-                tool_to_execute = self._resolve_tool_to_execute(tool_name, config)
+                # A discovery call can pause for the user's consent while it resolves; the pause keeps these
+                _PENDING_TOOL_MESSAGES.set(list(new_messages[_pending_capture_start:]))
+                tool_to_execute, execution_args = self._resolve_call_to_execute(
+                    tool_name, tool_args, tool_call_id, new_messages, config,
+                )
 
                 # Seed load_skill with bodies already in context so a re-load
                 # answers "already active" (#5698); semantics documented on
@@ -4602,7 +4754,7 @@ class LLMNode(BaseTool):
                                 tool_call_envelope = {
                                     "type": "tool_call",
                                     "id": tool_call_id,
-                                    "args": tool_args,
+                                    "args": execution_args,
                                     "name": tool_name,
                                 }
                                 # A single container Application may itself fan out
@@ -4626,13 +4778,13 @@ class LLMNode(BaseTool):
                                 )
                             elif hasattr(tool_to_execute, 'ainvoke'):
                                 try:
-                                    tool_result = await tool_to_execute.ainvoke(tool_args, config=config)
+                                    tool_result = await tool_to_execute.ainvoke(execution_args, config=config)
                                 except (NotImplementedError, AttributeError):
                                     logger.debug(f"Tool '{tool_name}' ainvoke failed, falling back to sync invoke")
-                                    tool_result = tool_to_execute.invoke(tool_args, config=config)
+                                    tool_result = tool_to_execute.invoke(execution_args, config=config)
                             else:
                                 # Sync-only tool
-                                tool_result = tool_to_execute.invoke(tool_args, config=config)
+                                tool_result = tool_to_execute.invoke(execution_args, config=config)
 
                         # Create tool message with result - preserve structured content
                         from langchain_core.messages import ToolMessage
