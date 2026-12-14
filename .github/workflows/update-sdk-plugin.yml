@@ -48,7 +48,7 @@ jobs:
       # taken from a privileged event. Keep automation code on the trusted
       # caller commit and treat the target branch only as data for sdk_plugin.
       - name: Checkout trusted SDK automation
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -64,7 +64,7 @@ jobs:
             --target-branch "$TARGET_BRANCH" >> "$GITHUB_OUTPUT"
 
       - name: Checkout sdk_plugin
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: EliteaAI/sdk_plugin
           ssh-key: ${{ secrets.SDK_PLUGIN_DEPLOYMENT_KEY }}
@@ -97,7 +97,7 @@ jobs:
 
       - name: Create Pull Request
         if: inputs.create_pr == true
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@v8
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           commit-message: "chore: update elitea-sdk to version ${{ steps.validated.outputs.sdk_version }}"

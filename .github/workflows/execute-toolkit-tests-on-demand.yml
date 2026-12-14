@@ -81,7 +81,7 @@ jobs:
       has-tests: ${{ steps.set-matrix.outputs.has-tests }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           sparse-checkout: |
             .github/workflows/execute-toolkit-tests-on-demand.yml
