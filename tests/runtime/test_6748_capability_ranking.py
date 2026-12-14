@@ -84,6 +84,15 @@ def test_a_reworded_request_that_shares_no_word_is_suggested_what_is_similar():
     assert _names(_ranked_turn(ranker, task=REWORDED_REQUEST)) == ['Release Notes Announcer', 'release-notes']
 
 
+def test_a_keyword_match_on_one_word_does_not_lead_the_similar_entries():
+    request = 'Our last two syncs covered hiring. What should we cover next?'
+    ranker = Ranker({request: {'agent:42': 0.71}})
+    two_auth = _agent(211, '7470 swarm two-auth', '7470 two-auth-card verification agent')
+
+    assert _names(_ranked_turn(ranker, task=request, entries=[ANNOUNCER, two_auth], project_skills=[])) == [
+        'Release Notes Announcer']
+
+
 def test_the_best_keyword_match_leads_then_similar_entries_then_keyword_matches_without_a_score():
     ranker = Ranker({RELEASE_REQUEST: {
         'pipeline:51': 0.8, 'skill:506': 0.5, 'skill:501': 0.1, 'skill:502': 0.05, 'agent:42': 0.02}})

@@ -28,9 +28,11 @@ from ..langchain.constants import (
     CAPABILITY_SUGGESTIONS_FOOTER,
     CAPABILITY_SUGGESTIONS_HEADER,
     CAPABILITY_SUGGESTIONS_LIMIT,
+    CAPABILITY_SUGGESTION_MIN_SHARED_WORDS,
     LOAD_SKILL_DISCOVERY_ARGUMENT,
     LOAD_SKILL_DISCOVERY_TOOL_DESCRIPTION,
     LOAD_SKILL_UNKNOWN_DISCOVERY,
+    REQUEST_FUNCTION_WORDS,
     SEARCH_CAPABILITIES_NO_MATCH,
     SEARCH_CAPABILITIES_NO_QUERY,
     SEARCH_CAPABILITIES_QUERY_HEADER,
@@ -259,11 +261,30 @@ class CapabilityRegistry:
     def rank(self, query: str) -> list:
         return [(score, document['capability']) for score, document in self.index.rank_scored(query, None)]
 
+    @cached_property
+    def _words(self) -> dict:
+        """``{entry identity: (its distinct words, the words of its name)}``, as a suggestion query reads them."""
+        return {
+            id(capability): (frozenset(build_suggestion_query(f'{capability.name} {capability.composed_text()}').split()),
+                             frozenset(build_suggestion_query(capability.name).split()))
+            for capability in self.capabilities
+        }
+
+    def is_suggestible_for(self, capability: Capability, request_words: set) -> bool:
+        """Whether the request shares enough words with the entry, or names it: every word of its name is there."""
+        words, name_words = self._words[id(capability)]
+        return len(request_words & words) >= CAPABILITY_SUGGESTION_MIN_SHARED_WORDS or bool(
+            name_words and name_words <= request_words)
+
     def rank_request(self, task) -> list:
-        """Every entry matching the user's request, best first, ranked once per request for the run."""
+        """Every entry matching the user's request that it shares enough words with or names, function words aside,
+        best first; ranked once per request for the run."""
         query = build_request_query(task)
         if query not in self._ranked_requests:
-            self._ranked_requests[query] = self.rank(query) if query else []
+            words = set(build_suggestion_query(task).split())
+            self._ranked_requests[query] = [
+                (score, capability) for score, capability in self.rank(query) if self.is_suggestible_for(capability, words)
+            ] if query else []
         return self._ranked_requests[query]
 
     def fetch_similarities(self, texts: list) -> None:
@@ -314,6 +335,11 @@ class CapabilityRegistry:
         if ref in self.suggested_refs:
             return OFFERED_BY_SUGGESTION
         return OFFERED_BY_SEARCH if ref in self.searched_refs else None
+
+
+def build_suggestion_query(task) -> str:
+    """The user's request as a suggestion query: the ranking query without function words."""
+    return ' '.join(word for word in build_request_query(task).split() if word not in REQUEST_FUNCTION_WORDS)
 
 
 def best_matching_tool_names(capability: Capability, query: str) -> list:
