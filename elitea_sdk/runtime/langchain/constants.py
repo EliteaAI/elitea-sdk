@@ -925,7 +925,8 @@ SEARCH_CAPABILITIES_TOOL_DESCRIPTION = (
     "exact phrase. Returns up to 5 capabilities per query, each with its reference (skills have "
     "none), kind, name and description, and for a toolkit its type and best-matching tools. Then "
     "use every result that applies: load_skill with the name for a skill, the reference for any "
-    "other kind. If nothing matches, answer without a capability."
+    "other kind. If none of the results fits, search once more with other words for the same need; if that finds "
+    "nothing either, answer without a capability."
 )
 SEARCH_CAPABILITIES_QUERY_LIMIT = 4
 SEARCH_CAPABILITIES_TOOL_NAMES_LIMIT = 5

@@ -387,6 +387,12 @@ def test_one_word_in_common_is_not_a_suggestion_and_two_are():
     assert [_attribute(line, 'name') for line in _suggested(two_words)] == ['research-synthesis']
 
 
+def test_a_suggested_toolkit_carries_its_tool_names_ordered_by_the_request():
+    line = next(line for line in _suggested(_large_turn()) if _attribute(line, 'kind') == 'toolkit')
+
+    assert _attribute(line, 'tools') == 'list_pull_requests, get_issue'
+
+
 def test_a_request_naming_a_one_word_entry_suggests_it():
     names = [_attribute(line, 'name') for line in _suggested(_large_turn(task='Run Digest on these notes.'))]
 

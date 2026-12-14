@@ -529,9 +529,7 @@ def render_capability_suggestions(registry: CapabilityRegistry, task, excluded_s
     )
     registry.suggested_refs = tuple(capability.ref for capability in selected if capability.ref)
     logger.info("[Capabilities] Suggesting %d of %d capabilities for this request", len(selected), len(registry))
-    entries = '\n'.join(
-        render_capability_line(capability, SEARCH_SKILLS_DESCRIPTION_MAX_CHARS) for capability in selected
-    )
+    entries = '\n'.join(render_search_result(capability, request) for capability in selected)
     return f"{CAPABILITY_SUGGESTIONS_HEADER}\n{entries}\n{CAPABILITY_SUGGESTIONS_FOOTER}"
 
 
