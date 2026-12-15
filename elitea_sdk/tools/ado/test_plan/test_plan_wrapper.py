@@ -14,7 +14,7 @@ from msrest.authentication import BasicAuthentication
 from pydantic import create_model, PrivateAttr, model_validator, SecretStr
 from pydantic.fields import FieldInfo as Field
 
-from ..utils import AdoProjectScope, with_project_argument
+from ..utils import AdoProjectScope, ado_connection_error, with_project_argument
 from ..work_item import AzureDevOpsApiWrapper
 from ...non_code_indexer_toolkit import NonCodeIndexerToolkit
 from ...utils import normalize_base_url
@@ -211,29 +211,7 @@ class TestPlanApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
                 llm=self.llm
             )
         except Exception as e:
-            error_msg = str(e).lower()
-            if "expired" in error_msg or "token" in error_msg and ("invalid" in error_msg or "unauthorized" in error_msg):
-                raise ValueError(
-                    "Azure DevOps connection failed: Your access token has expired or is invalid. "
-                    "Please refresh your token in the toolkit configuration."
-                )
-            elif "401" in error_msg or "unauthorized" in error_msg:
-                raise ValueError(
-                    "Azure DevOps connection failed: Authentication failed. "
-                    "Please check your credentials in the toolkit configuration."
-                )
-            elif "404" in error_msg or "not found" in error_msg:
-                raise ValueError(
-                    "Azure DevOps connection failed: Organization or project not found. "
-                    "Please verify your organization URL and project name."
-                )
-            elif "timeout" in error_msg or "timed out" in error_msg:
-                raise ValueError(
-                    "Azure DevOps connection failed: Connection timed out. "
-                    "Please check your network connection and try again."
-                )
-            else:
-                raise ValueError(f"Azure DevOps connection failed: {e}")
+            raise ado_connection_error(e) from e
         return self
 
     def _in_work_item_project(self):
