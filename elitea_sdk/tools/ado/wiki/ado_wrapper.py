@@ -23,7 +23,7 @@ from pydantic.fields import Field
 
 import elitea_sdk.tools.ado.work_item
 from ..repos import ReposApiWrapper
-from ..utils import AdoProjectScope, in_caller_context, with_project_argument
+from ..utils import AdoProjectScope, ado_connection_error, in_caller_context, with_project_argument
 from ...non_code_indexer_toolkit import NonCodeIndexerToolkit
 from ...utils import normalize_base_url
 from ...utils.source_info import join_location, web_host
@@ -345,43 +345,25 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
     @model_validator(mode='before')
     @classmethod
     def validate_toolkit(cls, values):
-        """Validate and set up the Azure DevOps client."""
+        """Normalize the organization URL; the clients are built per instance in connect_clients."""
         values['organization_url'] = normalize_base_url(values.get('organization_url'))
-        try:
-            # Set up connection to Azure DevOps using Personal Access Token (PAT)
-            credentials = BasicAuthentication('', values['token'])
-            connection = Connection(base_url=values['organization_url'], creds=credentials)
-
-            # Retrieve the work item tracking client and assign it to the private _client attribute
-            cls._client = connection.clients.get_wiki_client()
-            cls._core_client = connection.clients.get_core_client()
-
-        except Exception as e:
-            error_msg = str(e).lower()
-            if "expired" in error_msg or "token" in error_msg and ("invalid" in error_msg or "unauthorized" in error_msg):
-                raise ValueError(
-                    "Azure DevOps connection failed: Your access token has expired or is invalid. "
-                    "Please refresh your token in the toolkit configuration."
-                )
-            elif "401" in error_msg or "unauthorized" in error_msg:
-                raise ValueError(
-                    "Azure DevOps connection failed: Authentication failed. "
-                    "Please check your credentials in the toolkit configuration."
-                )
-            elif "404" in error_msg or "not found" in error_msg:
-                raise ValueError(
-                    "Azure DevOps connection failed: Organization or project not found. "
-                    "Please verify your organization URL and project name."
-                )
-            elif "timeout" in error_msg or "timed out" in error_msg:
-                raise ValueError(
-                    "Azure DevOps connection failed: Connection timed out. "
-                    "Please check your network connection and try again."
-                )
-            else:
-                raise ValueError(f"Azure DevOps connection failed: {e}")
-
         return super().validate_toolkit(values)
+
+    @model_validator(mode='after')
+    def connect_clients(self):
+        """Set up this instance's Azure DevOps clients.
+
+        They live on the instance: on the class, the last wrapper built would replace the clients
+        of every other one, and two toolkits for different organizations would share one (#7957).
+        """
+        try:
+            connection = Connection(base_url=self.organization_url,
+                                    creds=BasicAuthentication('', self.token.get_secret_value()))
+            self._client = connection.clients.get_wiki_client()
+            self._core_client = connection.clients.get_core_client()
+        except Exception as e:
+            raise ado_connection_error(e) from e
+        return self
 
     def _resolve_wiki_identifier(self, wiki_identified: Optional[str] = None) -> str:
         """Resolve wiki identifier from parameter or default configuration.

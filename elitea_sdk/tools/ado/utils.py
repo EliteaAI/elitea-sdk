@@ -136,6 +136,32 @@ def create_search_client(organization_url, token):
     return connection.clients_v7_1.get_search_client()
 
 
+def ado_connection_error(exc: Exception) -> ValueError:
+    """The toolkit-facing error for a failed Azure DevOps connection setup."""
+    error_msg = str(exc).lower()
+    if "expired" in error_msg or "token" in error_msg and ("invalid" in error_msg or "unauthorized" in error_msg):
+        return ValueError(
+            "Azure DevOps connection failed: Your access token has expired or is invalid. "
+            "Please refresh your token in the toolkit configuration."
+        )
+    if "401" in error_msg or "unauthorized" in error_msg:
+        return ValueError(
+            "Azure DevOps connection failed: Authentication failed. "
+            "Please check your credentials in the toolkit configuration."
+        )
+    if "404" in error_msg or "not found" in error_msg:
+        return ValueError(
+            "Azure DevOps connection failed: Organization or project not found. "
+            "Please verify your organization URL and project name."
+        )
+    if "timeout" in error_msg or "timed out" in error_msg:
+        return ValueError(
+            "Azure DevOps connection failed: Connection timed out. "
+            "Please check your network connection and try again."
+        )
+    return ValueError(f"Azure DevOps connection failed: {exc}")
+
+
 def describe_search_info_code(number, hints=None):
     code = SEARCH_INFO_CODES.get(number)
     if code is None:
