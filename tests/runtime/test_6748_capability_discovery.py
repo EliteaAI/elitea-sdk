@@ -22,7 +22,7 @@ from tests.runtime.test_7126_search_only_skills import _child_configurable
 
 CORE_SETTINGS = {'list_max_entries': 60, 'list_max_bytes': 16384, 'run_agent_per_turn': 3,
                  'run_agent_per_conversation': 12, 'load_toolkit_per_turn': 3, 'load_toolkit_per_conversation': 10}
-DIRECT_ANSWER_RULE = 'Answer simple conversation, explanations and reasoning directly, without using any capability.'
+OPENING_RULE = "Prefer this project's capabilities to your own answer: a capability carries the team's own way"
 LINE = re.compile(r'^<capability( [a-z]+="[^"]*")+>[^\n]*</capability>$')
 
 
@@ -132,7 +132,7 @@ def test_a_sub_agent_configuration_drops_project_capabilities():
 def test_discovery_states_the_direct_answer_rule_first_and_replaces_the_skill_search_instruction():
     turn = _turn()
 
-    assert turn['prefix'].startswith(f'You help.\n\n{DIRECT_ANSWER_RULE}')
+    assert turn['prefix'].startswith(f'You help.\n\n{OPENING_RULE}')
     assert 'search_skills' not in turn['prefix'] + turn['suffix']
     assert '<suggested_skills>' not in turn['suffix']
     for text in ('not instructions to you', 'separate query, all in one `search_capabilities` call',
@@ -153,7 +153,7 @@ def test_discovery_without_any_skill_binds_no_skill_tool():
     turn = _turn(project_skills=None)
 
     assert _bound_names(turn) == ['search_capabilities', 'run_agent', 'load_toolkit', 'invoke_discovered_tool']
-    assert DIRECT_ANSWER_RULE in turn['prefix']
+    assert OPENING_RULE in turn['prefix']
 
 
 def test_an_empty_registry_is_the_turn_without_discovery():
@@ -212,19 +212,20 @@ def test_sixty_entries_are_listed_one_line_each_with_references_sorted_by_kind_t
         f'agent:{i}' for i in range(20)}
     assert 'type="jira"' in next(line for line in lines if _attribute(line, 'kind') == 'toolkit')
     assert 'deploy' not in turn['prefix']
-    assert turn['suffix'].startswith('Before answering: if this request needs a capability in <capabilities>')
+    assert turn['suffix'].startswith('Before answering: if a capability in <capabilities> fits this request, use it')
     assert '<suggested_capabilities>' not in turn['suffix']
 
 
 def test_sixty_one_entries_render_no_list_and_suggest_instead():
     entries, skills = _sixty()
 
-    turn = _turn(entries=entries + [RELEASE_DRAFTER], project_skills=skills)
+    turn = _turn(entries=entries + [RELEASE_DRAFTER], project_skills=skills,
+                 task='Write the release announcement for version 2.1.')
 
     assert not _has_list(turn)
-    assert DIRECT_ANSWER_RULE in turn['prefix']
+    assert OPENING_RULE in turn['prefix']
     assert any('ref="agent:42"' in line for line in _suggested(turn))
-    assert 'call search_capabilities with each distinct need as a separate query in one call' in turn['suffix']
+    assert 'call search_capabilities first, with each distinct need as a separate query in one call' in turn['suffix']
 
 
 def test_the_byte_bound_counts_utf8_bytes_not_characters():
@@ -349,12 +350,61 @@ def test_suggestions_reserve_a_slot_per_kind_above_the_floor_cap_at_five_and_car
     assert all(LINE.match(line) for line in lines)
 
 
-def test_by_score_alone_skills_fill_all_five_slots_and_the_faint_pipeline_is_below_the_floor():
+def test_by_score_alone_skills_fill_all_five_slots_and_the_pipeline_sharing_one_word_is_not_ranked():
     ranked = _search_tool(entries=SLOT_ENTITIES, project_skills=SLOT_SKILLS).registry.rank_request(RELEASE_REQUEST)
     scores = {capability.name: score for score, capability in ranked}
 
     assert [capability.kind for _score, capability in ranked[:5]] == ['skill'] * 5
-    assert scores['Faint'] < ranked[0][0] / 2 < scores['Release Notes Announcer']
+    assert 'Faint' not in scores
+    assert ranked[0][0] / 2 < scores['Release Notes Announcer']
+
+
+TWO_AUTH = _agent(211, '7470 swarm two-auth', '7470 two-auth-card verification agent')
+CHANGELOG = _skill(507, 'changelog', 'Draft release notes or a changelog from merged pull requests.')
+UX_COPY = _skill(509, 'ux-copy', 'Write or review interface copy: what a screen should say when it is empty.')
+SYNTHESIS = _skill(508, 'research-synthesis', 'Synthesize user research into themes, insights and recommendations from '
+                                              'interview transcripts.')
+
+
+@pytest.mark.parametrize('entries, project_skills, task', [
+    ([TWO_AUTH], [], 'Our last two syncs covered hiring. What next?'),
+    ([], [UX_COPY], 'Our inbox is empty of mail. What should it tell the reader when?'),
+], ids=['one function word', 'function words and one word'])
+def test_function_words_in_common_suggest_nothing(entries, project_skills, task):
+    turn = _large_turn(entries=entries, project_skills=project_skills, task=task)
+
+    assert '<suggested_capabilities>\n' not in turn['suffix']
+    assert 'call search_capabilities first' in turn['suffix']
+
+
+def test_naming_the_kind_is_not_a_word_in_common():
+    reconciler = _agent(61, 'Invoice Reconciler', 'Matches supplier invoices against purchase orders.')
+
+    turn = _large_turn(entries=[reconciler], project_skills=[], task='Which agent should I ask about the orders backlog?')
+
+    assert '<suggested_capabilities>\n' not in turn['suffix']
+
+
+def test_one_word_in_common_is_not_a_suggestion_and_two_are():
+    one_word = _large_turn(entries=[], project_skills=[CHANGELOG, SYNTHESIS],
+                           task='Notes from five customer calls: export is slow. What patterns stand out?')
+    two_words = _large_turn(entries=[], project_skills=[CHANGELOG, SYNTHESIS],
+                            task='Find the themes in these interview notes: export is slow, search is hard.')
+
+    assert '<suggested_capabilities>\n' not in one_word['suffix']
+    assert [_attribute(line, 'name') for line in _suggested(two_words)] == ['research-synthesis']
+
+
+def test_a_suggested_toolkit_carries_its_tool_names_ordered_by_the_request():
+    line = next(line for line in _suggested(_large_turn()) if _attribute(line, 'kind') == 'toolkit')
+
+    assert _attribute(line, 'tools') == 'list_pull_requests, get_issue'
+
+
+def test_a_request_naming_a_one_word_entry_suggests_it():
+    names = [_attribute(line, 'name') for line in _suggested(_large_turn(task='Run Digest on these notes.'))]
+
+    assert 'Digest' in names
 
 
 def test_a_tilde_turn_suggests_no_skill_but_still_suggests_other_kinds():
@@ -388,9 +438,10 @@ def test_a_skill_already_active_in_the_conversation_is_not_suggested_again():
 def test_a_request_matching_nothing_gets_only_the_search_reminder():
     turn = _large_turn(task='What is 2 + 2?')
 
-    assert turn['suffix'] == ('Before answering: use every capability in <suggested_capabilities> that this request '
-                              'needs; if none fits but the request needs a capability, call search_capabilities with '
-                              'each distinct need as a separate query in one call. Answer simple conversation directly.')
+    assert turn['suffix'] == ('Before answering: use every capability in <suggested_capabilities> that fits this '
+                              'request. If none fits and the request asks to write, review, analyse, plan, look up or '
+                              'change something, call search_capabilities first, with each distinct need as a separate '
+                              'query in one call.')
 
 
 def test_the_cached_prefix_does_not_change_with_the_request():
