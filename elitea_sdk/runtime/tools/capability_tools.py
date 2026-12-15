@@ -263,10 +263,11 @@ class CapabilityRegistry:
 
     @cached_property
     def _words(self) -> dict:
-        """``{entry identity: (its distinct words, the words of its name)}``, as a suggestion query reads them."""
+        """``{entry identity: (its distinct words but its kind, the words of its name)}``, as a suggestion query reads them."""
         return {
-            id(capability): (frozenset(build_suggestion_query(f'{capability.name} {capability.composed_text()}').split()),
-                             frozenset(build_suggestion_query(capability.name).split()))
+            id(capability): (frozenset(build_suggestion_query(' '.join(filter(None, (
+                capability.name, capability.description, capability.toolkit_type, *capability.tool_names)))).split()),
+                frozenset(build_suggestion_query(capability.name).split()))
             for capability in self.capabilities
         }
 

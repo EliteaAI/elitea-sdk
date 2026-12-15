@@ -377,6 +377,14 @@ def test_function_words_in_common_suggest_nothing(entries, project_skills, task)
     assert 'call search_capabilities first' in turn['suffix']
 
 
+def test_naming_the_kind_is_not_a_word_in_common():
+    reconciler = _agent(61, 'Invoice Reconciler', 'Matches supplier invoices against purchase orders.')
+
+    turn = _large_turn(entries=[reconciler], project_skills=[], task='Which agent should I ask about the orders backlog?')
+
+    assert '<suggested_capabilities>\n' not in turn['suffix']
+
+
 def test_one_word_in_common_is_not_a_suggestion_and_two_are():
     one_word = _large_turn(entries=[], project_skills=[CHANGELOG, SYNTHESIS],
                            task='Notes from five customer calls: export is slow. What patterns stand out?')
