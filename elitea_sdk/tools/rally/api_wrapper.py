@@ -106,14 +106,19 @@ class RallyApiWrapper(BaseToolApiWrapper):
                     "Either user and password or api_key must be defined to establish connection with Rally.")
             # pyral builds 'https://<server>/slm/...' itself, so it needs a bare host
             values['server'] = normalize_host(values.get('server'))
-            # Set up connection to Rally
-            cls._client = Rally(server=values['server'], user=values.get('username'), password=values.get('password'),
-                                apikey=values.get('api_key'), workspace=values.get('workspace'),
-                                project=values.get('project'))
         except Exception as e:
             raise ToolException(f"Failed to connect to Rally: {e}")
-
         return values
+
+    @model_validator(mode='after')
+    def connect_client(self):
+        """Build this instance's Rally client; on the class, the last toolkit built would replace the client of every other one (#7987)."""
+        try:
+            self._client = Rally(server=self.server, user=self.username, password=(self.password.get_secret_value() if self.password else None),
+                                 apikey=(self.api_key.get_secret_value() if self.api_key else None), workspace=self.workspace, project=self.project)
+        except Exception as e:
+            raise ToolException(f"Failed to connect to Rally: {e}")
+        return self
 
     # Tool declaration
     @tool_group('read')

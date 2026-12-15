@@ -1863,19 +1863,17 @@ class FigmaApiWrapper(NonCodeIndexerToolkit):
         return super().validate_toolkit(values)
 
     @model_validator(mode="after")
-    @classmethod
-    def validate_toolkit(cls, values):
-        token = values.token.get_secret_value() if values.token else None
-        oauth2 = values.oauth2.get_secret_value() if values.oauth2 else None
-        global_regexp = values.global_regexp
+    def validate_toolkit(self):
+        """Check the regex and build this instance's Figma client; on the class, the last toolkit built would replace the client of every other one (#7987)."""
+        token = self.token.get_secret_value() if self.token else None
+        oauth2 = self.oauth2.get_secret_value() if self.oauth2 else None
+        global_regexp = self.global_regexp
 
         if global_regexp is None:
             logging.warning("No regex pattern provided. Skipping regex compilation.")
-            cls.global_regexp = None
         else:
             try:
                 re.compile(global_regexp)
-                cls.global_regexp = global_regexp
             except re.error as e:
                 msg = f"Failed to compile regex pattern: {str(e)}"
                 logging.error(msg)
@@ -1883,10 +1881,10 @@ class FigmaApiWrapper(NonCodeIndexerToolkit):
 
         try:
             if token:
-                cls._client = EliteAFigmaPy(token=token, oauth2=False)
+                self._client = EliteAFigmaPy(token=token, oauth2=False)
                 logging.info("Authenticated with Figma token")
             elif oauth2:
-                cls._client = EliteAFigmaPy(token=oauth2, oauth2=True)
+                self._client = EliteAFigmaPy(token=oauth2, oauth2=True)
                 logging.info("Authenticated with OAuth2 token")
             else:
                 raise ToolException("You have to define Figma token.")
@@ -1896,7 +1894,7 @@ class FigmaApiWrapper(NonCodeIndexerToolkit):
             logging.error(msg)
             raise ToolException(msg)
 
-        return values
+        return self
 
     @staticmethod
     def process_output(func):

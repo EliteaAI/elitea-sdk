@@ -2,7 +2,7 @@ import logging
 import subprocess
 from typing import Tuple, Dict, List, Optional, Any
 
-from pydantic import model_validator, create_model, Field, PrivateAttr
+from pydantic import create_model, Field
 
 from ...elitea_base import BaseToolApiWrapper
 
@@ -10,14 +10,6 @@ logger = logging.getLogger(__name__)
 
 class PythonLinter(BaseToolApiWrapper):
     error_codes: str
-    _client: Optional['PythonLinter'] = PrivateAttr()
-
-    @model_validator(mode='before')
-    @classmethod
-    def validate_toolkit(cls, values):
-        error_codes = values.get('error_codes')
-        cls._client = cls(error_codes=error_codes)
-        return values
 
     def lint_code_diff(self, old_content: str, new_content: str) -> Tuple[bool, str]:
         """Lint the given code content."""

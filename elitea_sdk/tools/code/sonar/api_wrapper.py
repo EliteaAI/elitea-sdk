@@ -26,10 +26,15 @@ class SonarApiWrapper(BaseToolApiWrapper):
         sonar_project_name = values.get('sonar_project_name')
         if not url or not sonar_token or not sonar_project_name:
             raise ValueError("SonarQube credentials are not provided properly.")
-        cls._client = requests.Session()
-        cls._client.auth = (sonar_token, '')
         values['url'] = url
         return values
+
+    @model_validator(mode='after')
+    def connect_client(self):
+        """Build this instance's SonarQube session; on the class, the last toolkit built would replace the client of every other one (#7987)."""
+        self._client = requests.Session()
+        self._client.auth = (self.sonar_token.get_secret_value(), '')
+        return self
 
     @tool_group('read')
     def get_sonar_data(self, relative_url: str, params: str = None) -> str:

@@ -2,7 +2,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 import googlemaps
-from pydantic import create_model, Field, field_validator, PrivateAttr, SecretStr
+from pydantic import create_model, Field, model_validator, PrivateAttr, SecretStr
 
 from ..elitea_base import BaseToolApiWrapper
 from ..utils.tool_groups import tool_group, with_tool_groups
@@ -16,12 +16,12 @@ class GooglePlacesAPIWrapper(BaseToolApiWrapper):
     results_count: Optional[int] = None
     _client: Optional[googlemaps.Client] = PrivateAttr()
 
-    @field_validator('api_key', mode="before")
-    @classmethod
-    def validate_toolkit(cls, api_key: Optional[str]) -> Optional[str]:
-        if api_key:
-            cls._client = googlemaps.Client(key=api_key)
-        return api_key
+    @model_validator(mode='after')
+    def connect_client(self):
+        """Build this instance's Google Maps client; on the class, the last toolkit built would replace the client of every other one (#7987)."""
+        if self.api_key:
+            self._client = googlemaps.Client(key=self.api_key.get_secret_value())
+        return self
 
     @tool_group('read')
     def places(self, query: str) -> str:

@@ -55,20 +55,24 @@ class AzureSearchApiWrapper(BaseToolApiWrapper):
             raise ValueError("Endpoint is required.")
         if not values.get('index_name'):
             raise ValueError("Index name is required.")
-        
-        cls._client = SearchClient(
-            endpoint=values['endpoint'],
-            index_name=values['index_name'],
-            credential=AzureKeyCredential(values['api_key'])
-        )
-        if values.get('openai_api_key') and values.get('model_name'):
-            cls._AzureOpenAIClient = AzureOpenAIEmbeddings(
-                model=values['model_name'],
-                api_version=values['api_version'],
-                azure_endpoint=values['api_base'],
-                api_key=values['openai_api_key'],
-            )
         return values
+
+    @model_validator(mode='after')
+    def connect_clients(self):
+        """Build this instance's search and embedding clients; on the class, the last toolkit built would replace the client of every other one (#7987)."""
+        self._client = SearchClient(
+            endpoint=self.endpoint,
+            index_name=self.index_name,
+            credential=AzureKeyCredential(self.api_key.get_secret_value())
+        )
+        if self.openai_api_key and self.model_name:
+            self._AzureOpenAIClient = AzureOpenAIEmbeddings(
+                model=self.model_name,
+                api_version=self.api_version,
+                azure_endpoint=self.api_base,
+                api_key=self.openai_api_key.get_secret_value(),
+            )
+        return self
 
     @tool_group('read')
     def text_search(self, search_text: str, limit: Optional[int] = -1, order_by: Optional[List[str]] = None, selected_fields: Optional[list] = []) -> List[Dict]:
