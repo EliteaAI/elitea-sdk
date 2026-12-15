@@ -17,17 +17,18 @@ class AWSToolConfig(BaseToolApiWrapper):
     @model_validator(mode='before')
     @classmethod
     def validate_toolkit(cls, values):
-        region = values.get('region')
-        access_key_id = values.get('access_key_id')
-        secret_access_key = values.get('secret_access_key')
-        client_config = Config(region_name=region)
-        cls._client = boto3.client(
-            'service',
-            aws_access_key_id=access_key_id,
-            aws_secret_access_key=secret_access_key,
-            config=client_config
-        )
         return values
+
+    @model_validator(mode='after')
+    def connect_client(self):
+        """Build this instance's AWS client; on the class, the last toolkit built would replace the client of every other one (#7987)."""
+        self._client = boto3.client(
+            'service',
+            aws_access_key_id=self.access_key_id,
+            aws_secret_access_key=(self.secret_access_key.get_secret_value() if self.secret_access_key else None),
+            config=Config(region_name=self.region)
+        )
+        return self
 
     @tool_group('execute')
     def execute_aws(self, query: Union[str, Dict[str, Any]]):

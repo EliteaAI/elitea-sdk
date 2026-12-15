@@ -17,18 +17,21 @@ class KubernetesApiWrapper(BaseToolApiWrapper):
     @model_validator(mode='before')
     @classmethod
     def validate_toolkit(cls, values):
-        url = values.get('url')
-        token = values.get('token')
-        if url and token:
+        return values
+
+    @model_validator(mode='after')
+    def connect_client(self):
+        """Build this instance's Kubernetes client; on the class, the last toolkit built would replace the client of every other one (#7987)."""
+        if self.url and self.token:
             configuration = client.Configuration()
-            configuration.host = url
+            configuration.host = self.url
             configuration.verify_ssl = False
-            configuration.api_key = {'authorization': 'Bearer ' + token}
-            cls._client = client.CoreV1Api(client.ApiClient(configuration))
+            configuration.api_key = {'authorization': 'Bearer ' + self.token.get_secret_value()}
+            self._client = client.CoreV1Api(client.ApiClient(configuration))
         else:
             k8s_config.load_kube_config()
-            cls._client = client.CoreV1Api()
-        return values
+            self._client = client.CoreV1Api()
+        return self
 
     @tool_group('execute')
     def execute_kubernetes(self, method: str, suburl: str, body: Optional[Union[str, Dict[str, Any]]] = None, headers: Optional[Union[str, Dict[str, Any]]] = None) -> str:

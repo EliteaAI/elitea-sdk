@@ -27,20 +27,22 @@ class ZephyrEssentialApiWrapper(NonCodeIndexerToolkit):
     index_source_type = "zephyr_essential"
     index_item_labels = ('test case', 'test cases')
     token: SecretStr
+    base_url: Optional[str] = None
     _client: ZephyrEssentialAPI = PrivateAttr()
 
     @model_validator(mode='before')
     @classmethod
     def validate_toolkit(cls, values):
-        base_url = values.get("base_url", "https://prod-api.zephyr4jiracloud.com/v2")
-        token = values.get("token", None)
-        if not token:
+        if not values.get("token"):
             raise ValueError("token is required.")
-        cls._client = ZephyrEssentialAPI(
-            base_url=base_url,
-            token=token
-        )
         return super().validate_toolkit(values)
+
+    @model_validator(mode='after')
+    def connect_client(self):
+        """Build this instance's Zephyr Essential client; on the class, the last toolkit built would replace the client of every other one (#7987)."""
+        base_url = self.base_url or "https://prod-api.zephyr4jiracloud.com/v2"
+        self._client = ZephyrEssentialAPI(base_url=base_url, token=self.token.get_secret_value())
+        return self
 
     @tool_group('read')
     def list_test_cases(self, project_key: Optional[str] = None, folder_id: Optional[str] = None, max_results: int = None, start_at: int = None):

@@ -37,10 +37,13 @@ class ZephyrApiWrapper(NonCodeIndexerToolkit):
     @model_validator(mode='before')
     @classmethod
     def validate_toolkit(cls, values):
-        base_url = values.get('base_url')
-        token = values.get('token')
-        cls._client = ZephyrClient(base_url=base_url, token=token)
         return super().validate_toolkit(values)
+
+    @model_validator(mode='after')
+    def connect_client(self):
+        """Build this instance's Zephyr Enterprise client; on the class, the last toolkit built would replace the client of every other one (#7987)."""
+        self._client = ZephyrClient(base_url=self.base_url, token=self.token.get_secret_value())
+        return self
 
     @tool_group('read')
     def get_test_case(self, testcase_id: str):

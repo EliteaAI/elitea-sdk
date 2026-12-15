@@ -542,11 +542,14 @@ class TestrailAPIWrapper(NonCodeIndexerToolkit):
                 "`pip install testrail_api`"
             )
 
-        url = values["url"] = normalize_base_url(values["url"])
-        password = values.get("password")
-        email = values.get("email")
-        cls._client = TestRailAPI(url, email, password)
+        values["url"] = normalize_base_url(values["url"])
         return super().validate_toolkit(values)
+
+    @model_validator(mode="after")
+    def connect_client(self):
+        """Build this instance's TestRail client; on the class, the last toolkit built would replace the client of every other one (#7987)."""
+        self._client = TestRailAPI(self.url, self.email, (self.password.get_secret_value() if self.password else None))
+        return self
 
     @staticmethod
     def _format_status_error(e: StatusCodeError) -> str:

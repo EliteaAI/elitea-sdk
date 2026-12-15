@@ -16,11 +16,11 @@ class OpenApiWrapper(BaseModel):
     api_key: str
     _client: Optional[urllib3.PoolManager] = PrivateAttr()
 
-    @model_validator(mode='before')
-    @classmethod
-    def validate_toolkit(cls, values):
-        cls._client = urllib3.PoolManager()
-        return values
+    @model_validator(mode='after')
+    def connect_client(self):
+        """Build this instance's HTTP pool; on the class, the last toolkit built would replace the client of every other one (#7987)."""
+        self._client = urllib3.PoolManager()
+        return self
 
     def invoke_rest_api_by_spec(self, method: str, url: str, headers: str = "", fields: str = "", body: str = "") -> str:
         """

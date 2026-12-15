@@ -21,13 +21,15 @@ class AzureApiWrapper(BaseToolApiWrapper):
     @model_validator(mode='before')
     @classmethod
     def validate_toolkit(cls, values):
-        subscription_id = values.get('subscription_id')
-        tenant_id = values.get('tenant_id')
-        client_id = values.get('client_id')
-        client_secret = values.get('client_secret')
-        cls._credentials = ClientSecretCredential(tenant_id=tenant_id, client_id=client_id, client_secret=client_secret)
-        cls._client = ResourceManagementClient(cls._credentials, subscription_id)
         return values
+
+    @model_validator(mode='after')
+    def connect_client(self):
+        """Build this instance's Azure credentials and client; on the class, the last toolkit built would replace the client of every other one (#7987)."""
+        self._credentials = ClientSecretCredential(tenant_id=self.tenant_id, client_id=self.client_id,
+                                                   client_secret=self.client_secret.get_secret_value())
+        self._client = ResourceManagementClient(self._credentials, self.subscription_id)
+        return self
 
     @tool_group('execute')
     def execute(self, method: str, url: str, optional_args: Optional[Union[str, Dict[str, Any]]] = None):

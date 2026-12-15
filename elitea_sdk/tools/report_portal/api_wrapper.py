@@ -63,11 +63,13 @@ class ReportPortalApiWrapper(BaseToolApiWrapper):
     @model_validator(mode='before')
     @classmethod
     def validate_toolkit(cls, values):
-        endpoint = values.get('endpoint')
-        api_key = values.get('api_key')
-        project = values.get('project')
-        cls._client = RPClient(endpoint=endpoint, api_key=api_key, project=project)
         return values
+
+    @model_validator(mode='after')
+    def connect_client(self):
+        """Build this instance's ReportPortal client; on the class, the last toolkit built would replace the client of every other one (#7987)."""
+        self._client = RPClient(endpoint=self.endpoint, api_key=self.api_key.get_secret_value(), project=self.project)
+        return self
 
     @tool_group('read')
     def get_extended_launch_data_as_raw(self, launch_id: str, format: str = 'html') -> str | None:

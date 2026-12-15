@@ -50,13 +50,14 @@ class ZephyrV1ApiWrapper(BaseToolApiWrapper):
     @model_validator(mode='before')
     @classmethod
     def validate_toolkit(cls, values):
-        base_url = values['base_url']
-        username = values['username']
-        password = values['password']
-        cls._client = Zephyr(base_url=base_url,
-                                  username=username,
-                                  password=password)
         return values
+
+    @model_validator(mode='after')
+    def connect_client(self):
+        """Build this instance's Zephyr client; on the class, the last toolkit built would replace the client of every other one (#7987)."""
+        self._client = Zephyr(base_url=self.base_url, username=self.username,
+                              password=self.password.get_secret_value())
+        return self
 
     def _parse_test_steps(self, test_steps) -> List[dict]:
         parsed = []

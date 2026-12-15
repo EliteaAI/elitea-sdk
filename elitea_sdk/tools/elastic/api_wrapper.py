@@ -27,13 +27,14 @@ class ELITEAElasticApiWrapper(BaseToolApiWrapper):
             raise ImportError(
                 "'elasticsearch' package is not installed. Please install it using `pip install elasticsearch`."
             )
-        url = values['url']
-        api_key = values.get('api_key')
-        if api_key:
-            cls._client = Elasticsearch(url, api_key=api_key, verify_certs=False, ssl_show_warn=False)
-        else:
-            cls._client = Elasticsearch(url, verify_certs=False, ssl_show_warn=False)
         return values
+
+    @model_validator(mode='after')
+    def connect_client(self):
+        """Build this instance's Elasticsearch client; on the class, the last toolkit built would replace the client of every other one (#7987)."""
+        auth = {'api_key': self.api_key} if self.api_key else {}
+        self._client = Elasticsearch(self.url, **auth, verify_certs=False, ssl_show_warn=False)
+        return self
 
     @tool_group('read')
     def search_elastic_index(self, index: str, query: str):

@@ -25,12 +25,14 @@ class ZephyrSquadApiWrapper(BaseToolApiWrapper):
             raise ValueError("access_key is required.")
         if not secret_key:
             raise ValueError("secret_key is required.")
-        cls._client = ZephyrSquadCloud(
-            account_id=account_id,
-            access_key=access_key,
-            secret_key=secret_key
-        )
         return values
+
+    @model_validator(mode='after')
+    def connect_client(self):
+        """Build this instance's Zephyr Squad client; on the class, the last toolkit built would replace the client of every other one (#7987)."""
+        self._client = ZephyrSquadCloud(account_id=self.account_id, access_key=self.access_key,
+                                        secret_key=self.secret_key.get_secret_value())
+        return self
 
     @tool_group('read')
     def get_test_step(self, issue_id, step_id, project_id):

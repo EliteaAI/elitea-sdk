@@ -141,19 +141,25 @@ class AdvancedJiraMiningWrapper(BaseModel):
                 "`atlassian` package not found, please run "
                 "`pip install atlassian-python-api`"
             )
-        url = values['jira_base_url']
-        model_type = values['model_type']
-        api_key = values.get('jira_api_key')
-        username = values.get('jira_username')
-        token = values.get('jira_token')
-        is_cloud = values.get('is_jira_cloud')
-        if token:
-            cls._client = Jira(url=url, token=token, cloud=is_cloud, verify_ssl=values['verify_ssl'])
-        else:
-            cls._client = Jira(url=url, username=username, password=api_key, cloud=is_cloud,
-                               verify_ssl=values['verify_ssl'])
-        cls._llm = values['llm']
         return values
+
+    def __init__(self, **data):
+        llm = data.pop('llm', None)  # not a model field, so the after validator cannot read it
+        super().__init__(**data)
+        self._llm = llm
+
+    @model_validator(mode='after')
+    def connect_client(self):
+        """Build this instance's Jira client; on the class, the last toolkit built would replace the client of every other one (#7987)."""
+        from atlassian import Jira
+        if self.jira_token:
+            self._client = Jira(url=self.jira_base_url, token=self.jira_token.get_secret_value(),
+                                cloud=self.is_jira_cloud, verify_ssl=self.verify_ssl)
+        else:
+            api_key = self.jira_api_key.get_secret_value() if self.jira_api_key else None
+            self._client = Jira(url=self.jira_base_url, username=self.jira_username, password=api_key,
+                                cloud=self.is_jira_cloud, verify_ssl=self.verify_ssl)
+        return self
 
     def __zip_directory(self, folder_path, output_path):
         """
