@@ -7,6 +7,7 @@ from pydantic import Field, SecretStr, create_model
 
 from ..elitea_base import BaseToolApiWrapper
 from ..utils.tool_groups import tool_group, with_tool_groups
+from ...runtime.utils.auth_refresh import platform_token_fetcher
 from ...configurations.dataverse import (
     DataverseError, DataverseLoginRequired, build_login_required, dataverse_get, dataverse_patch,
     dataverse_post,
@@ -96,21 +97,26 @@ class DataverseApiWrapper(BaseToolApiWrapper):
     url: Optional[str] = None
     tenant_id: Optional[str] = None
     client_id: Optional[str] = None
-    client_secret: Optional[SecretStr] = None
-    refresh_token: Optional[SecretStr] = None
     access_token: Optional[SecretStr] = None
     configuration_uuid: Optional[str] = None
     configuration_project_id: Optional[int] = None
     # Set by the tool loader (_inject_toolkit_id); the chat sign-in reads the client secret by it
     toolkit_id: Optional[int] = None
+    elitea: Optional[Any] = Field(default=None, exclude=True)
 
     def _settings(self) -> dict:
         return {
             "url": self.url, "tenant_id": self.tenant_id, "client_id": self.client_id,
-            "client_secret": self.client_secret, "refresh_token": self.refresh_token,
             "access_token": self.access_token, "configuration_uuid": self.configuration_uuid,
             "configuration_project_id": self.configuration_project_id,
+            # #7918: a rejected token is renewed by the platform; the refresh token never reaches the run
+            "token_fetcher": platform_token_fetcher(self.elitea, self.configuration_uuid),
+            "on_token": self._keep_token,
         }
+
+    def _keep_token(self, token: str) -> None:
+        # Later calls start with the renewed token, not another 401
+        object.__setattr__(self, "access_token", SecretStr(token))
 
     def _login_required(self, error: DataverseLoginRequired) -> ToolException:
         """The sign-in signal that opens the Login popup (a schedule run waits for its owner).
@@ -122,8 +128,9 @@ class DataverseApiWrapper(BaseToolApiWrapper):
             return ToolException(str(signal))
         signal.tool_name = None  # the runner names the leaf tool
         signal.toolkit_id = self.toolkit_id
-        # Masked marker: the chat sign-in window skips the secret field, the proxy reads it by toolkit id
-        if self.toolkit_id is not None and self.client_secret and self.client_secret.get_secret_value():
+        # Masked marker: the chat sign-in window skips the secret field, the proxy reads it by toolkit id.
+        # The credential always has one (required field), but #7918 keeps it out of the run
+        if self.toolkit_id is not None:
             signal.resource_metadata["provided_settings"]["mcp_client_secret"] = "****"
         return signal
 

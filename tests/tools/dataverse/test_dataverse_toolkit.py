@@ -1,7 +1,7 @@
-"""Dataverse (OneCRM) toolkit: refresh-token auth, token cache, URL/argument guards and error mapping.
+"""Dataverse (OneCRM) toolkit: platform-issued token auth, URL/argument guards and error mapping.
 
-All HTTP is faked: `requests.post` stands in for the Entra token endpoint (via the SDK's
-refresh_oauth_token) and `requests.get` for the Dataverse Web API.
+Since #7918 the run gets only an access token from the platform and asks the platform again on a 401;
+it never calls Entra. `requests.post` (Entra) is faked to prove that, `requests.request` is the Web API.
 """
 import pytest
 from langchain_core.tools import ToolException
@@ -15,7 +15,7 @@ ORG = "https://onecrmepam.crm4.dynamics.com"
 RECORD_ID = "4bc255b0-be02-467c-9f6e-bdcff31242db"
 SETTINGS = {
     "url": ORG, "tenant_id": "b41b72d0-4e9f-4c26-8a69-f949f367c91d",
-    "client_id": "client-1", "client_secret": "secret-1", "refresh_token": "refresh-1",
+    "client_id": "client-1", "client_secret": "secret-1", "access_token": "at-1",
 }
 
 
@@ -51,9 +51,8 @@ def http(monkeypatch):
 
     monkeypatch.setattr("elitea_sdk.runtime.utils.mcp_oauth.requests.post", fake_post)
     monkeypatch.setattr(dv.requests, "request", fake_request)
-    dv._token_cache.clear()
     yield State
-    dv._token_cache.clear()
+    assert State.token_calls == []   # the run never redeems a refresh token itself
 
 
 def tools(settings=None):
@@ -61,58 +60,23 @@ def tools(settings=None):
     return {t.name: t for t in kit.get_tools()}
 
 
-def test_check_connection_refreshes_with_dataverse_scope(http):
+def test_check_connection_calls_who_am_i_with_the_issued_token(http):
     assert DataverseConfiguration.check_connection(SETTINGS) is None
-    call = http.token_calls[0]
-    assert call["url"] == f"https://login.microsoftonline.com/{SETTINGS['tenant_id']}/oauth2/v2.0/token"
-    assert call["data"]["grant_type"] == "refresh_token"
-    assert call["data"]["scope"] == f"{ORG}/user_impersonation offline_access"
-    assert call["data"]["client_secret"] == "secret-1"
     assert http.api_calls[0]["url"] == f"{ORG}/api/data/v9.2/WhoAmI"
     assert http.api_calls[0]["headers"]["Authorization"] == "Bearer at-1"
 
 
-def test_access_token_is_cached_between_calls(http):
-    t = tools()
-    t["who_am_i"].run({})
-    t["who_am_i"].run({})
-    assert len(http.token_calls) == 1
-    assert len(http.api_calls) == 2
+def test_the_toolkit_gets_no_refresh_token_or_client_secret(http):
+    # #7918 AC: the runtime settings carry only the access token
+    wrapper = tools({**SETTINGS, "refresh_token": "refresh-1"})["who_am_i"].api_wrapper
+    assert not hasattr(wrapper, "refresh_token") or getattr(wrapper, "refresh_token", None) is None
+    assert getattr(wrapper, "client_secret", None) is None
+    assert "refresh-1" not in repr(wrapper.model_dump()) and "secret-1" not in repr(wrapper.model_dump())
 
 
-def test_expired_cached_token_is_refreshed(http, monkeypatch):
-    clock = [1000.0]
-    monkeypatch.setattr(dv.time, "time", lambda: clock[0])
-    dv.get_access_token(SETTINGS)
-    clock[0] += 3600 - dv.TOKEN_SKEW_SECONDS + 1
-    dv.get_access_token(SETTINGS)
-    assert len(http.token_calls) == 2
-
-
-def test_wrong_client_secret_is_a_plain_error(http):
-    http.token_response = FakeResponse(401, {"error": "invalid_client",
-                                             "error_description": "AADSTS7000215: Invalid client secret provided"})
-    message = DataverseConfiguration.check_connection(SETTINGS)
-    assert "client secret is wrong or expired" in message
-    assert "refresh-1" not in message and "secret-1" not in message
-
-
-@pytest.mark.parametrize("error, expected", [
-    ("AADSTS65001: The user or administrator has not consented", "no consent for Dataverse"),
-    ("AADSTS700082: The refresh token has expired due to inactivity", "expired or was revoked"),
-])
-def test_expired_or_unconsented_login_asks_ui_to_log_in_again(http, error, expected):
-    # An unusable refresh token must reopen the Login popup rather than show a dead-end error
-    http.token_response = FakeResponse(400, {"error": "invalid_grant", "error_description": error})
+def test_missing_token_requests_login_with_entra_endpoints(http):
     with pytest.raises(McpAuthorizationRequired) as exc:
-        DataverseConfiguration.check_connection({**SETTINGS, "configuration_uuid": "uuid-1"})
-    assert expected in str(exc.value)
-    assert "refresh-1" not in str(exc.value.to_dict())
-
-
-def test_missing_refresh_token_requests_login_with_entra_endpoints(http):
-    with pytest.raises(McpAuthorizationRequired) as exc:
-        DataverseConfiguration.check_connection({**SETTINGS, "refresh_token": None, "configuration_uuid": "uuid-1"})
+        DataverseConfiguration.check_connection({**SETTINGS, "access_token": None, "configuration_uuid": "uuid-1"})
     meta = exc.value.resource_metadata
     authority = f"https://login.microsoftonline.com/{SETTINGS['tenant_id']}"
     assert meta["authorization_servers"] == [authority]
@@ -125,10 +89,9 @@ def test_missing_refresh_token_requests_login_with_entra_endpoints(http):
     assert "mcp_client_secret" not in meta["provided_settings"]
     assert meta["provided_settings"]["credential_type"] == "dataverse"
     assert "secret-1" not in str(exc.value.to_dict())
-    assert http.token_calls == []
 
 
-LOGGED_OUT = {**SETTINGS, "refresh_token": None, "configuration_uuid": "uuid-1"}
+LOGGED_OUT = {**SETTINGS, "access_token": None, "configuration_uuid": "uuid-1"}
 
 
 def _sign_in_signal(settings, toolkit_id):
@@ -185,30 +148,11 @@ def test_sign_in_signal_without_a_toolkit_id_leaves_it_empty(http):
     assert exc.value.toolkit_id is None
 
 
-@pytest.mark.parametrize("error", [
-    "AADSTS65001: The user or administrator has not consented",
-    "AADSTS700082: The refresh token has expired due to inactivity",
-])
-def test_tool_call_with_expired_login_asks_for_a_sign_in(http, error):
-    http.token_response = FakeResponse(400, {"error": "invalid_grant", "error_description": error})
-    with pytest.raises(McpAuthorizationRequired) as exc:
-        tools({**SETTINGS, "configuration_uuid": "uuid-1"})["who_am_i"].run({})
-    assert "refresh-1" not in str(exc.value.to_dict())
-
-
 def test_update_record_without_login_asks_for_a_sign_in(http):
     with pytest.raises(McpAuthorizationRequired):
         tools(LOGGED_OUT)["update_record"].run({"entity_set": "accounts", "record_id": RECORD_ID,
                                                  "fields": {"name": "x"}})
     assert http.api_calls == []
-
-
-def test_tool_call_with_wrong_client_secret_stays_a_plain_error(http):
-    http.token_response = FakeResponse(401, {"error": "invalid_client",
-                                             "error_description": "AADSTS7000215: Invalid client secret provided"})
-    with pytest.raises(ToolException, match="client secret is wrong") as exc:
-        tools(SETTINGS)["who_am_i"].run({})
-    assert not isinstance(exc.value, McpAuthorizationRequired)
 
 
 def test_tool_call_without_login_and_with_a_bad_tenant_stays_a_plain_error(http):
@@ -227,21 +171,11 @@ def test_tool_call_without_login_and_with_a_bad_tenant_stays_a_plain_error(http)
 ])
 def test_non_dataverse_urls_are_rejected_before_any_token_request(http, url):
     assert "must look like" in DataverseConfiguration.check_connection({**SETTINGS, "url": url})
-    assert http.token_calls == []
+    assert http.api_calls == []
 
 
 def test_url_is_normalized():
     assert normalize_org_url(" https://OneCRMepam.crm4.dynamics.com/ ") == ORG
-
-
-def test_missing_fields_are_reported(http):
-    assert "all required" in DataverseConfiguration.check_connection({**SETTINGS, "client_secret": ""})
-    assert http.token_calls == []
-
-
-def test_tenant_cannot_inject_a_path(http):
-    with pytest.raises(DataverseError, match="tenant_id"):
-        dv.get_access_token({**SETTINGS, "tenant_id": "evil/../x"})
 
 
 def test_get_record_builds_select_url(http):
@@ -454,12 +388,12 @@ def test_platform_injected_token_is_used_without_refresh(http):
 
 
 def test_token_for_another_credential_is_ignored(http):
-    settings = {**SETTINGS, "configuration_uuid": "uuid-1"}
+    settings = {**SETTINGS, "access_token": None, "configuration_uuid": "uuid-1"}
     kit = DataverseToolkit.get_toolkit(dataverse_configuration=settings, toolkit_name="crm",
                                        tokens={"uuid-2:https://login.microsoftonline.com/x": {"access_token": "other"}})
-    {t.name: t for t in kit.get_tools()}["who_am_i"].run({})
-    assert len(http.token_calls) == 1
-    assert http.api_calls[0]["headers"]["Authorization"] == "Bearer at-1"
+    with pytest.raises(McpAuthorizationRequired):
+        {t.name: t for t in kit.get_tools()}["who_am_i"].run({})
+    assert http.api_calls == []
 
 
 def test_get_tools_passes_runtime_tokens_through(monkeypatch):
@@ -476,23 +410,52 @@ def test_get_tools_passes_runtime_tokens_through(monkeypatch):
     assert captured["tokens"] == {"k": "v"}
 
 
-def test_expired_injected_token_falls_back_to_stored_login_once(http):
+class _Client:
+    """The run's platform client: `stored_login_refresher` is what the indexer attaches (#7916)."""
+
+    def __init__(self, answer):
+        self.answer, self.asked = answer, []
+
+    def stored_login_refresher(self, uuid, rejected):
+        self.asked.append((uuid, rejected))
+        return self.answer
+
+
+def _platform_tools(client, settings=None):
+    kit = DataverseToolkit.get_toolkit(dataverse_configuration=dict(settings or {**SETTINGS, "access_token": None,
+                                                                                  "configuration_uuid": "uuid-1"}),
+                                       toolkit_name="crm", elitea=client,
+                                       tokens={f"uuid-1:https://login.microsoftonline.com/{SETTINGS['tenant_id']}":
+                                               {"access_token": "stale"}})
+    return {t.name: t for t in kit.get_tools()}
+
+
+def test_expired_injected_token_is_renewed_by_the_platform_once(http):
     # The platform cache can hand out a token with ~2 minutes left; a long run must not die on it.
     http.api_responses = [FakeResponse(401, {}), FakeResponse(200, {"UserId": "u-1"})]
-    settings = {**SETTINGS, "access_token": "stale"}
-
-    assert DataverseConfiguration.check_connection(settings) is None
-
-    assert len(http.token_calls) == 1
-    assert [c["headers"]["Authorization"] for c in http.api_calls] == ["Bearer stale", "Bearer at-1"]
+    client = _Client("fresh-at")
+    _platform_tools(client)["who_am_i"].run({})
+    assert client.asked == [("uuid-1", "stale")]
+    assert [c["headers"]["Authorization"] for c in http.api_calls] == ["Bearer stale", "Bearer fresh-at"]
 
 
-def test_injected_token_401_without_stored_login_is_reported(http):
+def test_the_renewed_token_is_kept_for_the_next_call(http):
+    # Without it every later call would start with the expired token: a 401 and another platform ask each time
+    http.api_responses = [FakeResponse(401, {}), FakeResponse(200, {"UserId": "u-1"}), FakeResponse(200, {"UserId": "u-1"})]
+    client = _Client("fresh-at")
+    tools = _platform_tools(client)
+    tools["who_am_i"].run({})
+    tools["who_am_i"].run({})
+    assert client.asked == [("uuid-1", "stale")]
+    assert [c["headers"]["Authorization"] for c in http.api_calls] == ["Bearer stale", "Bearer fresh-at", "Bearer fresh-at"]
+
+
+@pytest.mark.parametrize("client", [None, _Client(None), _Client("stale")])
+def test_a_401_the_platform_cannot_renew_is_reported(http, client):
     http.api_responses = [FakeResponse(401, {})]
-    settings = {**SETTINGS, "access_token": "stale", "refresh_token": None}
-    with pytest.raises(DataverseError, match="rejected"):
-        dv._dataverse_request(settings, "GET", "/WhoAmI")
-    assert http.token_calls == []
+    with pytest.raises(ToolException, match="rejected"):
+        _platform_tools(client)["who_am_i"].run({})
+    assert len(http.api_calls) == 1
 
 
 ENGAGEMENT_ID = "42d69bb0-e9ce-f111-a05c-7c1e52204a69"

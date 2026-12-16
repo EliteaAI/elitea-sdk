@@ -14,7 +14,7 @@ from ...configurations.sharepoint import DELEGATION_UNSUPPORTED_CALLER, ENTRA_DE
 from ...runtime.credential_slots import GovernedCredentialError
 from ..common_tooltips import get_credentials_tooltip, PGVECTOR_CONFIGURATION_TOOLTIP, EMBEDDING_MODEL_TOOLTIP
 from ...runtime.utils.constants import TOOLKIT_NAME_META, TOOL_NAME_META, TOOLKIT_TYPE_META
-from ...runtime.utils.mcp_oauth import entra_token_endpoint
+from ...runtime.utils.auth_refresh import drop_login_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -203,13 +203,6 @@ class SharepointToolkit(BaseToolkit):
                         token = kwargs['tokens'].get(site_url_key)
             if token is not None:
                 wrapper_payload['token'] = token.get('access_token') if isinstance(token, dict) else token
-                # Phase 2: pass refresh_token and oauth_token_endpoint for reactive 401 retry
-                if isinstance(token, dict):
-                    if token.get('refresh_token'):
-                        wrapper_payload['refresh_token'] = token['refresh_token']
-                    oauth_discovery = sp_config.get('oauth_discovery_endpoint', '')
-                    if oauth_discovery:
-                        wrapper_payload['oauth_token_endpoint'] = entra_token_endpoint(oauth_discovery)
                 # Delegated tokens from mcp_tokens are always Azure AD Graph tokens.
                 # Ensure 'scopes' is non-empty so validate_toolkit selects
                 # SharepointGraphWrapper (token + scopes path) rather than
@@ -253,6 +246,11 @@ class SharepointToolkit(BaseToolkit):
         # every request goes to the real site
         if 'site_url' in wrapper_payload:
             wrapper_payload['site_url'] = portal_site_url(wrapper_payload['site_url'])
+        # #7918: a signed-in run gets only the access token; app-only auth still needs its client secret
+        if wrapper_payload.get('token') or sp_config.get('saved_login') or sp_config.get('oauth_discovery_endpoint'):
+            drop_login_secrets(wrapper_payload, 'sharepoint_configuration')
+        else:
+            wrapper_payload.pop('refresh_token', None)
         sharepoint_api_wrapper = wrapper_class(**wrapper_payload)
         available_tools = sharepoint_api_wrapper.get_available_tools()
         tools = []

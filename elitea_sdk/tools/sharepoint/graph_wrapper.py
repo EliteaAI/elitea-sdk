@@ -25,7 +25,8 @@ from urllib.parse import quote, unquote, urlparse, parse_qs
 import requests
 from langchain_core.tools import ToolException
 
-from ...runtime.utils.mcp_oauth import McpAuthorizationRequired, is_entra_url
+from ...runtime.utils.mcp_oauth import McpAuthorizationRequired
+from ...runtime.utils.auth_refresh import renewed
 
 from .base_wrapper import BaseSharepointWrapper
 from .browser_url import NOT_A_FILE_URL_MESSAGE, SharepointFileUrl, parse_sharepoint_file_url
@@ -92,10 +93,9 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
 
     def __init__(self, site_url: str, token: str, scopes: List[str],
                  elitea=None, llm=None,
-                 refresh_token: Optional[str] = None,
+                 token_fetcher=None,
+                 host_token_fetcher=None,
                  client_id: Optional[str] = None,
-                 client_secret: Optional[str] = None,
-                 oauth_token_endpoint: Optional[str] = None,
                  oauth_discovery_endpoint: Optional[str] = None,
                  configuration_uuid: Optional[str] = None,
                  toolkit_id: Optional[int] = None,
@@ -106,10 +106,10 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
         self._scopes = scopes
         self.elitea = elitea
         self.llm = llm
-        self._refresh_token = refresh_token
+        # #7916/#7918: tokens are renewed by the platform; the refresh token never reaches the run
+        self._token_fetcher = token_fetcher
+        self._host_token_fetcher = host_token_fetcher
         self._client_id = client_id
-        self._client_secret = client_secret
-        self._oauth_token_endpoint = oauth_token_endpoint
         self._oauth_discovery_endpoint = oauth_discovery_endpoint
         self._configuration_uuid = configuration_uuid
         self._toolkit_id = toolkit_id
@@ -158,7 +158,6 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
             toolkit_id=self._toolkit_id,
             toolkit_name=self._toolkit_name,
             client_id=self._client_id,
-            client_secret=self._client_secret,
             auto_refresh_token=self._auto_refresh_token,
         )
         # The LLM tool runner knows the exact leaf tool from BaseAction metadata.
@@ -181,57 +180,20 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
         resp.raise_for_status()
 
     def _try_refresh_token(self) -> bool:
-        """Attempt to refresh the access token using the stored refresh_token.
-
-        Returns True if successful and self._token was updated, False otherwise.
-        """
-        scope = ' '.join(self._scopes) if self._scopes else 'https://graph.microsoft.com/.default'
-        token = self._redeem_refresh_token(scope)
-        if token is None:
+        """Ask the platform for a Graph token other than the rejected one; True when the wrapper has it."""
+        fresh = renewed(self._token, self._token_fetcher)
+        if fresh is None:
             return False
-        self._token = token
-        logging.info("SharePoint: access token refreshed successfully via refresh_token")
+        self._token = fresh
         return True
 
-    def get_sharepoint_token(self) -> Optional[str]:
-        """A token for the SharePoint REST API of the site's own host, asking only for ``AllSites.Read``.
-
-        None when there is no stored refresh token or Entra refuses the request. The Graph token and
-        the granted scopes stay as they are.
-        """
-        host = urlparse(self.site_url).hostname
-        return self._redeem_refresh_token(f"https://{host}/AllSites.Read") if host else None
-
-    def _redeem_refresh_token(self, scope: str) -> Optional[str]:
-        """An access token of ``scope`` for the stored refresh token, or None. Keeps a rotated refresh token."""
-        if not self._refresh_token or not self._oauth_token_endpoint:
-            return None
-        # Never send the refresh token and client secret to a non-Entra host
-        if not is_entra_url(self._oauth_token_endpoint):
-            logging.warning("%s: token refresh skipped, token endpoint is not an Entra host", type(self).__name__)
+    def get_sharepoint_token(self, rejected: Optional[str] = None) -> Optional[str]:
+        """A SharePoint REST token of the site's host (``AllSites.Read``) from the platform, or None."""
+        if self._host_token_fetcher is None:
             return None
         try:
-            data = {
-                'grant_type': 'refresh_token',
-                'refresh_token': self._refresh_token,
-                'scope': scope,
-            }
-            if self._client_id:
-                data['client_id'] = self._client_id
-            if self._client_secret:
-                data['client_secret'] = self._client_secret
-            # A followed redirect would send the same secrets to a host that was never checked
-            resp = requests.post(self._oauth_token_endpoint, data=data, timeout=10, allow_redirects=False)
-            if resp.status_code == 200:
-                token_data = resp.json()
-                token = token_data['access_token']
-                if token_data.get('refresh_token'):
-                    self._refresh_token = token_data['refresh_token']
-                return token
-            logging.warning("SharePoint: token refresh failed with HTTP status %s", resp.status_code)
-            return None
-        except Exception as e:
-            logging.warning("SharePoint: token refresh error: %s", type(e).__name__)  # never the request (secret, token)
+            return self._host_token_fetcher(rejected)
+        except Exception:  # pylint: disable=W0718
             return None
 
     def _get(self, url: str, params: dict | None = None, retry_throttled: bool = False) -> dict:

@@ -237,16 +237,18 @@ class TestGraphRequest:
         with pytest.raises(ToolException, match="ErrorAccessDenied.*add it to the credential scopes"):
             _wrapper().graph_request("/me/messages")
 
-    def test_401_refreshes_once_then_retries(self, graph):
+    def test_401_renews_through_the_platform_once_then_retries(self, graph):
+        # #7918: the run's refresher renews the token; Entra is never called from the toolkit
+        asked = []
+        client = type("Client", (), {"stored_login_refresher":
+                                     lambda self, uuid, rejected: asked.append((uuid, rejected)) or "new-token"})()
         graph.on("GET", f"{G}/me", _resp(401, {"error": {"message": "expired"}}), _resp(200, {"id": "me"}))
-        token_resp = MagicMock(status_code=200)
-        token_resp.json.return_value = {"access_token": "new-token"}
-        with patch("elitea_sdk.tools.ms_graph.graph_client.requests.post", return_value=token_resp) as post:
-            result = _wrapper(refresh_token="rt").graph_request("/me")
+        with patch("elitea_sdk.tools.ms_graph.graph_client.requests.post") as post:
+            result = _wrapper(elitea=client, configuration_uuid="uuid-1").graph_request("/me")
+        post.assert_not_called()
         assert result["body"] == {"id": "me"}
         assert graph.calls[1]["headers"]["Authorization"] == "Bearer new-token"
-        assert post.call_args.kwargs["data"]["scope"] == "offline_access Mail.Read"
-        assert post.call_args.args[0] == f"{AUTHORITY}/oauth2/v2.0/token"
+        assert len(asked) == 1 and asked[0][0] == "uuid-1"
 
     def test_401_without_refresh_asks_to_sign_in(self, graph):
         graph.on("GET", f"{G}/me", _resp(401, {"error": {"message": "expired"}}))

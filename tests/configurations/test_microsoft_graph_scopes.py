@@ -129,21 +129,6 @@ class TestSignInScopes:
         assert error.resource_metadata["provided_settings"]["scopes"] == expected
 
 
-class TestRefreshScopes:
-    @pytest.mark.parametrize("wrapper_cls, scopes, expected", [
-        (OutlookApiWrapper, ["Mail.Read", "User.Read", "offline_access"], "Mail.Read"),
-        (TeamsApiWrapper, "Chat.Read,Calendars.Read", "Chat.Read"),
-    ])
-    def test_refresh_requests_only_offered_scopes(self, wrapper_cls, scopes, expected):
-        wrapper = wrapper_cls(token=FAKE_TOKEN, refresh_token="stub-refresh", scopes=scopes,
-                              oauth_discovery_endpoint=ENDPOINT, client_id="stub-client")
-        ok = MagicMock(status_code=200)
-        ok.json.return_value = {"access_token": "stub-new"}
-        with patch("requests.post", return_value=ok) as post:
-            assert wrapper._backend._try_refresh_token()
-        assert post.call_args.kwargs["data"]["scope"] == expected
-
-
 class TestOutlookForbiddenHint:
     @pytest.mark.parametrize("method, url, mailbox, needed", [
         ("get", "https://graph.microsoft.com/v1.0/me/messages", None, "Mail.Read"),

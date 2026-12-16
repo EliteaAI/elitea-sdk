@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import threading
+from urllib.parse import urlparse
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, Literal, Optional, Generator, List, Any
 
@@ -23,6 +24,7 @@ from pydantic import Field, PrivateAttr, create_model, model_validator, SecretSt
 from .base_wrapper import BaseSharepointWrapper
 from .file_filters import matches_extension_filter, normalize_extension_filters
 from .graph_wrapper import SharepointGraphWrapper
+from ...runtime.utils.auth_refresh import platform_token_fetcher
 from .rest_wrapper import SharepointRestWrapper
 from .models import OnenotePageItems
 from .site_navigation import SiteNavigation, read_navigation
@@ -640,6 +642,14 @@ OnenoteReadAttachmentInput = create_model(
 #  Main wrapper — factory + NonCodeIndexerToolkit integration         #
 # ------------------------------------------------------------------ #
 
+def _host_token_fetcher(client, configuration_uuid, site_url):
+    """Platform fetcher of a SharePoint REST token for the site's own host; None off sharepoint.com (#7918)."""
+    host = (urlparse(str(site_url or "")).hostname or "").lower()
+    if not re.fullmatch(r"[a-z0-9-]{1,63}\.sharepoint\.com", host):
+        return None
+    return platform_token_fetcher(client, configuration_uuid, sharepoint_host=host)
+
+
 class SharepointApiWrapper(NonCodeIndexerToolkit):
     """Factory wrapper that selects the correct SharePoint backend at init time.
 
@@ -667,8 +677,6 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         description="OAuth scopes for delegated Graph API access. "
                     "When provided together with *token*, activates the "
                     "Graph API backend (SharepointGraphWrapper).")
-    refresh_token: Optional[SecretStr] = None
-    oauth_token_endpoint: Optional[str] = None
     # Ask for offline_access at sign-in unless switched off (#7415)
     auto_refresh_token: Optional[bool] = None
     oauth_discovery_endpoint: Optional[str] = None
@@ -702,9 +710,6 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                        if hasattr(raw_token, 'get_secret_value') else raw_token)
         secret_plain = (raw_secret.get_secret_value()
                         if hasattr(raw_secret, 'get_secret_value') else raw_secret)
-        raw_refresh = self.refresh_token
-        refresh_plain = (raw_refresh.get_secret_value()
-                         if hasattr(raw_refresh, 'get_secret_value') else raw_refresh)
 
         if token_plain and scopes:
             # ── Delegated Graph API path ──────────────────────────────
@@ -714,10 +719,10 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 site_url=site_url,
                 token=token_plain,
                 scopes=scopes,
-                refresh_token=refresh_plain,
+                # #7918: tokens are renewed by the platform; the refresh token never reaches the run
+                token_fetcher=platform_token_fetcher(self.elitea, self.configuration_uuid),
+                host_token_fetcher=_host_token_fetcher(self.elitea, self.configuration_uuid, site_url),
                 client_id=client_id,
-                client_secret=secret_plain,
-                oauth_token_endpoint=self.oauth_token_endpoint,
                 oauth_discovery_endpoint=self.oauth_discovery_endpoint,
                 configuration_uuid=self.configuration_uuid,
                 toolkit_id=self.toolkit_id,
@@ -1760,7 +1765,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             return None
         settings = read_settings(self.site_url, kwargs.get('site_pages_start'), kwargs.get('site_pages_limit'))
         self._log_tool_event(message="Reading the site pages", tool_name="loader")
-        navigation = read_navigation(self.site_url, bool(self.read_site_navigation), backend.get_sharepoint_token)
+        navigation = read_navigation(self.site_url, bool(self.read_site_navigation), backend.get_sharepoint_token,
+                                     renew=backend.get_sharepoint_token)
         walk = walk_site_pages(backend.library_list_client, self.site_url, backend.find_linked_file, settings)
         sections, unchecked = navigation.document_sections(backend.find_linked_file)
         if unchecked:

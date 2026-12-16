@@ -20,6 +20,7 @@ from .rules import DEFAULT_METHODS, METHODS
 from ..base.tool import BaseAction
 from ...configurations.ms_graph import MsGraphConfiguration
 from ..common_tooltips import get_credentials_tooltip
+from ...runtime.utils.auth_refresh import drop_login_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -152,9 +153,6 @@ class MsGraphToolkit(BaseToolkit):
             if token_data:
                 if isinstance(token_data, dict):
                     wrapper_payload['token'] = token_data.get('access_token')
-                    # Keep the credential's stored login when the injected token carries none
-                    if token_data.get('refresh_token'):
-                        wrapper_payload['refresh_token'] = token_data['refresh_token']
                 else:
                     wrapper_payload['token'] = token_data
 
@@ -178,6 +176,8 @@ class MsGraphToolkit(BaseToolkit):
                 oauth_app_id=graph_config.get('oauth_app_id'),
             )
 
+        # #7918: the login stays in the platform; only the access token reaches the run
+        drop_login_secrets(wrapper_payload, 'ms_graph_configuration')
         wrapper = MsGraphApiWrapper(**wrapper_payload)
 
         available_tools_list = wrapper.get_available_tools()

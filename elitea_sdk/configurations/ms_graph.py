@@ -6,7 +6,7 @@ import requests
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from .microsoft_graph_scopes import GRAPH_RESOURCE_PREFIX
-from .oauth_app_mode import OAUTH_APP_ID_FIELD, require_app_client
+from .oauth_app_mode import OAUTH_APP_ID_FIELD, SavedLogin, require_app_client, saved_login_field
 
 log = logging.getLogger(__name__)
 
@@ -122,6 +122,7 @@ class MsGraphConfiguration(BaseModel):
         default=None, description="Refresh token of the signed-in user (set by Login)",
         json_schema_extra={"hidden": True},
     )
+    saved_login: SavedLogin = saved_login_field()
 
     @field_validator("oauth_discovery_endpoint")
     @classmethod
@@ -165,8 +166,10 @@ class MsGraphConfiguration(BaseModel):
             # Default app mode: the client ID is public and needed for the sign-in URL
             client_id=settings.get("client_id") if oauth_app_id else None,
         )
-        from ..runtime.utils.mcp_oauth import access_token_from_stored_login
-        access_token = access_token_from_stored_login(settings)
+        # #7918: Main resolves the saved login and passes only the access token
+        access_token = settings.get("access_token")
+        if hasattr(access_token, "get_secret_value"):
+            access_token = access_token.get_secret_value()
         if not access_token:
             raise MsGraphConfiguration._build_mcp_authorization_required(
                 message="Microsoft Graph requires OAuth authorization. "

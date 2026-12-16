@@ -55,7 +55,6 @@ def test_stale_token_raises_rich_auth_signal_from_real_tool(
         toolkit_name="sharepoint",
         toolkit_id=42,
         client_id="configured-client",
-        client_secret="configured-secret",
     )
     api_wrapper = SharepointApiWrapper.model_construct(site_url=SITE_URL, elitea=None, llm=None)
     api_wrapper._backend = graph_wrapper
@@ -74,7 +73,7 @@ def test_stale_token_raises_rich_auth_signal_from_real_tool(
     assert auth_error.resource_metadata["toolkit_id"] == 42
     provided = auth_error.resource_metadata["provided_settings"]
     assert provided["mcp_client_id"] == "configured-client"
-    assert provided["mcp_client_secret"] != "configured-secret"
+    assert "mcp_client_secret" not in provided   # #7918: the run never holds the secret, not even masked
     assert "Files.Read.All" in provided["scopes"]
 
 

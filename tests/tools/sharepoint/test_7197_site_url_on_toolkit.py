@@ -73,11 +73,10 @@ def test_app_only_check_with_a_legacy_site_still_probes_it():
 
 def test_delegated_check_without_a_site_asks_for_sign_in_then_passes():
     settings = {"oauth_discovery_endpoint": "https://login.microsoftonline.com/tid", "client_id": "c"}
-    with patch("elitea_sdk.runtime.utils.mcp_oauth.access_token_from_stored_login", return_value=None), \
-            patch.object(SharepointConfiguration, "_build_mcp_authorization_required",
+    with patch.object(SharepointConfiguration, "_build_mcp_authorization_required",
                          side_effect=RuntimeError("auth-required")) as build:
         with pytest.raises(RuntimeError, match="auth-required"):
             SharepointConfiguration.check_connection(settings)
     assert build.call_args.kwargs["site_url"] == "https://graph.microsoft.com"
-    with patch("elitea_sdk.runtime.utils.mcp_oauth.access_token_from_stored_login", return_value="tok"):
-        assert SharepointConfiguration.check_connection(settings) is None
+    # #7918: Main passes the access token of the saved login
+    assert SharepointConfiguration.check_connection({**settings, "access_token": "tok"}) is None
