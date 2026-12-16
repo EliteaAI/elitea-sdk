@@ -7,6 +7,8 @@ app's client ID, secret, OAuth authority, scopes and token refresh server-side w
 credential is used, so the secret never reaches the browser and an admin change needs no
 user action. Custom app mode keeps every option on the credential.
 """
+from typing import Optional
+
 from pydantic import Field
 
 OAUTH_APP_ID_FIELD = Field(
@@ -32,7 +34,9 @@ def require_app_client(config) -> None:
     """A credential needs either an admin app or its own client (Custom app)."""
     if getattr(config, "oauth_app_id", None):
         return
-    missing = [name for name in ("client_id", "client_secret") if not getattr(config, name, None)]
+    # An expanded credential with a saved login: Main keeps its secret and refreshes for the run (#7918)
+    needed = ("client_id",) if getattr(config, "saved_login", None) else ("client_id", "client_secret")
+    missing = [name for name in needed if not getattr(config, name, None)]
     if missing:
         raise ValueError(
             f"Select a Default app or enter {' and '.join(missing)} for a Custom app"
@@ -57,3 +61,12 @@ def token_for_credential(tokens: dict | None, config: dict) -> dict | str | None
         if token["client_id"] != config["client_id"]:
             return None
     return token
+
+
+def saved_login_field():
+    """Set by the platform on an expanded credential whose login Main holds (#7918); never typed."""
+    return Field(default=None, json_schema_extra={"hidden": True},
+                 description="The platform holds a saved login for this credential")
+
+
+SavedLogin = Optional[bool]

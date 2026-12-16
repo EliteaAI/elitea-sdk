@@ -91,14 +91,17 @@ def wrapper():
 
 
 class TestHttp:
-    def test_refreshes_token_once_on_401(self, graph):
-        w = TeamsGraphWrapper(token=FAKE_TOKEN, scopes=["Chat.Read"], refresh_token="stub-refresh",
-                              oauth_token_endpoint="https://login.microsoftonline.com/t/oauth2/v2.0/token")
+    def test_renews_token_once_on_401_through_the_platform(self, graph):
+        # #7918: the platform renews the token; the wrapper never calls Entra itself
+        asked = []
+        w = TeamsGraphWrapper(token=FAKE_TOKEN, scopes=["Chat.Read"],
+                              token_fetcher=lambda rejected: asked.append(rejected) or "stub-new")
         graph.on("GET", f"{G}/me/joinedTeams", _resp(401, {"error": {"message": "expired"}}),
                  _resp(json_body={"value": []}))
-        with patch("requests.post", return_value=_resp(json_body={"access_token": "stub-new"})) as post:
+        with patch("requests.post") as post:
             assert w.list_teams() == []
-        assert post.call_args.kwargs["data"]["grant_type"] == "refresh_token"
+        post.assert_not_called()
+        assert asked == [FAKE_TOKEN]
         assert graph.calls[-1]["headers"]["Authorization"] == "Bearer stub-new"
 
     def test_401_without_oauth_raises_tool_exception(self, graph, wrapper):
@@ -515,7 +518,7 @@ class TestToolkit:
         assert [t.name for t in tools] == ["send_chat_message"]
         backend = tools[0].api_wrapper._backend
         assert backend._token == FAKE_TOKEN
-        assert backend._oauth_token_endpoint == f"{endpoint}/oauth2/v2.0/token"
+        assert not hasattr(backend, "_refresh_token") and not hasattr(backend, "_oauth_token_endpoint")
 
     def test_missing_token_raises_authorization_required(self):
         from elitea_sdk.runtime.utils.mcp_oauth import McpAuthorizationRequired

@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, SecretStr, field_validator, model_validat
 from ...configurations.ms_graph import MsGraphConfiguration, normalize_ms_graph_scopes
 from ..utils.tool_groups import tool_group, with_tool_groups
 from .graph_client import GraphClient, GraphError, GraphResponse
+from ...runtime.utils.auth_refresh import platform_token_fetcher
 from .models import GraphBatch, GraphRequest
 from .rules import DEFAULT_METHODS, RequestRules, normalize_path
 
@@ -44,12 +45,6 @@ _BATCH_DESCRIPTION = (
 )
 
 
-def _secret(value) -> Optional[str]:
-    if value is None:
-        return None
-    return value.get_secret_value() if hasattr(value, "get_secret_value") else str(value)
-
-
 def _truncate(text: str, limit: int) -> tuple[str, bool]:
     if len(text) <= limit:
         return text, False
@@ -63,11 +58,9 @@ class MsGraphApiWrapper(BaseModel):
     client_secret: Optional[SecretStr] = Field(default=None, description="Azure AD Client Secret")
 
     token: Optional[str] = Field(default=None, description="OAuth access token")
-    refresh_token: Optional[str] = Field(default=None, description="OAuth refresh token")
     scopes: Optional[List[str]] = Field(default=None, description="OAuth scopes")
 
     oauth_discovery_endpoint: Optional[str] = Field(default=None, description="OAuth discovery endpoint")
-    oauth_token_endpoint: Optional[str] = Field(default=None, description="OAuth token endpoint")
     oauth_app_id: Optional[str] = Field(default=None, description="Admin-managed OAuth app reference")
 
     allowed_methods: List[str] = Field(default_factory=lambda: list(DEFAULT_METHODS))
@@ -107,16 +100,11 @@ class MsGraphApiWrapper(BaseModel):
         if not self.token:
             log.warning("No access token provided - OAuth authorization required")
             return self
-        token_endpoint = self.oauth_token_endpoint
-        if not token_endpoint and self.oauth_discovery_endpoint:
-            token_endpoint = f"{self.oauth_discovery_endpoint.rstrip('/')}/oauth2/v2.0/token"
         self._client = GraphClient(
             token=self.token,
             scopes=["offline_access", *(self.scopes or [])],
-            refresh_token=self.refresh_token,
-            client_id=self.client_id,
-            client_secret=_secret(self.client_secret),
-            oauth_token_endpoint=token_endpoint,
+            # #7918: a rejected token is renewed by the platform; the refresh token never reaches the run
+            token_fetcher=platform_token_fetcher(self.elitea, self.configuration_uuid),
             on_unauthorized=self._raise_authorization_required,
             max_download_bytes=self.max_download_mb * 1024 * 1024,
         )

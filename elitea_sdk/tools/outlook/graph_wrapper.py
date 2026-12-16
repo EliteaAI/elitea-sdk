@@ -27,7 +27,7 @@ import requests
 from langchain_core.tools import ToolException
 
 from ...configurations.microsoft_graph_scopes import missing_permission_hint
-from ...runtime.utils.mcp_oauth import is_entra_url
+from ...runtime.utils.auth_refresh import refresh_on_401
 
 _GRAPH_BASE = "https://graph.microsoft.com/v1.0"
 
@@ -251,10 +251,8 @@ class OutlookGraphWrapper:
         token: Plain-text OAuth bearer token (delegated, user-context).
         scopes: List of OAuth scopes that were granted for this token.
         mailbox: Optional mailbox address. If None, uses /me endpoint.
-        refresh_token: Optional refresh token for auto-renewal.
-        client_id: Client ID for token refresh.
-        client_secret: Client secret for token refresh.
-        oauth_token_endpoint: Token endpoint URL for refresh.
+        token_fetcher: Renews a rejected token through the platform (#7916); None outside a platform run.
+        client_id: Client ID shown in the sign-in prompt.
         oauth_discovery_endpoint: Discovery endpoint for auth errors.
         configuration_uuid: Configuration UUID for auth errors.
         toolkit_id: Toolkit ID for auth errors.
@@ -266,10 +264,8 @@ class OutlookGraphWrapper:
         token: str,
         scopes: List[str],
         mailbox: Optional[str] = None,
-        refresh_token: Optional[str] = None,
+        token_fetcher: Optional[Callable[[Optional[str]], Optional[str]]] = None,
         client_id: Optional[str] = None,
-        client_secret: Optional[str] = None,
-        oauth_token_endpoint: Optional[str] = None,
         oauth_discovery_endpoint: Optional[str] = None,
         configuration_uuid: Optional[str] = None,
         toolkit_id: Optional[int] = None,
@@ -279,10 +275,8 @@ class OutlookGraphWrapper:
         self._token = token
         self._scopes = scopes
         self._mailbox = mailbox
-        self._refresh_token = refresh_token
+        self._token_fetcher = token_fetcher
         self._client_id = client_id
-        self._client_secret = client_secret
-        self._oauth_token_endpoint = oauth_token_endpoint
         self._oauth_discovery_endpoint = oauth_discovery_endpoint
         self._configuration_uuid = configuration_uuid
         self._toolkit_id = toolkit_id
@@ -328,7 +322,6 @@ class OutlookGraphWrapper:
             toolkit_id=self._toolkit_id,
             toolkit_name=self._toolkit_name,
             client_id=self._client_id,
-            client_secret=self._client_secret,
             auto_refresh_token=self._auto_refresh_token,
         )
         auth_error.tool_name = None
@@ -387,65 +380,35 @@ class OutlookGraphWrapper:
                 f"recipients=['{self._mailbox}'] or the search query 'to:{self._mailbox}'. "
                 "A shared mailbox needs Full Access for the user and the Mail.Read.Shared scope.")
 
-    def _try_refresh_token(self) -> bool:
-        """Attempt to refresh the access token using stored refresh_token."""
-        if not self._refresh_token or not self._oauth_token_endpoint:
-            return False
-        # Never send the refresh token and client secret to a non-Entra host
-        if not is_entra_url(self._oauth_token_endpoint):
-            log.warning("%s: token refresh skipped, token endpoint is not an Entra host", type(self).__name__)
-            return False
-        try:
-            data = {
-                'grant_type': 'refresh_token',
-                'refresh_token': self._refresh_token,
-                'scope': ' '.join(self._scopes) if self._scopes else 'https://graph.microsoft.com/.default',
-            }
-            if self._client_id:
-                data['client_id'] = self._client_id
-            if self._client_secret:
-                data['client_secret'] = self._client_secret
-            resp = requests.post(self._oauth_token_endpoint, data=data, timeout=10)
-            if resp.status_code == 200:
-                token_data = resp.json()
-                self._token = token_data['access_token']
-                if token_data.get('refresh_token'):
-                    self._refresh_token = token_data['refresh_token']
-                log.info("Outlook: access token refreshed successfully")
-                return True
-            log.warning("Outlook: token refresh failed with HTTP %s", resp.status_code)
-            return False
-        except Exception as e:
-            log.warning("Outlook: token refresh error: %s", type(e).__name__)  # never the request (secret, token)
-            return False
+    def _send(self, method: str, url: str, timeout: int, prefer: Optional[str] = None, **kwargs) -> requests.Response:
+        def send(token: str) -> requests.Response:
+            return getattr(requests, method.lower())(url, headers=self._auth_headers(prefer=prefer), timeout=timeout,
+                                                     **kwargs)
+
+        return refresh_on_401(send, lambda: self._token, self._set_token, self._token_fetcher)
+
+    def _set_token(self, token: str) -> None:
+        self._token = token
 
     def _get(self, url: str, params: Optional[dict] = None, prefer: Optional[str] = None) -> dict:
-        resp = requests.get(url, headers=self._auth_headers(prefer=prefer), params=params, timeout=60)
-        if resp.status_code == 401 and self._try_refresh_token():
-            resp = requests.get(url, headers=self._auth_headers(prefer=prefer), params=params, timeout=60)
+        resp = self._send("GET", url, 60, prefer=prefer, params=params)
         self._raise_with_body(resp, "GET")
         return resp.json()
 
     def _post(self, url: str, payload: Optional[dict]) -> dict:
-        resp = requests.post(url, headers=self._auth_headers(), json=payload, timeout=60)
-        if resp.status_code == 401 and self._try_refresh_token():
-            resp = requests.post(url, headers=self._auth_headers(), json=payload, timeout=60)
+        resp = self._send("POST", url, 60, json=payload)
         self._raise_with_body(resp, "POST")
         if resp.status_code == 202 or resp.status_code == 204:
             return {"status": "success"}
         return resp.json()
 
     def _patch(self, url: str, payload: dict) -> dict:
-        resp = requests.patch(url, headers=self._auth_headers(), json=payload, timeout=60)
-        if resp.status_code == 401 and self._try_refresh_token():
-            resp = requests.patch(url, headers=self._auth_headers(), json=payload, timeout=60)
+        resp = self._send("PATCH", url, 60, json=payload)
         self._raise_with_body(resp, "PATCH")
         return resp.json()
 
     def _delete(self, url: str) -> None:
-        resp = requests.delete(url, headers=self._auth_headers(), timeout=30)
-        if resp.status_code == 401 and self._try_refresh_token():
-            resp = requests.delete(url, headers=self._auth_headers(), timeout=30)
+        resp = self._send("DELETE", url, 30)
         self._raise_with_body(resp, "DELETE")
 
     # ------------------------------------------------------------------ #

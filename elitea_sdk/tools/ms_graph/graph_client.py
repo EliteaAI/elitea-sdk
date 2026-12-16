@@ -16,7 +16,7 @@ from urllib.parse import urljoin, urlparse
 import requests
 from langchain_core.tools import ToolException
 
-from ...runtime.utils.mcp_oauth import is_entra_url
+from ...runtime.utils.auth_refresh import renewed
 from .rules import GRAPH_HOST, split_graph_url
 
 log = logging.getLogger(__name__)
@@ -98,8 +98,8 @@ class GraphClient:
 
     Args:
         token: delegated access token.
-        scopes: scopes of the credential, used to refresh the token.
-        refresh_token / client_id / client_secret / oauth_token_endpoint: stored login for one refresh on 401.
+        scopes: scopes of the credential.
+        token_fetcher: renews a rejected token through the platform (#7916); None outside a platform run.
         on_unauthorized: called with the 401 response once refreshing failed; must raise.
         max_download_bytes: largest response body read.
     """
@@ -108,19 +108,13 @@ class GraphClient:
         self,
         token: str,
         scopes: Optional[list] = None,
-        refresh_token: Optional[str] = None,
-        client_id: Optional[str] = None,
-        client_secret: Optional[str] = None,
-        oauth_token_endpoint: Optional[str] = None,
+        token_fetcher=None,
         on_unauthorized=None,
         max_download_bytes: int = 50 * 1024 * 1024,
     ):
         self._token = token
         self._scopes = list(scopes or [])
-        self._refresh_token = refresh_token
-        self._client_id = client_id
-        self._client_secret = client_secret
-        self._oauth_token_endpoint = oauth_token_endpoint
+        self._token_fetcher = token_fetcher
         self._on_unauthorized = on_unauthorized
         self.max_download_bytes = max_download_bytes
 
@@ -132,36 +126,12 @@ class GraphClient:
         return f"{GRAPH_ROOT}/{version or api_version}{clean}"
 
     def _try_refresh_token(self) -> bool:
-        """Attempt to refresh the access token using the stored refresh token."""
-        if not self._refresh_token or not self._oauth_token_endpoint:
+        """Ask the platform for a token other than the rejected one (#7916)."""
+        fresh = renewed(self._token, self._token_fetcher)
+        if fresh is None:
             return False
-        # Never send the refresh token and client secret to a non-Entra host
-        if not is_entra_url(self._oauth_token_endpoint):
-            log.warning("MS Graph: token refresh skipped, token endpoint is not an Entra host")
-            return False
-        try:
-            data = {
-                "grant_type": "refresh_token",
-                "refresh_token": self._refresh_token,
-                "scope": " ".join(self._scopes) if self._scopes else f"{GRAPH_ROOT}/.default",
-            }
-            if self._client_id:
-                data["client_id"] = self._client_id
-            if self._client_secret:
-                data["client_secret"] = self._client_secret
-            resp = requests.post(self._oauth_token_endpoint, data=data, timeout=10)
-            if resp.status_code == 200:
-                token_data = resp.json()
-                self._token = token_data["access_token"]
-                if token_data.get("refresh_token"):
-                    self._refresh_token = token_data["refresh_token"]
-                log.info("MS Graph: access token refreshed successfully")
-                return True
-            log.warning("MS Graph: token refresh failed with HTTP %s", resp.status_code)
-            return False
-        except Exception as e:
-            log.warning("MS Graph: token refresh error: %s", type(e).__name__)  # never the request (secret, token)
-            return False
+        self._token = fresh
+        return True
 
     @staticmethod
     def _retry_delay(resp: requests.Response, attempt: int) -> float:

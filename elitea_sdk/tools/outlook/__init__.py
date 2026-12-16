@@ -13,6 +13,7 @@ from .api_wrapper import OutlookApiWrapper
 from ..base.tool import BaseAction
 from ...configurations.outlook import OutlookConfiguration
 from ..common_tooltips import get_credentials_tooltip
+from ...runtime.utils.auth_refresh import drop_login_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -102,9 +103,6 @@ class OutlookToolkit(BaseToolkit):
             if token_data:
                 if isinstance(token_data, dict):
                     wrapper_payload['token'] = token_data.get('access_token')
-                    # Keep the credential's stored login when the injected token carries none
-                    if token_data.get('refresh_token'):
-                        wrapper_payload['refresh_token'] = token_data['refresh_token']
                 else:
                     wrapper_payload['token'] = token_data
 
@@ -129,6 +127,8 @@ class OutlookToolkit(BaseToolkit):
                 auto_refresh_token=outlook_config.get('auto_refresh_token'),
             )
 
+        # #7918: the login stays in the platform; only the access token reaches the run
+        drop_login_secrets(wrapper_payload, 'outlook_configuration')
         wrapper = OutlookApiWrapper(**wrapper_payload)
 
         available_tools_list = wrapper.get_available_tools()

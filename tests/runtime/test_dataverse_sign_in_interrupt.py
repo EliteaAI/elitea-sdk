@@ -115,7 +115,6 @@ def test_authorize_resume_uses_the_token_of_the_resumed_request(monkeypatch):
         return _Reply()
 
     monkeypatch.setattr(dv.requests, "request", fake_request)
-    dv._token_cache.clear()
     memory = MemorySaver()
     paused = _runnable(memory).invoke(_ASK, config=_CONFIG)
     assert paused["execution_finished"] is False
@@ -129,7 +128,6 @@ def test_authorize_resume_uses_the_token_of_the_resumed_request(monkeypatch):
     assert "hitl_interrupt" not in resumed or not resumed["hitl_interrupt"]
     assert resumed["output"] == "signed-in"
     assert calls == ["Bearer signed-in-at"]
-    dv._token_cache.clear()
 
 
 def test_authorize_resume_without_a_token_asks_again():

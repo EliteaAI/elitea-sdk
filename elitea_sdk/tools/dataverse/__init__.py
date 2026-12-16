@@ -8,6 +8,7 @@ from .api_wrapper import DataverseApiWrapper
 from ..base.tool import BaseAction
 from ..elitea_base import filter_missconfigured_index_tools
 from ...configurations.dataverse import DataverseConfiguration, entra_authority
+from ...runtime.utils.auth_refresh import drop_login_secrets
 from ...runtime.utils.constants import TOOLKIT_NAME_META, TOOL_NAME_META, TOOLKIT_TYPE_META
 
 name = "dataverse"
@@ -19,6 +20,7 @@ def get_tools(tool):
         dataverse_configuration=tool['settings']['dataverse_configuration'],
         tokens=tool['settings'].get('tokens', {}),
         toolkit_name=tool.get('toolkit_name'),
+        elitea=tool['settings'].get('elitea'),
     ).get_tools()
 
 
@@ -54,6 +56,7 @@ class DataverseToolkit(BaseToolkit):
         injected = (kwargs.get('tokens') or {}).get(f"{config.get('configuration_uuid')}:{entra_authority(config)}")
         if injected:
             wrapper_payload['access_token'] = injected.get('access_token') if isinstance(injected, dict) else injected
+        drop_login_secrets(wrapper_payload, 'dataverse_configuration')  # #7918: the login stays in the platform
         api_wrapper = DataverseApiWrapper(**wrapper_payload)
         tools = []
         for tool in api_wrapper.get_available_tools():

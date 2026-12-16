@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, SecretStr, field_validator, model_validat
 
 from ...configurations.outlook import normalize_outlook_scopes
 from .graph_wrapper import OutlookGraphWrapper
+from ...runtime.utils.auth_refresh import platform_token_fetcher
 from ..utils.tool_groups import tool_group, with_tool_groups
 from .models import (
     ListMessages,
@@ -39,16 +40,16 @@ class OutlookApiWrapper(BaseModel):
     mailbox: Optional[str] = Field(default=None, description="Target mailbox email (None = /me)")
 
     token: Optional[str] = Field(default=None, description="OAuth access token")
-    refresh_token: Optional[str] = Field(default=None, description="OAuth refresh token")
     scopes: Optional[List[str]] = Field(default=None, description="OAuth scopes")
 
     oauth_discovery_endpoint: Optional[str] = Field(default=None, description="OAuth discovery endpoint")
-    oauth_token_endpoint: Optional[str] = Field(default=None, description="OAuth token endpoint")
     auto_refresh_token: Optional[bool] = Field(default=None, description="Ask for offline_access at sign-in")
 
     configuration_uuid: Optional[str] = Field(default=None, description="Configuration UUID")
     toolkit_id: Optional[int] = Field(default=None, description="Toolkit ID")
     toolkit_name: Optional[str] = Field(default=None, description="Toolkit name")
+
+    elitea: Optional[Any] = Field(default=None, exclude=True)
 
     _backend: Optional[OutlookGraphWrapper] = None
 
@@ -69,27 +70,13 @@ class OutlookApiWrapper(BaseModel):
             log.warning("No access token provided - OAuth authorization required")
             return self
 
-        token_endpoint = self.oauth_token_endpoint
-        if not token_endpoint and self.oauth_discovery_endpoint:
-            base = self.oauth_discovery_endpoint.rstrip("/").removesuffix("/v2.0")
-            token_endpoint = f"{base}/oauth2/v2.0/token"
-
-        client_secret_str = None
-        if self.client_secret:
-            client_secret_str = (
-                self.client_secret.get_secret_value()
-                if hasattr(self.client_secret, "get_secret_value")
-                else str(self.client_secret)
-            )
-
         self._backend = OutlookGraphWrapper(
             token=self.token,
             scopes=self.scopes or [],
             mailbox=self.mailbox,
-            refresh_token=self.refresh_token,
+            # #7918: a rejected token is renewed by the platform; the refresh token never reaches the run
+            token_fetcher=platform_token_fetcher(self.elitea, self.configuration_uuid),
             client_id=self.client_id,
-            client_secret=client_secret_str,
-            oauth_token_endpoint=token_endpoint,
             oauth_discovery_endpoint=self.oauth_discovery_endpoint,
             configuration_uuid=self.configuration_uuid,
             toolkit_id=self.toolkit_id,

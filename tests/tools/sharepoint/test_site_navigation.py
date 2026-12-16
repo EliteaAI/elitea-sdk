@@ -222,48 +222,34 @@ class TestSharePointToken:
         get.assert_not_called()
         get_token.assert_not_called()
 
-    @staticmethod
-    def backend(**kwargs):
-        kwargs.setdefault("refresh_token", "stored-refresh")
-        return SharepointGraphWrapper(site_url=SITE, token="graph-token", scopes=["Sites.Read.All"],
-                                      oauth_token_endpoint=ENDPOINT, client_id="app", **kwargs)
-
-    def test_the_request_names_one_permission_and_leaves_the_graph_token_and_scopes(self):
-        backend = self.backend()
-        granted = MagicMock(status_code=200)
-        granted.json.return_value = {"access_token": "sp-token", "refresh_token": "rotated"}
-        with patch("requests.post", return_value=granted) as post:
-            assert backend.get_sharepoint_token() == "sp-token"
-            assert post.call_args.kwargs["data"]["scope"] == "https://tenant.sharepoint.com/AllSites.Read"
-            assert post.call_args.kwargs["allow_redirects"] is False
-            assert backend._token == "graph-token" and backend._scopes == ["Sites.Read.All"]
-
-            assert backend._try_refresh_token()
-        assert post.call_args.kwargs["data"] == {
-            "grant_type": "refresh_token", "refresh_token": "rotated", "scope": "Sites.Read.All",
-            "client_id": "app"}
-
-    @pytest.mark.parametrize("status, body", [
-        (400, {"error": "consent_required"}), (200, ["not", "a", "token"]), (200, {}), (307, {}),
-    ])
-    def test_a_refused_token_request_gives_none(self, status, body):
-        refused = MagicMock(status_code=status)
-        refused.json.return_value = body
-        backend = self.backend()
-        with patch("requests.post", return_value=refused):
-            assert backend.get_sharepoint_token() is None
-        assert backend._refresh_token == "stored-refresh" and backend._token == "graph-token"
-
-    @pytest.mark.parametrize("changes", [
-        {"refresh_token": None}, {"oauth_token_endpoint": "https://example.com/token"},
-    ])
-    def test_without_a_refresh_token_or_an_entra_endpoint_nothing_is_sent(self, changes):
-        backend = SharepointGraphWrapper(
-            site_url=SITE, token="graph-token", scopes=[],
-            **{"refresh_token": "stored-refresh", "oauth_token_endpoint": ENDPOINT, **changes})
+    # #7918: the SharePoint token comes from the platform; the wrapper never redeems a refresh token
+    def test_the_host_token_comes_from_the_platform_and_leaves_the_graph_token(self):
+        asked = []
+        backend = SharepointGraphWrapper(site_url=SITE, token="graph-token", scopes=["Sites.Read.All"],
+                                         host_token_fetcher=lambda rejected: asked.append(rejected) or "sp-token")
         with patch("requests.post") as post:
-            assert backend.get_sharepoint_token() is None
+            assert backend.get_sharepoint_token() == "sp-token"
         post.assert_not_called()
+        assert asked == [None] and backend._token == "graph-token"
+
+    @pytest.mark.parametrize("fetcher", [None, lambda rejected: None, lambda rejected: 1 / 0])
+    def test_no_platform_token_gives_none(self, fetcher):
+        backend = SharepointGraphWrapper(site_url=SITE, token="graph-token", scopes=[], host_token_fetcher=fetcher)
+        assert backend.get_sharepoint_token() is None
+
+    @pytest.mark.parametrize("site, host", [
+        ("https://tenant.sharepoint.com/sites/x", "tenant.sharepoint.com"),
+        ("https://evil.example.com/sites/x", None), ("https://tenant.sharepoint.com.evil.io/x", None),
+    ])
+    def test_the_host_token_is_asked_only_for_a_sharepoint_host(self, site, host):
+        from elitea_sdk.tools.sharepoint.api_wrapper import _host_token_fetcher
+        calls = []
+        client = type("Client", (), {"stored_login_refresher": lambda self, *a, **k: calls.append(k) or "t"})()
+        fetch = _host_token_fetcher(client, "uuid-1", site)
+        if host is None:
+            assert fetch is None
+        else:
+            assert fetch(None) == "t" and calls == [{"sharepoint_host": host}]
 
 
 class TestCredentialSetting:
@@ -290,3 +276,20 @@ class TestCredentialSetting:
 
         assert field["title"] == "Read site navigation (SharePoint permission AllSites.Read)"
         assert field["default"] is False and "AllSites.Read" in field["description"]
+
+
+class TestTokenRenewal:
+    # A long run outlives the host token: a 401 asks the platform again with the rejected token (#7918)
+    def test_a_rejected_token_is_renewed_once(self):
+        get_token, renew = MagicMock(return_value="old"), MagicMock(return_value="new")
+        with sharepoint(answer(401), answer()) as get:
+            navigation = site_navigation.read_navigation(SITE, True, get_token, renew)
+        renew.assert_called_once_with("old")
+        assert [c.kwargs["headers"]["Authorization"] for c in get.call_args_list] == ["Bearer old", "Bearer new"]
+        assert navigation.document_sections(lambda url: None) is not None
+
+    def test_a_renewal_that_gives_the_same_token_is_not_retried(self):
+        get_token, renew = MagicMock(return_value="old"), MagicMock(return_value="old")
+        with sharepoint(answer(401)) as get:
+            site_navigation.read_navigation(SITE, True, get_token, renew)
+        assert get.call_count == 1
