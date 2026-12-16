@@ -11,7 +11,7 @@ description: |
 env_mapping:
   toolkit_config: ${BITBUCKET_CONFIG_PATH:../../configs/bitbucket-cloud-config.json}
   url: ${BITBUCKET_URL:https://api.bitbucket.org}
-  username: ${BITBUCKET_USERNAME:vvaryushkin@gmail.com}
+  username: ${BITBUCKET_USERNAME:aliaksei_breilian@epam.com}
   password: ${BITBUCKET_TOKEN}
   project: ${BITBUCKET_PROJECT:elitea-automation}
   repository: ${BITBUCKET_REPOSITORY:automation}
@@ -25,7 +25,7 @@ setup:
       elitea_title: ${BITBUCKET_SECRET_NAME:bitbucket}
       data:
         url: ${BITBUCKET_URL:https://api.bitbucket.org}
-        username: ${BITBUCKET_USERNAME:vvaryushkin@gmail.com}
+        username: ${BITBUCKET_USERNAME:aliaksei_breilian@epam.com}
         password: ${BITBUCKET_TOKEN}
 
   - name: Create Bitbucket Toolkit
