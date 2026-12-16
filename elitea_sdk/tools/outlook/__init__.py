@@ -118,6 +118,7 @@ class OutlookToolkit(BaseToolkit):
                 oauth_discovery_endpoint=outlook_config['oauth_discovery_endpoint'],
                 scopes=outlook_config.get('scopes'),
                 configuration_uuid=outlook_config.get('configuration_uuid'),
+                configuration_project_id=outlook_config.get('configuration_project_id'),
                 toolkit_id=toolkit_id,
                 toolkit_name=toolkit_name,
                 client_id=outlook_config.get('client_id'),

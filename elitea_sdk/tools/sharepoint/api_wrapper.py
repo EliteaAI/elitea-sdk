@@ -681,6 +681,7 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
     auto_refresh_token: Optional[bool] = None
     oauth_discovery_endpoint: Optional[str] = None
     configuration_uuid: Optional[str] = None
+    configuration_project_id: Optional[int] = None
     toolkit_id: Optional[int] = None
     toolkit_name: Optional[str] = None
     elitea: Any = None
@@ -725,6 +726,7 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 client_id=client_id,
                 oauth_discovery_endpoint=self.oauth_discovery_endpoint,
                 configuration_uuid=self.configuration_uuid,
+                configuration_project_id=self.configuration_project_id,
                 toolkit_id=self.toolkit_id,
                 toolkit_name=self.toolkit_name,
                 auto_refresh_token=self.auto_refresh_token,

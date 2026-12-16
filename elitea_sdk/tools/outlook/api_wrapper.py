@@ -46,6 +46,8 @@ class OutlookApiWrapper(BaseModel):
     auto_refresh_token: Optional[bool] = Field(default=None, description="Ask for offline_access at sign-in")
 
     configuration_uuid: Optional[str] = Field(default=None, description="Configuration UUID")
+
+    configuration_project_id: Optional[int] = Field(default=None, description="Project of the configuration")
     toolkit_id: Optional[int] = Field(default=None, description="Toolkit ID")
     toolkit_name: Optional[str] = Field(default=None, description="Toolkit name")
 
@@ -79,6 +81,7 @@ class OutlookApiWrapper(BaseModel):
             client_id=self.client_id,
             oauth_discovery_endpoint=self.oauth_discovery_endpoint,
             configuration_uuid=self.configuration_uuid,
+            configuration_project_id=self.configuration_project_id,
             toolkit_id=self.toolkit_id,
             toolkit_name=self.toolkit_name,
             auto_refresh_token=self.auto_refresh_token,
@@ -94,6 +97,7 @@ class OutlookApiWrapper(BaseModel):
                 oauth_discovery_endpoint=self.oauth_discovery_endpoint or "https://login.microsoftonline.com/common",
                 scopes=self.scopes,
                 configuration_uuid=self.configuration_uuid,
+                configuration_project_id=self.configuration_project_id,
                 toolkit_id=self.toolkit_id,
                 toolkit_name=self.toolkit_name,
                 client_id=self.client_id,
