@@ -3,6 +3,7 @@ from urllib.parse import urlparse, urlunparse
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from .oauth_app_mode import OAUTH_APP_ID_FIELD
 from .utils import (
     _hosting_to_cloud,
     _validate_atlassian_hosting_selection,
@@ -72,11 +73,19 @@ class ConfluenceConfiguration(BaseModel):
                         "subsections": [
                             {
                                 "name": "Basic",
+                                "key_fields": ["api_key"],
                                 "fields": ["username", "api_key"]
                             },
                             {
                                 "name": "Bearer",
+                                "key_fields": ["token"],
                                 "fields": ["token"]
+                            },
+                            # #7919: offered only when the project has an Atlassian app; the platform keeps the login
+                            {
+                                "name": "Sign in with Atlassian",
+                                "key_fields": ["oauth_app_id"],
+                                "fields": ["oauth_app_id"]
                             }
                         ]
                     },
@@ -108,6 +117,12 @@ class ConfluenceConfiguration(BaseModel):
     token: Optional[SecretStr] = Field(
         description=_CONFLUENCE_TOKEN_TOOLTIP,
         default=None
+    )
+    # The platform keeps the login and rotates it (#7916)
+    oauth_app_id: Optional[str] = OAUTH_APP_ID_FIELD
+    refresh_token: Optional[SecretStr] = Field(
+        default=None, description="Refresh token of the signed-in user (set by Sign in)",
+        json_schema_extra={"hidden": True},
     )
 
     @staticmethod
