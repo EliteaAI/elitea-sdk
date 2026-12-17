@@ -51,6 +51,8 @@ from ..langchain.constants import (
     READ_SKILL_FILE_TOOL_DESCRIPTION,
     READ_SKILL_OUTPUT_TOOL_DESCRIPTION,
     RUN_SKILL_SCRIPT_TOOL_DESCRIPTION,
+    CAPABILITY_SUGGESTION_MIN_SHARED_WORDS,
+    REQUEST_FUNCTION_WORDS,
     SEARCH_SKILLS_DESCRIPTION_MAX_CHARS,
     SEARCH_SKILLS_NAME_WEIGHT,
     SEARCH_SKILLS_NO_MATCH,
@@ -66,10 +68,12 @@ from ..langchain.constants import (
     SKILL_REGISTRY_TOTAL_DESCRIPTION_CHARS,
     SKILL_REMINDER_SUFFIX,
     SKILL_SEARCH_PROMPT,
+    SKILL_SUGGESTIONS_AGENT_GROUP,
     SKILL_SUGGESTIONS_ENTRY,
     SKILL_SUGGESTIONS_FOOTER,
     SKILL_SUGGESTIONS_HEADER,
     SKILL_SUGGESTIONS_LIMIT,
+    SKILL_SUGGESTIONS_PROJECT_GROUP,
     SKILL_SUGGESTIONS_MIN_TOKEN_CHARS,
     SKILL_SUGGESTIONS_SCORE_FLOOR,
     SKILL_DIR_PLACEHOLDERS,
@@ -1130,28 +1134,89 @@ def build_request_query(task) -> str:
     )
 
 
-def render_skill_suggestions(registry: SkillRegistry, task, excluded_names=()) -> str:
+def build_suggestion_query(task) -> str:
+    """The user's request as a suggestion query: the ranking query without function words."""
+    return ' '.join(word for word in build_request_query(task).split() if word not in REQUEST_FUNCTION_WORDS)
+
+
+def is_skill_suggestible(skill: dict, request_words: set) -> bool:
+    """Whether the request shares enough words with the skill, or names it: every word of its name is there."""
+    name = skill.get('name') or ''
+    words = set(build_suggestion_query(f"{name} {skill.get('description') or ''}").split())
+    name_words = set(build_suggestion_query(name).split())
+    return len(request_words & words) >= CAPABILITY_SUGGESTION_MIN_SHARED_WORDS or bool(
+        name_words and name_words <= request_words)
+
+
+def _select_agent_skills(attached_skills, excluded: set) -> list:
+    """The attached skills the model may load and has not loaded yet, once per name, in listing order."""
+    selected, seen = [], set(excluded)
+    for skill in sorted(attached_skills or [], key=lambda s: (s.get('skill_id') or 0, s.get('name') or '')):
+        name = _normalize_skill_name(skill)
+        if name and name not in seen and _is_model_invocable(skill):
+            seen.add(name)
+            selected.append(skill)
+    return selected
+
+
+def _select_project_suggestions(registry: SkillRegistry, task, excluded: set) -> list:
+    """Up to the limit of the best-ranked skills the request shares enough words with, within the floor of the best."""
     query = build_request_query(task)
-    if not query or not len(registry):
-        return ""
-    excluded = {(name or '').strip().lower() for name in excluded_names}
-    scored = [
-        (score, skill) for score, skill in registry.search_scored(query, SKILL_SUGGESTIONS_LIMIT + len(excluded))
-        if _normalize_skill_name(skill) not in excluded
-    ]
-    floor = scored[0][0] * SKILL_SUGGESTIONS_SCORE_FLOOR if scored else 0
-    matches = [skill for score, skill in scored if score >= floor][:SKILL_SUGGESTIONS_LIMIT]
-    if not matches:
-        return ""
-    logger.info("[Skills] Suggesting %d of %d skills for this request", len(matches), len(registry))
-    entries = "\n".join(
+    if not query:
+        return []
+    request_words = set(build_suggestion_query(task).split())
+    matches, floor = [], None
+    for score, skill in registry.search_scored(query, len(registry)):
+        if floor is not None and (score < floor or len(matches) == SKILL_SUGGESTIONS_LIMIT):
+            break
+        if _normalize_skill_name(skill) in excluded or not is_skill_suggestible(skill, request_words):
+            continue
+        floor = score * SKILL_SUGGESTIONS_SCORE_FLOOR if floor is None else floor
+        matches.append(skill)
+    return matches
+
+
+def _render_suggestion_entries(skills: list) -> str:
+    return "\n".join(
         SKILL_SUGGESTIONS_ENTRY.format(
             name=skill.get('name'),
             description=_shorten(' '.join(str(skill.get('description') or '').split()), SEARCH_SKILLS_DESCRIPTION_MAX_CHARS),
         )
-        for skill in matches
+        for skill in skills
     )
-    return f"{SKILL_SUGGESTIONS_HEADER}\n{entries}\n{SKILL_SUGGESTIONS_FOOTER}"
+
+
+def _render_agent_skill_entries(skills: list) -> str:
+    """The agent's own skills, cut to the listed registry's description budget and keeping its instruction hint."""
+    descriptions = [' '.join(str(s.get('description') or '').split()) for s in skills]
+    max_chars = _registry_description_max_chars([len(d) for d in descriptions])
+    return "\n".join(
+        SKILL_SUGGESTIONS_ENTRY.format(name=skill.get('name'), description=_registry_description(description, max_chars, skill))
+        for skill, description in zip(skills, descriptions)
+    )
+
+
+def render_skill_suggestions(registry: SkillRegistry, task, excluded_names=(), attached_skills=()) -> str:
+    """The agent's own skills on every turn, then the project skills this request shares enough words with."""
+    if not len(registry):
+        return ""
+    excluded = {(name or '').strip().lower() for name in excluded_names}
+    agent_skills = _select_agent_skills(attached_skills, excluded)
+    project_skills = _select_project_suggestions(
+        registry, task, excluded | {_normalize_skill_name(skill) for skill in attached_skills or []},
+    )
+    if not agent_skills and not project_skills:
+        return ""
+    logger.info(
+        "[Skills] Suggesting %d agent and %d of %d project skills for this request",
+        len(agent_skills), len(project_skills), len(registry),
+    )
+    if not agent_skills:
+        return f"{SKILL_SUGGESTIONS_HEADER}\n{_render_suggestion_entries(project_skills)}\n{SKILL_SUGGESTIONS_FOOTER}"
+    groups = [SKILL_SUGGESTIONS_AGENT_GROUP, _render_agent_skill_entries(agent_skills)]
+    if project_skills:
+        groups += [SKILL_SUGGESTIONS_PROJECT_GROUP, _render_suggestion_entries(project_skills)]
+    return f"{SKILL_SUGGESTIONS_HEADER}\n" + "\n".join(groups) + f"\n{SKILL_SUGGESTIONS_FOOTER}"
 
 
 def _shorten(description: str, max_chars: int) -> str:
