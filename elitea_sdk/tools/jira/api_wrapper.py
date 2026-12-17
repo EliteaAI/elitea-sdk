@@ -22,6 +22,7 @@ from ..exceptions import ToolkitConfigurationError
 from ..llm.img_utils import ImageDescriptionCache
 from ...runtime.langchain.document_loaders.utils import perform_llm_prediction_for_image_bytes
 from ..non_code_indexer_toolkit import NonCodeIndexerToolkit
+from ...runtime.utils.auth_refresh import install_session_refresh, platform_token_fetcher
 from ..utils import is_cookie_token, parse_cookie_string, get_file_bytes_from_artifact, detect_mime_type, normalize_base_url
 from ..utils.available_tools_decorator import extend_with_parent_available_tools
 from ..utils.content_parser import file_extension_by_chunker, process_content_by_type
@@ -799,6 +800,9 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
     additional_fields: list[str] | str | None = []
     verify_ssl: Optional[bool] = True
     custom_headers: Optional[Dict[str, str]] = {}
+    # Sign in with Atlassian (#7920): where the API lives (Cloud: api.atlassian.com) and the login to renew
+    oauth_api_base: Optional[str] = None
+    configuration_uuid: Optional[str] = None
     _client: Jira = PrivateAttr()
     _image_cache: ImageDescriptionCache = PrivateAttr(default_factory=ImageDescriptionCache)
     issue_search_pattern: str = r'/rest/api/\d+/search'
@@ -862,7 +866,9 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
             'cloud': self.cloud,
             'api_version': self.api_version,
             'verify_ssl': self.verify_ssl,
+            'oauth_api_base': self.oauth_api_base,
         }
+        api_url = self.oauth_api_base or self.base_url
 
         # Custom headers are part of the cache key and are applied once, inside the
         # factory, so a shared client is never mutated after it was handed out.
@@ -874,6 +880,13 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                 session = requests.Session()
                 session.cookies.update(parse_cookie_string(token))
                 client = JiraClient(url=self.base_url, session=session, cloud=self.cloud,
+                           verify_ssl=self.verify_ssl, api_version=self.api_version)
+            elif token and self.oauth_api_base:
+                session = requests.Session()
+                session.headers['Authorization'] = f'Bearer {token}'
+                # Before the client's /myself probe, so an expired access token is renewed there too
+                install_session_refresh(session, api_url, platform_token_fetcher(self.elitea, self.configuration_uuid))
+                client = JiraClient(url=api_url, session=session, cloud=self.cloud,
                            verify_ssl=self.verify_ssl, api_version=self.api_version)
             elif token:
                 client = JiraClient(url=self.base_url, token=token, cloud=self.cloud,
@@ -887,17 +900,24 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                     client._update_header(header, value)
             return client
 
-        # Get shared client from registry (or create new one)
+        # The OAuth session binds this run's refresher, so it must not be shared across runs
+        if self.oauth_api_base:
+            self._client = create_jira_client()
+            return
         registry = get_client_registry()
         self._client = registry.get_client(
             service_type='jira',
-            base_url=self.base_url,
+            base_url=api_url,
             auth_config=auth_config,
             factory=create_jira_client,
             key=ClientKey.from_legacy(
-                'jira', self.base_url, auth_config, extra={'custom_headers': custom_headers}
+                'jira', api_url, auth_config, extra={'custom_headers': custom_headers}
             ),
         )
+
+    def _site_url(self) -> str:
+        # Browse links use the site, never the api.atlassian.com OAuth base
+        return (getattr(self, 'base_url', None) or self._get_client().url).rstrip('/')
 
     def _get_client(self) -> Jira:
         if not hasattr(self, '_client') or self._client is None:
@@ -941,7 +961,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
             project_info = issue_fields.get("project") or {}
             project_id = project_info.get("id") or ""
 
-            issue_url = f"{self._client.url.rstrip('/')}/browse/{key}" if key else self._client.url
+            issue_url = f"{self._site_url()}/browse/{key}" if key else self._site_url()
 
             assignee_info = issue_fields.get("assignee") or {}
             assignee = assignee_info.get("displayName") or "None"
@@ -963,7 +983,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                     rel_issues = {
                         "type": rel_type,
                         "key": rel_key,
-                        "url": f"{self._client.url.rstrip('/')}/browse/{rel_key}",
+                        "url": f"{self._site_url()}/browse/{rel_key}",
                     }
 
             parsed_issue = {
@@ -1109,7 +1129,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
             # used in case linkage via `update` is required
             update = dict(params["update"]) if (params.get("update")) is not None else None
             issue = client.create_issue(fields=dict(params["fields"]), update=update)
-            issue_url = f"{client.url.rstrip('/')}/browse/{issue['key']}"
+            issue_url = f"{self._site_url()}/browse/{issue['key']}"
             logger.info(f"issue is created: {issue}")
             self._add_default_labels(issue_key=issue['key'])
             return {
@@ -1143,7 +1163,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
             client.set_issue_status(issue_key=issue_key, status_name=status_name, fields=fields_data,
                                           update=update)
             logger.info(f"issue is updated: {issue_key} with status {status_name}")
-            issue_url = f"{client.url.rstrip('/')}/browse/{issue_key}"
+            issue_url = f"{self._site_url()}/browse/{issue_key}"
             self._add_default_labels(issue_key=issue_key)
             return f"Done. Status for issue {issue_key} was updated successfully. You can view it at {issue_url}."
         except ToolException as e:
@@ -1169,7 +1189,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
             # PUT via the version-aware resource URL: `client.update_issue` hardcodes /rest/api/2,
             # which rejects the ADF values Cloud v3 requires for description.
             issue = client.put(f"{client.resource_url('issue')}/{key}", data=update_body)
-            issue_url = f"{client.url.rstrip('/')}/browse/{key}"
+            issue_url = f"{self._site_url()}/browse/{key}"
             output = f"Done. Issue {key} has been updated successfully. You can view it at {issue_url}. Details: {str(issue)}"
             logger.info(output)
             return output
@@ -1242,7 +1262,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                 comment = {"content": [{"content": [{"text": comment,"type": "text"}],"type": "paragraph"}],"type": "doc","version": 1}
             response = client.issue_add_comment(issue_key, comment)
             comment_id = response.get('id', 'unknown') if response else 'unknown'
-            issue_url = f"{client.url.rstrip('/')}/browse/{issue_key}"
+            issue_url = f"{self._site_url()}/browse/{issue_key}"
             output = f"Done. Comment {comment_id} is added for issue {issue_key}. You can view it at {issue_url}"
             logger.info(output)
             self._add_default_labels(issue_key=issue_key)
@@ -1395,7 +1415,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
             )
 
             # Return success message
-            issue_url = f"{client.url.rstrip('/')}/browse/{issue_key}"
+            issue_url = f"{self._site_url()}/browse/{issue_key}"
             file_type = "image" if mime_type.startswith('image/') else "video" if mime_type.startswith('video/') else "file"
             return (
                 f"File '{uploaded_filename}' uploaded and added to {issue_key} description as {file_type}. "
@@ -1486,7 +1506,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
             # Update comment
             client.issue_edit_comment(issue_key, comment_id, new_body)
 
-            issue_url = f"{client.url.rstrip('/')}/browse/{issue_key}"
+            issue_url = f"{self._site_url()}/browse/{issue_key}"
             file_type = "image" if mime_type.startswith('image/') else "video" if mime_type.startswith('video/') else "file"
             return (
                 f"File '{uploaded_filename}' uploaded and added to {issue_key} comment {comment_id} as {file_type}. "
@@ -1557,7 +1577,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
             )
             client.raise_for_status(response)
             if re.match(self.issue_search_pattern, relative_url):
-                response_text = process_search_response(client.url, response, payload_params)
+                response_text = process_search_response(self._site_url(), response, payload_params)
             else:
                 response_text = response.text
         else:
@@ -1735,10 +1755,11 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
         try:
             # Extract the path from the URL - the client is already configured with base URL
             # and authentication, so we just need the path part
-            if attachment_url.startswith(self.base_url):
-                relative_path = attachment_url[len(self.base_url):]
-            else:
-                relative_path = attachment_url
+            relative_path = attachment_url
+            for prefix in filter(None, (self.oauth_api_base, self.base_url)):
+                if attachment_url.startswith(prefix):
+                    relative_path = attachment_url[len(prefix):]
+                    break
 
             # Remove leading slash if present
             if relative_path.startswith('/'):
@@ -2594,7 +2615,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                                        IndexerKeywords.CONTENT_FILE_NAME.value: attachment['filename'],
                                        'id': attachment_id,
                                        'issue_key': issue_key,
-                                       'source': f"{self.base_url.rstrip('/')}/browse/{issue_key}",
+                                       'source': f"{self._site_url()}/browse/{issue_key}",
                                        'filename': attachment['filename'],
                                        'created': attachment.get('created'),
                                        'mimeType': attachment.get('mimeType'),
@@ -2618,7 +2639,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                                        # the same number as an issue.
                                        'id': f"comment_{comment.get('id')}",
                                        'issue_key': issue_key,
-                                       'source': f"{self.base_url.rstrip('/')}/browse/{issue_key}",
+                                       'source': f"{self._site_url()}/browse/{issue_key}",
                                        'created': comment.get('created'),
                                        'author': comment.get('author'),
                                        IndexerKeywords.PARENT.value: base_document.metadata.get('id', None),
@@ -2787,7 +2808,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
             metadata = {
                 "id": issue["id"],
                 "issue_key": issue["key"],
-                "source": f"{self.base_url.rstrip('/')}/browse/{issue['key']}",
+                "source": f"{self._site_url()}/browse/{issue['key']}",
                 "author": issue["fields"].get("reporter", {}).get("emailAddress") if issue["fields"].get("reporter") else None,
                 "status": issue["fields"].get("status", {}).get("name") if issue["fields"].get("status") else None,
                 "updated_on": issue["fields"].get("updated"),

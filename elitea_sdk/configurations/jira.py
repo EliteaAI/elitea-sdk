@@ -3,7 +3,8 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from .oauth_app_mode import OAUTH_APP_ID_FIELD
+from .atlassian_oauth import JIRA_OAUTH, cloud_id_field
+from .oauth_app_mode import OAUTH_APP_ID_FIELD, SavedLogin, saved_login_field
 from .utils import (
     _hosting_to_cloud,
     _resolve_jira_version_candidates,
@@ -113,6 +114,7 @@ class JiraConfiguration(BaseModel):
                 },
                 "section": "credentials",
                 "type": "jira",
+                "oauth": JIRA_OAUTH,
                 "categories": ["project management"],
                 "extra_categories": ["jira", "issue tracking", "project management", "agile"],
             }
@@ -145,6 +147,8 @@ class JiraConfiguration(BaseModel):
         default=None, description="Refresh token of the signed-in user (set by Sign in)",
         json_schema_extra={"hidden": True},
     )
+    saved_login: SavedLogin = saved_login_field()
+    cloud_id: Optional[str] = cloud_id_field()
 
     @staticmethod
     def check_connection(settings: dict) -> str | None:
@@ -168,6 +172,10 @@ class JiraConfiguration(BaseModel):
         username = settings.get('username')
         api_key = settings.get('api_key')
         token = settings.get('token')
+        # Sign in with Atlassian: Main redeemed the saved login for this check (#7920)
+        access_token = settings.get('access_token')
+        if access_token and settings.get('oauth_app_id'):
+            token, username, api_key = access_token, None, None
 
         # Validate base URL
         if not base_url:
@@ -202,7 +210,10 @@ class JiraConfiguration(BaseModel):
         has_token = bool(token and str(token).strip())
 
         if not (has_basic_auth or has_token):
+            if settings.get('oauth_app_id'):
+                return "Not signed in: use Sign in with Atlassian on this credential"
             return "Authentication required: Provide either username + API key, or bearer token"
+
 
         # Setup authentication headers
         headers = {'Accept': 'application/json'}
@@ -226,6 +237,10 @@ class JiraConfiguration(BaseModel):
         candidates = _resolve_jira_version_candidates(
             settings.get('hosting'), base_url, settings.get('api_version'),
         )
+        # Version from the site URL first; a Cloud OAuth token then goes through api.atlassian.com (#7920)
+        if access_token and settings.get('oauth_app_id') and settings.get('cloud_id'):
+            from .atlassian_oauth import oauth_api_base
+            base_url = oauth_api_base('jira', base_url, settings.get('cloud_id'))
         responses = []
         reported = None
 
