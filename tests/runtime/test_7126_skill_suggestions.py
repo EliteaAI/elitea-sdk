@@ -67,7 +67,7 @@ def test_the_matching_project_skill_is_suggested_for_the_request():
 
 def test_the_cached_prefix_is_identical_whatever_the_request_matches():
     prefix_release, _ = _system_blocks({'project_skills': PROJECT})
-    prefix_sql, suffix_sql = _system_blocks({'project_skills': PROJECT}, task='is this SQL query safe?')
+    prefix_sql, suffix_sql = _system_blocks({'project_skills': PROJECT}, task='review this SQL query for injection')
     prefix_none, suffix_none = _system_blocks({'project_skills': PROJECT}, task='What is 2 + 2?')
 
     assert prefix_release == prefix_sql == prefix_none
@@ -142,12 +142,12 @@ def test_a_multimodal_request_is_searched_by_its_text_blocks():
 
 
 def test_at_most_five_skills_are_suggested_after_exclusions():
-    project = [_skill(i, f'report-{i}', 'Builds a report.') for i in range(100, 110)]
+    project = [_skill(i, f'report-{i}', 'Builds a weekly report.') for i in range(100, 110)]
     registry = SkillRegistry.from_sources([], project)
 
-    block = render_skill_suggestions(registry, 'build me a report', excluded_names=['report-100', 'report-101'])
+    block = render_skill_suggestions(registry, 'builds the weekly report', excluded_names=['report-100', 'report-101'])
     names = [line.split(':', 1)[0] for line in block.splitlines()[2:-1]]
-    unexcluded = render_skill_suggestions(registry, 'build me a report', excluded_names=['nope', 'none'])
+    unexcluded = render_skill_suggestions(registry, 'builds the weekly report', excluded_names=['nope', 'none'])
 
     assert len(names) == SKILL_SUGGESTIONS_LIMIT
     assert not {'report-100', 'report-101'} & set(names)

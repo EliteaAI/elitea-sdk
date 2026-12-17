@@ -32,7 +32,6 @@ from ..langchain.constants import (
     LOAD_SKILL_DISCOVERY_ARGUMENT,
     LOAD_SKILL_DISCOVERY_TOOL_DESCRIPTION,
     LOAD_SKILL_UNKNOWN_DISCOVERY,
-    REQUEST_FUNCTION_WORDS,
     SEARCH_CAPABILITIES_NO_MATCH,
     SEARCH_CAPABILITIES_NO_QUERY,
     SEARCH_CAPABILITIES_QUERY_HEADER,
@@ -62,6 +61,7 @@ from .skill_tools import (
     _tokenize,
     append_skill_file_tools,
     build_request_query,
+    build_suggestion_query,
     build_skill_ranker,
     extract_request_text,
     parse_skill_query,
@@ -336,11 +336,6 @@ class CapabilityRegistry:
         if ref in self.suggested_refs:
             return OFFERED_BY_SUGGESTION
         return OFFERED_BY_SEARCH if ref in self.searched_refs else None
-
-
-def build_suggestion_query(task) -> str:
-    """The user's request as a suggestion query: the ranking query without function words."""
-    return ' '.join(word for word in build_request_query(task).split() if word not in REQUEST_FUNCTION_WORDS)
 
 
 def best_matching_tool_names(capability: Capability, query: str) -> list:

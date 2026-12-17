@@ -26,6 +26,7 @@ except ImportError:
 from ..langchain.constants import (
     CAPABILITY_UNUSED_EVENT,
     ELITEA_RS,
+    SKILL_INVOKED_SEARCH_REMINDER_SUFFIX,
     SKILL_REMINDER_SUFFIX,
     SKILL_SEARCH_REMINDER_SUFFIX,
     SKILLS_SECTION_ENTRY,
@@ -1161,6 +1162,12 @@ class LLMNode(BaseTool):
         return not (isinstance(settings, dict) and settings.get('suggestions') is False)
 
     @staticmethod
+    def _select_skill_reminder(configurable: dict, search_only: bool) -> str:
+        if not search_only:
+            return SKILL_REMINDER_SUFFIX
+        return SKILL_INVOKED_SEARCH_REMINDER_SUFFIX if configurable.get('invoked_skills') else SKILL_SEARCH_REMINDER_SUFFIX
+
+    @staticmethod
     def _collect_active_skill_names(configurable: dict, chat_history) -> set:
         invoked = {
             (skill.get('name') or '').strip().lower()
@@ -1771,6 +1778,7 @@ class LLMNode(BaseTool):
                     next(t.registry for t in prebuilt_filtered_tools if isinstance(t, SearchSkillsTool)),
                     func_args.get('task'),
                     self._collect_active_skill_names(configurable, func_args.get('chat_history')),
+                    configurable.get('attached_skills'),
                 )
                 if suggestions:
                     skills_section = f"{skills_section}\n\n{suggestions}" if skills_section else suggestions
@@ -1779,7 +1787,7 @@ class LLMNode(BaseTool):
             # A one-line reminder in the (already uncached) dynamic suffix puts the
             # instruction last, where it competes with the conversation itself.
             if skill_registry_advertised:
-                reminder = SKILL_SEARCH_REMINDER_SUFFIX if search_only else SKILL_REMINDER_SUFFIX
+                reminder = self._select_skill_reminder(configurable, search_only)
                 skills_section = f"{skills_section}\n\n{reminder}" if skills_section else reminder
 
             task_content = self._task_message_content(func_args.get('task'))

@@ -1,8 +1,8 @@
 """Skill turns without project_capabilities, and what the model received for each before capability discovery (#6748).
 
 The JSON beside this module was written by ``capture_turn`` on the shipped skill path (elitea-sdk 527ea0d3) and
-rewritten for the skill load wording of #7963, so a turn with no capability registry can be compared byte for byte
-with today.
+rewritten for the skill load wording of #7963 and its agent skill search, so a turn with no capability registry can be
+compared byte for byte with today.
 """
 import json
 import pathlib
