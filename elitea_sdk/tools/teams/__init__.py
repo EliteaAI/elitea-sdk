@@ -118,6 +118,7 @@ class TeamsToolkit(BaseToolkit):
                 oauth_discovery_endpoint=teams_config['oauth_discovery_endpoint'],
                 scopes=teams_config.get('scopes'),
                 configuration_uuid=teams_config.get('configuration_uuid'),
+                configuration_project_id=teams_config.get('configuration_project_id'),
                 toolkit_id=toolkit_id,
                 toolkit_name=toolkit_name,
                 client_id=teams_config.get('client_id'),

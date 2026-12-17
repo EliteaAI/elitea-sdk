@@ -285,6 +285,7 @@ class TeamsGraphWrapper:
         client_id: Optional[str] = None,
         oauth_discovery_endpoint: Optional[str] = None,
         configuration_uuid: Optional[str] = None,
+        configuration_project_id: Optional[int] = None,
         toolkit_id: Optional[int] = None,
         toolkit_name: Optional[str] = None,
         auto_refresh_token: Optional[bool] = None,
@@ -295,6 +296,7 @@ class TeamsGraphWrapper:
         self._client_id = client_id
         self._oauth_discovery_endpoint = oauth_discovery_endpoint
         self._configuration_uuid = configuration_uuid
+        self._configuration_project_id = configuration_project_id
         self._toolkit_id = toolkit_id
         self._auto_refresh_token = auto_refresh_token
         self._toolkit_name = toolkit_name
@@ -329,6 +331,7 @@ class TeamsGraphWrapper:
             scopes=self._scopes,
             status=resp.status_code,
             configuration_uuid=self._configuration_uuid,
+            configuration_project_id=self._configuration_project_id,
             toolkit_id=self._toolkit_id,
             toolkit_name=self._toolkit_name,
             client_id=self._client_id,

@@ -237,6 +237,7 @@ class TeamsConfiguration(BaseModel):
         scopes: Optional[List[str]],
         status: Optional[int] = None,
         configuration_uuid: Optional[str] = None,
+        configuration_project_id: Optional[int] = None,
         toolkit_id: Optional[int] = None,
         toolkit_name: Optional[str] = None,
         client_id: Optional[str] = None,
@@ -313,6 +314,8 @@ class TeamsConfiguration(BaseModel):
             resource_metadata["scopes_supported"] = effective_scopes
         if configuration_uuid:
             resource_metadata["configuration_uuid"] = configuration_uuid
+            if configuration_project_id:
+                resource_metadata["configuration_project_id"] = configuration_project_id
         if toolkit_id is not None:
             resource_metadata["toolkit_id"] = toolkit_id
 
