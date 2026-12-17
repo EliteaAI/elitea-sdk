@@ -3,7 +3,8 @@ from urllib.parse import urlparse, urlunparse
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from .oauth_app_mode import OAUTH_APP_ID_FIELD
+from .atlassian_oauth import CONFLUENCE_OAUTH, cloud_id_field
+from .oauth_app_mode import OAUTH_APP_ID_FIELD, SavedLogin, saved_login_field
 from .utils import (
     _hosting_to_cloud,
     _validate_atlassian_hosting_selection,
@@ -92,6 +93,7 @@ class ConfluenceConfiguration(BaseModel):
                 },
                 "section": "credentials",
                 "type": "confluence",
+                "oauth": CONFLUENCE_OAUTH,
                 "categories": ["documentation"],
                 "extra_categories": ["confluence", "wiki", "documentation", "knowledge base"],
             }
@@ -124,6 +126,8 @@ class ConfluenceConfiguration(BaseModel):
         default=None, description="Refresh token of the signed-in user (set by Sign in)",
         json_schema_extra={"hidden": True},
     )
+    saved_login: SavedLogin = saved_login_field()
+    cloud_id: Optional[str] = cloud_id_field()
 
     @staticmethod
     def check_connection(settings: dict) -> str | None:
