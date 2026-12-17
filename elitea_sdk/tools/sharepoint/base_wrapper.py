@@ -265,3 +265,19 @@ class BaseSharepointWrapper(ABC):
     def library_list_client(self):
         """A :class:`library_metadata.GraphListClient` bound to this backend's credential."""
         raise ToolException(self._LIBRARY_MODE_NOT_SUPPORTED)
+
+    _GRAPH_ONLY_MESSAGE = (
+        "{tool} needs Microsoft Graph access: use a SharePoint credential with a Microsoft sign-in (OAuth, "
+        "'Login' on the toolkit) that includes Files.ReadWrite.All or Sites.ReadWrite.All. "
+        "This toolkit uses app credentials or a plain bearer token (REST), which does not support it."
+    )
+
+    def graph_request(self, method: str, path: str, params: Optional[dict] = None,
+                      body: Optional[dict] = None):
+        """Generic Microsoft Graph call (Graph backend only)."""
+        raise ToolException(self._GRAPH_ONLY_MESSAGE.format(tool="graph_request"))
+
+    def move_file(self, source_path: str, target_folder_path: str, new_name: Optional[str] = None,
+                  replace: bool = False):
+        """Move (and optionally rename) a file within one document library (Graph backend only)."""
+        raise ToolException(self._GRAPH_ONLY_MESSAGE.format(tool="move_file"))

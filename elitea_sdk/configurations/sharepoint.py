@@ -17,7 +17,7 @@ SHAREPOINT_SCOPE_DESCRIPTIONS: Dict[str, str] = {
         "Read sites, lists and files in site libraries: get_lists, read_list, get_list_columns, "
         "get_files_list, read_document, connection test."
     ),
-    "Sites.ReadWrite.All": "Add list items and upload files to sites: create_list_item, upload_file.",
+    "Sites.ReadWrite.All": "Add list items and upload files to sites: create_list_item, upload_file, move_file, graph_request (writes).",
     "Files.Read.All": "Read files you can open, including OneDrive: get_files_list, read_document.",
     "Files.ReadWrite.All": (
         "Open sharing links and file URLs, upload files: read_file_from_sharing_link, read_file_from_url, "

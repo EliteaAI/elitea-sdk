@@ -415,6 +415,26 @@ UploadFile = create_model(
         default=True))
 )
 
+MoveFile = create_model(
+    "MoveFile",
+    source_path=(str, Field(description="Server-relative path of the file, e.g. '/sites/MySite/Shared Documents/a/report.docx'.")),
+    target_folder_path=(str, Field(description="Server-relative destination folder in the same library, e.g. '/sites/MySite/Shared Documents/archive'.")),
+    new_name=(Optional[str], Field(default=None, description="Optional new file name (rename while moving).")),
+    replace=(Optional[bool], Field(default=False, description="Overwrite a same-named file in the target. Default: fail on conflict.")),
+)
+
+GraphRequest = create_model(
+    "GraphRequest",
+    method=(str, Field(description="HTTP method: GET, POST, PATCH, PUT or DELETE.")),
+    path=(str, Field(description=(
+        "Microsoft Graph v1.0 path starting with '/', e.g. '/drives/{drive_id}/items/{item_id}'. "
+        "'{site_id}' and '{drive_id}' are filled in for the toolkit site. "
+        "Example move: PATCH '/drives/{drive_id}/items/<item-id>' with body "
+        "{\"parentReference\": {\"id\": \"<target-folder-id>\"}}."))),
+    params=(Optional[dict], Field(default=None, description="Query parameters, e.g. {'$select': 'id,name'}.")),
+    body=(Optional[dict], Field(default=None, description="JSON request body for POST/PATCH/PUT.")),
+)
+
 AddAttachmentToListItem = create_model(
     "AddAttachmentToListItem",
     list_title=(str, Field(description="Name of the SharePoint list")),
@@ -939,6 +959,28 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 requested=describe_requested_range(start_line, end_line))
         return bound_read_result(
             result, path, start_line=start_line, end_line=end_line)
+
+    @tool_group('write')
+    def move_file(self, source_path: str, target_folder_path: str, new_name: Optional[str] = None,
+                  replace: bool = False):
+        """Move (and optionally rename) a file to another folder of the same SharePoint document library.
+
+        Requires a credential with a Microsoft sign-in (OAuth); it does not work with app credentials.
+        """
+        self._sync_backend_context()
+        return self._backend.move_file(source_path, target_folder_path, new_name, replace)
+
+    @tool_group('execute')
+    def graph_request(self, method: str, path: str, params: Optional[dict] = None,
+                      body: Optional[dict] = None):
+        """Call any Microsoft Graph v1.0 endpoint (move/rename/copy/delete files, permissions, etc.).
+
+        Requires a credential with a Microsoft sign-in (OAuth); it does not work with app credentials.
+        Limited to what the credential's OAuth scopes allow, and can delete data. Prefer dedicated tools
+        when one exists. On failure the error contains Graph's message.
+        """
+        self._sync_backend_context()
+        return self._backend.graph_request(method, path, params, body)
 
     @tool_group('write')
     def upload_file(self, folder_path: str, filepath: Optional[str] = None,
@@ -2709,6 +2751,18 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 "description": self.upload_file.__doc__,
                 "args_schema": UploadFile,
                 "ref": self.upload_file,
+            },
+            {
+                "name": "move_file",
+                "description": self.move_file.__doc__,
+                "args_schema": MoveFile,
+                "ref": self.move_file,
+            },
+            {
+                "name": "graph_request",
+                "description": self.graph_request.__doc__,
+                "args_schema": GraphRequest,
+                "ref": self.graph_request,
             },
             {
                 "name": "read_file_from_sharing_link",
