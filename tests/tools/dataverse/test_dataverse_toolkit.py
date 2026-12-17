@@ -243,7 +243,9 @@ def test_config_schema_exposes_configuration_and_tools():
     schema = DataverseToolkit.toolkit_config_schema().model_json_schema()
     assert set(schema["properties"]) == {"dataverse_configuration", "selected_tools"}
     fields = DataverseConfiguration.model_json_schema()["properties"]
-    assert fields["client_secret"]["format"] == "password"
+    # Optional since #7918 (a saved login keeps it in Main), still a password field
+    assert {"format": "password", "type": "string", "writeOnly": True} in fields["client_secret"]["anyOf"]
+    assert fields["saved_login"]["hidden"] is True
     # Stored in the vault (password format) but never rendered: only the Login flow sets it
     assert fields["refresh_token"]["hidden"] is True
     assert {"format": "password", "type": "string", "writeOnly": True} in fields["refresh_token"]["anyOf"]
@@ -637,3 +639,24 @@ def test_activate_record_is_a_write_tool():
     kit = DataverseToolkit.toolkit_config_schema().model_json_schema()
     groups = kit["properties"]["selected_tools"]["tool_groups"]
     assert groups["activate_record"] == "write"
+
+
+# --- #7918 follow-up: Main validates the expanded settings against the toolkit schema before a Test run ---------
+
+EXPANDED_WITH_LOGIN = {"url": "https://onecrm.crm4.dynamics.com", "tenant_id": "t-1", "client_id": "c-1",
+                       "saved_login": True, "configuration_uuid": "uuid-1", "configuration_project_id": 596}
+
+
+def test_the_expanded_settings_of_a_signed_in_credential_pass_the_toolkit_schema():
+    # Expansion drops client_secret once a login is saved; the schema refused it, so Main fell back to the bare
+    # reference and the Test page said "Missing required fields: url, tenant_id, client_id, client_secret"
+    schema = DataverseToolkit.toolkit_config_schema()
+    assert schema.model_validate({"dataverse_configuration": EXPANDED_WITH_LOGIN})
+
+
+@pytest.mark.parametrize("saved_login", [None, False])
+def test_a_credential_without_a_saved_login_still_needs_its_secret(saved_login):
+    with pytest.raises(ValueError, match="client_secret"):
+        DataverseConfiguration.model_validate({**EXPANDED_WITH_LOGIN, "saved_login": saved_login})
+    assert DataverseConfiguration.model_validate({**EXPANDED_WITH_LOGIN, "saved_login": saved_login,
+                                                  "client_secret": "s"})
