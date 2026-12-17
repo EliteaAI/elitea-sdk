@@ -4,7 +4,9 @@ from typing import Optional
 from urllib.parse import quote, urlencode, urlparse
 
 import requests
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+
+from .oauth_app_mode import SavedLogin, saved_login_field
 
 log = logging.getLogger(__name__)
 
@@ -36,12 +38,21 @@ class DataverseConfiguration(BaseModel):
     url: str = Field(description="Dataverse environment URL, e.g. https://onecrmepam.crm4.dynamics.com")
     tenant_id: str = Field(description="Entra tenant ID (GUID) or verified domain")
     client_id: str = Field(description="Entra app (client) ID")
-    client_secret: SecretStr = Field(description="Entra app client secret")
+    # Required unless the platform holds a saved login: expansion then keeps the secret in Main (#7918)
+    client_secret: Optional[SecretStr] = Field(default=None, description="Entra app client secret")
     # Set by the Login button on the toolkit page, never typed by the user; stored in the vault like other secrets
     refresh_token: Optional[SecretStr] = Field(
         default=None, description="Refresh token of the signed-in user (set by Login)",
         json_schema_extra={"hidden": True},
     )
+
+    saved_login: SavedLogin = saved_login_field()
+
+    @model_validator(mode="after")
+    def _secret_unless_saved_login(self):
+        if not self.saved_login and not _secret(self.client_secret):
+            raise ValueError("Enter client_secret")
+        return self
 
     @staticmethod
     def check_connection(settings: dict) -> str | None:
