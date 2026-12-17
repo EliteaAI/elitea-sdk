@@ -262,6 +262,10 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
         self._raise_with_body(resp)
 
     _GRAPH_METHODS = ("GET", "POST", "PATCH", "PUT", "DELETE")
+    _GRAPH_MAX_CHARS = 20000
+    _GRAPH_ERROR_CHARS = 1500
+    _GRAPH_PATH_ERROR = ("path must be relative to https://graph.microsoft.com/v1.0 and start with '/', "
+                         "e.g. '/drives/{drive_id}/root/children'")
 
     def graph_request(self, method: str, path: str, params: Optional[dict] = None,
                       body: Optional[dict] = None):
@@ -272,8 +276,10 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
         method = (method or "").upper()
         if method not in self._GRAPH_METHODS:
             raise ToolException(f"method must be one of {', '.join(self._GRAPH_METHODS)}")
-        if not path.startswith("/") or path.startswith("//") or "://" in path or ".." in path:
-            raise ToolException("path must be relative to https://graph.microsoft.com/v1.0, e.g. '/drives/{drive_id}/root/children'")
+        # Only a '..' path segment is traversal; a name like 'v1..2.txt' is fine
+        if (not path.startswith("/") or path.startswith("//") or "://" in path
+                or re.search(r"(^|/)\.\.(/|$)", path)):
+            raise ToolException(self._GRAPH_PATH_ERROR)
         if "{site_id}" in path:
             path = path.replace("{site_id}", self._resolve_site_id())
         if "{drive_id}" in path:
@@ -286,13 +292,24 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
         resp = send()
         if resp.status_code == 401 and self._try_refresh_token():
             resp = send()
-        self._raise_with_body(resp)
+        if not resp.ok:
+            if resp.status_code == 401:
+                self._raise_with_body(resp)   # sign-in required: the platform's login prompt
+            # Graph's own message ('invalidRequest: ...') is what lets the agent fix its path or body
+            logging.error("Graph API HTTP %s for %s: %s", resp.status_code, resp.url, resp.text[:self._GRAPH_ERROR_CHARS])
+            raise ToolException(f"Graph {method} {path} failed with HTTP {resp.status_code}: "
+                                f"{resp.text[:self._GRAPH_ERROR_CHARS]}")
         if not resp.content:
             return {"status": resp.status_code}
+        if len(resp.text) > self._GRAPH_MAX_CHARS:
+            return {"status": resp.status_code, "truncated": True,
+                    "text": resp.text[:self._GRAPH_MAX_CHARS],
+                    "hint": "Response cut at 20000 characters; narrow it with params such as "
+                            "{'$top': 20, '$select': 'id,name'}."}
         try:
             return resp.json()
         except ValueError:
-            return {"status": resp.status_code, "text": resp.text[:20000]}
+            return {"status": resp.status_code, "text": resp.text}
 
     def _resolve_item(self, path: str) -> Tuple[str, dict]:
         """(drive_id, driveItem) for a server-relative file or folder path; raises ToolException if absent."""

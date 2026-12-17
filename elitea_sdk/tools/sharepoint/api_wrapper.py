@@ -725,16 +725,21 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
     @tool_group('write')
     def move_file(self, source_path: str, target_folder_path: str, new_name: Optional[str] = None,
                   replace: bool = False):
-        """Move (and optionally rename) a file to another folder of the same SharePoint document library."""
+        """Move (and optionally rename) a file to another folder of the same SharePoint document library.
+
+        Requires a credential with a Microsoft sign-in (OAuth); it does not work with app credentials.
+        """
         self._sync_backend_context()
         return self._backend.move_file(source_path, target_folder_path, new_name, replace)
 
-    @tool_group('write')
+    @tool_group('execute')
     def graph_request(self, method: str, path: str, params: Optional[dict] = None,
                       body: Optional[dict] = None):
         """Call any Microsoft Graph v1.0 endpoint (move/rename/copy/delete files, permissions, etc.).
 
-        Limited to what the credential's OAuth scopes allow. Prefer dedicated tools when one exists.
+        Requires a credential with a Microsoft sign-in (OAuth); it does not work with app credentials.
+        Limited to what the credential's OAuth scopes allow, and can delete data. Prefer dedicated tools
+        when one exists. On failure the error contains Graph's message.
         """
         self._sync_backend_context()
         return self._backend.graph_request(method, path, params, body)
