@@ -261,3 +261,15 @@ class BaseSharepointWrapper(ABC):
     def library_list_client(self):
         """A :class:`library_metadata.GraphListClient` bound to this backend's credential."""
         raise ToolException(self._LIBRARY_MODE_NOT_SUPPORTED)
+
+    def graph_request(self, method: str, path: str, params: Optional[dict] = None,
+                      body: Optional[dict] = None):
+        """Generic Microsoft Graph call (Graph backend only)."""
+        raise ToolException(
+            "graph_request needs a Microsoft sign-in (OAuth) credential; this toolkit uses the REST backend.")
+
+    def move_file(self, source_path: str, target_folder_path: str, new_name: Optional[str] = None,
+                  replace: bool = False):
+        """Move (and optionally rename) a file within one document library (Graph backend only)."""
+        raise ToolException(
+            "move_file needs a Microsoft sign-in (OAuth) credential; this toolkit uses the REST backend.")

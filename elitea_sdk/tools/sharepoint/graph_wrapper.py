@@ -261,6 +261,86 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
             resp = requests.delete(url, headers=self._auth_headers(), timeout=30)
         self._raise_with_body(resp)
 
+    _GRAPH_METHODS = ("GET", "POST", "PATCH", "PUT", "DELETE")
+
+    def graph_request(self, method: str, path: str, params: Optional[dict] = None,
+                      body: Optional[dict] = None):
+        """Call any Microsoft Graph v1.0 endpoint with this credential's token.
+
+        ``path`` is relative to /v1.0; ``{site_id}`` and ``{drive_id}`` are filled from the toolkit site.
+        """
+        method = (method or "").upper()
+        if method not in self._GRAPH_METHODS:
+            raise ToolException(f"method must be one of {', '.join(self._GRAPH_METHODS)}")
+        if not path.startswith("/") or path.startswith("//") or "://" in path or ".." in path:
+            raise ToolException("path must be relative to https://graph.microsoft.com/v1.0, e.g. '/drives/{drive_id}/root/children'")
+        if "{site_id}" in path:
+            path = path.replace("{site_id}", self._resolve_site_id())
+        if "{drive_id}" in path:
+            path = path.replace("{drive_id}", self._resolve_drive_id())
+        url = f"{_GRAPH_BASE}{path}"
+
+        def send():
+            return requests.request(method, url, headers=self._auth_headers(), params=params or None,
+                                    json=body if body is not None else None, timeout=60)
+        resp = send()
+        if resp.status_code == 401 and self._try_refresh_token():
+            resp = send()
+        self._raise_with_body(resp)
+        if not resp.content:
+            return {"status": resp.status_code}
+        try:
+            return resp.json()
+        except ValueError:
+            return {"status": resp.status_code, "text": resp.text[:20000]}
+
+    def _resolve_item(self, path: str) -> Tuple[str, dict]:
+        """(drive_id, driveItem) for a server-relative file or folder path; raises ToolException if absent."""
+        for did, remainder in self._resolve_drive_and_folder(path):
+            url = f"{_GRAPH_BASE}/drives/{did}/root"
+            if remainder:
+                url += f":/{quote(remainder, safe='/')}"
+            resp = self._get_raw(url, headers=self._auth_headers(), timeout=60)
+            if resp.ok:
+                return did, resp.json()
+        raise ToolException(f"Path not found: '{path}'")
+
+    def move_file(self, source_path: str, target_folder_path: str, new_name: Optional[str] = None,
+                  replace: bool = False):
+        """Move (and optionally rename) a file to another folder of the same document library.
+
+        Args:
+            source_path: Server-relative file path, e.g. '/sites/MySite/Shared Documents/a/report.docx'
+            target_folder_path: Server-relative destination folder, same format as upload_file folder_path
+            new_name: Optional new file name
+            replace: If True, overwrite a file with the same name in the target; otherwise fail on conflict
+
+        Returns:
+            dict with {id, name, webUrl, path}
+        """
+        src_drive, item = self._resolve_item(source_path)
+        if 'file' not in item:
+            raise ToolException(f"'{source_path}' is not a file")
+        dst_drive, folder = self._resolve_item(target_folder_path)
+        if 'folder' not in folder:
+            raise ToolException(f"'{target_folder_path}' is not a folder")
+        if src_drive != dst_drive:
+            raise ToolException(
+                "Source and target are in different document libraries; move works within one library only.")
+        body = {"parentReference": {"id": folder['id']}}
+        if new_name:
+            body["name"] = new_name
+        conflict = "replace" if replace else "fail"
+        result = self.graph_request(
+            "PATCH", f"/drives/{src_drive}/items/{item['id']}",
+            params={"@microsoft.graph.conflictBehavior": conflict}, body=body)
+        return {
+            'id': result.get('id'),
+            'name': result.get('name'),
+            'webUrl': result.get('webUrl'),
+            'path': result.get('parentReference', {}).get('path', '') + '/' + result.get('name', ''),
+        }
+
     def library_list_client(self):
         """Graph list reads for library mode with this delegated token (refreshed on a 401)."""
         from .library_metadata import GraphListClient
