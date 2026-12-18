@@ -33,6 +33,7 @@ from elitea_sdk.tools.utils.available_tools_decorator import extend_with_parent_
 from .. import index_change_check
 from ..llm.img_utils import ImageDescriptionCache
 from ..utils import is_cookie_token, parse_cookie_string
+from ...runtime.utils.auth_refresh import install_session_refresh, platform_token_fetcher
 from ...runtime.langchain.document_loaders.utils import perform_llm_prediction_for_image_bytes
 from ...runtime.langchain.utils import extract_text_from_completion
 from ...configurations.utils import _resolve_confluence_api_version
@@ -381,6 +382,9 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
     keep_markdown_format: Optional[bool] = True
     ocr_languages: Optional[str] = None
     keep_newlines: Optional[bool] = True
+    # Sign in with Atlassian (#7921): where the API lives (Cloud: api.atlassian.com) and the login to renew
+    oauth_api_base: Optional[str] = None
+    configuration_uuid: Optional[str] = None
     _errors: Optional[list[str]] = None
     _image_cache: ImageDescriptionCache = PrivateAttr(default_factory=ImageDescriptionCache)
     # The index run and its loader, for the steps that follow the load
@@ -432,7 +436,14 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
         api_key = values.get('api_key')
         username = values.get('username')
         token = values.get('token')
-        if token and is_cookie_token(token):
+        oauth_api = values.get('oauth_api_base')
+        if token and oauth_api:
+            session = requests.Session()
+            session.headers['Authorization'] = f'Bearer {token}'
+            install_session_refresh(session, oauth_api,
+                                    platform_token_fetcher(values.get('elitea'), values.get('configuration_uuid')))
+            client_instance = Confluence(url=oauth_api, session=session, cloud=cloud)
+        elif token and is_cookie_token(token):
             session = requests.Session()
             session.cookies.update(parse_cookie_string(token))
             client_instance = Confluence(url=url, session=session, cloud=cloud)
@@ -1395,7 +1406,16 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
             'include_attachments': False,
         }
         bins_with_llm = loader_params.pop('bins_with_llm', False)
-        return EliteAConfluenceLoader(self.client, self.llm, bins_with_llm, **loader_params)
+        loader = EliteAConfluenceLoader(self.client, self.llm, bins_with_llm, **loader_params)
+        loader.base_url = self._site_api_url()  # page sources link to the site, not the OAuth gateway
+        return loader
+
+    def _site_api_url(self) -> str:
+        """The site URL the client would use without Sign in (Cloud: <site>/wiki)."""
+        if not self.oauth_api_base:
+            return self.client.url
+        site = self.base_url.rstrip('/')
+        return f"{site}/wiki" if self.cloud and not site.endswith('/wiki') else site
 
     def _run_may_remove_orphans(self, reached_page_cap: bool, listed: int) -> bool:
         """True when this run read its whole listing, so the clean-up may look for pages that are gone."""
@@ -1855,7 +1875,7 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
 
                     attachment_path = attachment['_links']['download'] if attachment.get(
                             '_links', {}).get('download') else ''
-                    download_url = self.client.url.rstrip('/') + attachment_path
+                    download_url = self._site_api_url().rstrip('/') + attachment_path
                     metadata = {
                         'id': attachment['id'],
                         'name': title,

@@ -3,7 +3,7 @@ from urllib.parse import urlparse, urlunparse
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from .atlassian_oauth import CONFLUENCE_OAUTH, cloud_id_field
+from .atlassian_oauth import CONFLUENCE_OAUTH, cloud_id_field, oauth_api_base
 from .oauth_app_mode import OAUTH_APP_ID_FIELD, SavedLogin, saved_login_field
 from .utils import (
     _hosting_to_cloud,
@@ -208,6 +208,14 @@ class ConfluenceConfiguration(BaseModel):
         username = settings.get("username")
         api_key = settings.get("api_key")
         token = settings.get("token")
+        # Sign in with Atlassian: Main redeemed the saved login for this check (#7921)
+        signed_in = bool(settings.get("oauth_app_id"))
+        if signed_in:
+            token, username, api_key = settings.get("access_token"), None, None
+            if not token:
+                return "Not signed in: use Sign in with Atlassian on this credential"
+            if settings.get("cloud_id"):
+                candidate_base_urls = [oauth_api_base('confluence', base_url, settings.get("cloud_id"))]
 
         api_key_value = api_key.get_secret_value() if hasattr(api_key, 'get_secret_value') else api_key
         token_value = token.get_secret_value() if hasattr(token, 'get_secret_value') else token
