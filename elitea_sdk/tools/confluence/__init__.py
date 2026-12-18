@@ -12,6 +12,9 @@ from ..utils import parse_list, check_connection_response
 from ...configurations.confluence import ConfluenceConfiguration, _hosting_to_cloud
 from ..common_tooltips import get_credentials_tooltip, PGVECTOR_CONFIGURATION_TOOLTIP, EMBEDDING_MODEL_TOOLTIP
 from ...configurations.pgvector import PgVectorConfiguration
+from langchain_core.tools import ToolException
+from ...configurations.atlassian_oauth import oauth_api_base
+from ...runtime.utils.auth_refresh import RUNTIME_HIDDEN_LOGIN_FIELDS, injected_token
 from ...runtime.utils.constants import TOOLKIT_NAME_META, TOOL_NAME_META, TOOLKIT_TYPE_META
 
 name = "confluence"
@@ -30,6 +33,7 @@ def get_toolkit(tool):
         base_url = confluence_configuration.get('base_url') if isinstance(confluence_configuration, dict) else getattr(confluence_configuration, 'base_url', None)
         cloud = _hosting_to_cloud(hosting, base_url)
 
+    confluence_configuration = _with_injected_login(confluence_configuration, settings.get('tokens'))
     return ConfluenceToolkit().get_toolkit(
         selected_tools=settings.get('selected_tools', []),
         space=settings.get('space_key', settings.get('space', None)),
@@ -51,6 +55,19 @@ def get_toolkit(tool):
         embedding_model=settings.get('embedding_model'),
         vectorstore_type="PGVector"
     )
+
+def _with_injected_login(config, tokens):
+    """Sign in with Atlassian (#7921): the platform's access token as Bearer, Cloud via api.atlassian.com."""
+    if not isinstance(config, dict) or not config.get('oauth_app_id'):
+        return config
+    config = {k: v for k, v in config.items() if k not in RUNTIME_HIDDEN_LOGIN_FIELDS}
+    access_token = injected_token(tokens, config.get('configuration_uuid'))
+    if not access_token:
+        raise ToolException("Confluence: not signed in. Open the credential and use Sign in with Atlassian.")
+    config.update(token=access_token, username=None, api_key=None,
+                  oauth_api_base=oauth_api_base('confluence', config.get('base_url'), config.get('cloud_id')))
+    return config
+
 
 def get_tools(tool):
     return get_toolkit(tool).get_tools()
@@ -90,6 +107,10 @@ class ConfluenceToolkit(BaseToolkit):
             username = confluence_config.get('username')
             api_key = confluence_config.get('api_key')
 
+            if confluence_config.get('oauth_app_id'):
+                token = confluence_config.get('access_token') or token
+                if confluence_config.get('cloud_id'):
+                    url = oauth_api_base('confluence', normalized_url, confluence_config.get('cloud_id')) + '/rest/api/space'
             if token:
                 headers['Authorization'] = f'Bearer {token}'
             elif username and api_key:
