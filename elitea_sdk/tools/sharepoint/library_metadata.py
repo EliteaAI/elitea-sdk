@@ -43,6 +43,7 @@ from .graph_retry import (  # re-exported: the tests and the library loader read
 from .graph_retry import (
     TRANSIENT_ERRORS as _TRANSIENT_ERRORS,
 )
+from .graph_retry import _header_seconds
 from .graph_wrapper import _is_graph_url as is_graph_url
 
 logger = logging.getLogger(__name__)
@@ -110,7 +111,16 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 class LibraryMetadataError(ToolException):
-    """A typed, readable failure of library mode (bad setting, limit reached, Graph refusal)."""
+    """A typed, readable failure of library mode (bad setting, limit reached, Graph refusal).
+
+    ``status`` is the HTTP status of a Graph refusal and ``retry_after`` its Retry-After seconds,
+    so a caller can word its own message without parsing this one.
+    """
+
+    def __init__(self, message: str, status: Optional[int] = None, retry_after: Optional[float] = None):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
 
 
 # --------------------------------------------------------------------------- #
@@ -342,6 +352,21 @@ class GraphListClient:
         self._session = session or requests
         self._sleep = sleep or time.sleep
         self._site_id: Optional[str] = None
+        self._max_total_wait: Optional[float] = None
+        self._waited = 0.0
+
+    def set_wait_budget(self, seconds: float) -> None:
+        """Start a budget of ``seconds`` for all throttling and retry waits from now on, for reads a person is
+        waiting on. Each tool call starts its own budget; without one, waits are bounded per request only."""
+        self._max_total_wait = seconds
+        self._waited = 0.0
+
+    def _compute_remaining_wait(self) -> Optional[float]:
+        return None if self._max_total_wait is None else max(0.0, self._max_total_wait - self._waited)
+
+    def _sleep_within_budget(self, seconds: float) -> None:
+        self._waited += seconds
+        self._sleep(seconds)
 
     # -- transport ---------------------------------------------------------- #
     def _read_body(self, resp: requests.Response) -> bytes:
@@ -367,7 +392,7 @@ class GraphListClient:
                     lambda: self._session.get(
                         url, params=params, timeout=REQUEST_TIMEOUT, allow_redirects=False, stream=True,
                         headers={"Authorization": f"Bearer {self._get_token()}", "Accept": "application/json"}),
-                    self._sleep)
+                    self._sleep_within_budget, self._compute_remaining_wait())
             except _TRANSIENT_ERRORS as exc:
                 raise LibraryMetadataError(
                     f"SharePoint did not answer after {MAX_RETRIES + 1} attempts ({type(exc).__name__}).")
@@ -380,10 +405,12 @@ class GraphListClient:
                 try:
                     body = self._read_body(resp)
                 except _TRANSIENT_ERRORS as exc:
-                    if body_attempt >= MAX_RETRIES:
+                    delay = min(BACKOFF_BASE_SECONDS * (2 ** body_attempt), MAX_RETRY_AFTER_SECONDS)
+                    remaining = self._compute_remaining_wait()
+                    if body_attempt >= MAX_RETRIES or (remaining is not None and delay > remaining):
                         raise LibraryMetadataError(
-                            f"SharePoint did not answer after {MAX_RETRIES + 1} attempts ({type(exc).__name__}).")
-                    self._sleep(min(BACKOFF_BASE_SECONDS * (2 ** body_attempt), MAX_RETRY_AFTER_SECONDS))
+                            f"SharePoint did not answer after {body_attempt + 1} attempts ({type(exc).__name__}).")
+                    self._sleep_within_budget(delay)
                     body_attempt += 1
                     continue
                 try:
@@ -400,15 +427,17 @@ class GraphListClient:
         if status == 401:
             if self._on_unauthorized:
                 self._on_unauthorized(resp)
-            raise LibraryMetadataError("SharePoint refused the credential (HTTP 401). Sign in again.")
+            raise LibraryMetadataError("SharePoint refused the credential (HTTP 401). Sign in again.", status)
         if status == 403:
             raise LibraryMetadataError(
                 "SharePoint refused access to the library list (HTTP 403). The credential needs read "
-                "access to the site's lists (Graph Sites.Read.All).")
+                "access to the site's lists (Graph Sites.Read.All).", status)
         if status == 404:
-            raise LibraryMetadataError("SharePoint could not find the site or library list (HTTP 404).")
+            raise LibraryMetadataError("SharePoint could not find the site or library list (HTTP 404).", status)
         if status >= 400:
-            raise LibraryMetadataError(f"SharePoint answered HTTP {status} while reading a library list.")
+            header = (resp.headers or {}).get("Retry-After")
+            raise LibraryMetadataError(f"SharePoint answered HTTP {status} while reading a library list.", status,
+                                       _header_seconds(header) if header else None)
 
     # -- resources ---------------------------------------------------------- #
     def site_id(self) -> str:

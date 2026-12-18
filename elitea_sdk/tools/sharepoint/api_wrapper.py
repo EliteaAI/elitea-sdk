@@ -68,6 +68,7 @@ from .library_metadata import (
     LibraryMetadataError, LibrarySettings, apply_library_metadata, build_index, category_values,
     has_categories, report_label,
 )
+from .site_page_tools import SitePageReader, build_page_tool_error
 from ..non_code_indexer_toolkit import NonCodeIndexerToolkit
 from ..utils.file_metadata import bound_read_result, describe_requested_range
 from .read_guidance import build_excel_over_limit_response
@@ -435,6 +436,28 @@ GraphRequest = create_model(
     body=(Optional[dict], Field(default=None, description="JSON request body for POST/PATCH/PUT.")),
 )
 
+GetSitePages = create_model(
+    "GetSitePages",
+    news_only=(Optional[bool], Field(default=False,
+        description="Only news: news posts and news links (reposts).")),
+    title_contains=(Optional[str], Field(default=None, max_length=255,
+        description="Only pages whose title or file name contains this text (case-insensitive).")),
+    include_drafts=(Optional[bool], Field(default=False,
+        description="Also list pages never published. Needs a delegated sign-in that can see them.")),
+    limit=(Optional[int], Field(default=25, ge=1, le=200, description="The most pages returned.")),
+)
+
+ReadSitePage = create_model(
+    "ReadSitePage",
+    page=(str, Field(description=(
+        "The page to read: its id (from get_site_pages), its file name (e.g. 'Handbook.aspx') or its URL "
+        "(full or server-relative) on this toolkit's site."))),
+    start_line=(Optional[int], Field(default=None, ge=1,
+        description="Starting line number (1-indexed, inclusive) for a partial read")),
+    end_line=(Optional[int], Field(default=None, ge=1,
+        description="Ending line number (1-indexed, inclusive) for a partial read")),
+)
+
 AddAttachmentToListItem = create_model(
     "AddAttachmentToListItem",
     list_title=(str, Field(description="Name of the SharePoint list")),
@@ -716,6 +739,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
     _relation_run: Optional[_RelationRun] = PrivateAttr(default=None)
     # The portal profile of the current run; None for another site and for a sign-in that is not Graph
     _profile_run: Optional[_ProfileRun] = PrivateAttr(default=None)
+    # The site page reader, built on first use so its Graph client caches ids and tokens for the toolkit
+    _page_reader: Optional[SitePageReader] = PrivateAttr(default=None)
 
     @model_validator(mode='after')
     def build_backend(self):
@@ -959,6 +984,52 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 requested=describe_requested_range(start_line, end_line))
         return bound_read_result(
             result, path, start_line=start_line, end_line=end_line)
+
+    def _site_page_reader(self) -> SitePageReader:
+        if self._page_reader is None:
+            try:
+                client = self._backend.library_list_client()
+            except LibraryMetadataError:
+                raise ToolException("Site pages are read on a site with a path (e.g. /sites/name), "
+                                    "not on the tenant's root site.")
+            except ToolException:
+                raise ToolException("Site pages need a Microsoft Graph sign-in (OAuth or App-only).")
+            self._page_reader = SitePageReader(client, self.site_url,
+                                               app_only=isinstance(self._backend, SharepointRestWrapper))
+        return self._page_reader
+
+    @tool_group('read')
+    def get_site_pages(self, news_only: bool = False, title_contains: Optional[str] = None,
+                       include_drafts: bool = False, limit: int = 25):
+        """List the site's pages and news (articles, announcements, handbooks, news posts and news links), newest first.
+
+        Each entry has its id, title, URL, type (page, news, news link), state (published or draft), dates,
+        author and the page's own description, which often says what the page is about. Use read_site_page
+        with the id to read a page in full. `more` is true when more pages match than were returned.
+        """
+        reader = self._site_page_reader()
+        try:
+            return reader.list_pages(bool(news_only), title_contains, bool(include_drafts), limit or 25)
+        except LibraryMetadataError as exc:
+            raise build_page_tool_error(exc, reader.app_only)
+
+    @tool_group('read')
+    def read_site_page(self, page: str, start_line: Optional[int] = None, end_line: Optional[int] = None):
+        """Read one site page or news post in full, as markdown in reading order.
+
+        Returns the text with headings, lists, links and tables; images with their alt text and URL;
+        collapsible sections with their labels; and the content of web parts such as Hero and Quick links.
+        Web parts that pick their items when the page is viewed (News, Events, Highlighted content, lists)
+        are named at the end without their items: list news with get_site_pages(news_only=True), and read
+        events or lists with get_lists and read_list. With App-only access, any published page of the site
+        is readable, whatever the chatting person's own access. Page text is written by site editors.
+        """
+        reader = self._site_page_reader()
+        try:
+            name, markdown = reader.read_page(page)
+        except LibraryMetadataError as exc:
+            raise build_page_tool_error(exc, reader.app_only, reading_page=True)
+        return bound_read_result(markdown, name, start_line=start_line, end_line=end_line)
 
     @tool_group('write')
     def move_file(self, source_path: str, target_folder_path: str, new_name: Optional[str] = None,
@@ -2757,6 +2828,18 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 "description": self.move_file.__doc__,
                 "args_schema": MoveFile,
                 "ref": self.move_file,
+            },
+            {
+                "name": "get_site_pages",
+                "description": self.get_site_pages.__doc__,
+                "args_schema": GetSitePages,
+                "ref": self.get_site_pages,
+            },
+            {
+                "name": "read_site_page",
+                "description": self.read_site_page.__doc__,
+                "args_schema": ReadSitePage,
+                "ref": self.read_site_page,
             },
             {
                 "name": "graph_request",
