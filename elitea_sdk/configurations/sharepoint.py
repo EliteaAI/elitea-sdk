@@ -14,8 +14,8 @@ log = logging.getLogger(__name__)
 # (Default app / Custom app) toolkit works through Microsoft Graph only; App-only does not use them.
 SHAREPOINT_SCOPE_DESCRIPTIONS: Dict[str, str] = {
     "Sites.Read.All": (
-        "Read sites, lists and files in site libraries: get_lists, read_list, get_list_columns, "
-        "get_files_list, read_document, connection test."
+        "Read sites, lists, files in site libraries, and site pages and news: get_lists, read_list, "
+        "get_list_columns, get_files_list, read_document, get_site_pages, read_site_page, connection test."
     ),
     "Sites.ReadWrite.All": "Add list items and upload files to sites: create_list_item, upload_file, move_file, graph_request (writes).",
     "Files.Read.All": "Read files you can open, including OneDrive: get_files_list, read_document.",

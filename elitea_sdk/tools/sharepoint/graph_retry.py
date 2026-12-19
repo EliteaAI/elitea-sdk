@@ -40,26 +40,37 @@ def _retry_after_seconds(resp: requests.Response, attempt: int) -> float:
 
 
 def send_with_retry(send: Callable[[], requests.Response],
-                    sleep: Callable[[float], None] | None = None) -> requests.Response:
+                    sleep: Callable[[float], None] | None = None,
+                    max_total_wait: float | None = None) -> requests.Response:
     """Call ``send`` until it answers with something other than a throttling status.
 
     A timeout or a dropped connection is retried the same way. When the attempts
     run out, a transient error is raised and a throttling answer is returned, so
-    the caller decides what a final 429 or 503 means.
+    the caller decides what a final 429 or 503 means. ``max_total_wait`` caps the
+    seconds spent waiting across all attempts, for callers a person is waiting on.
     """
     sleep = sleep or time.sleep
     attempt = 0
+    waited = 0.0
+
+    def within_budget(delay: float) -> bool:
+        return max_total_wait is None or waited + delay <= max_total_wait
+
     while True:
         try:
             resp = send()
         except TRANSIENT_ERRORS:
-            if attempt >= MAX_RETRIES:
+            delay = min(BACKOFF_BASE_SECONDS * (2 ** attempt), MAX_RETRY_AFTER_SECONDS)
+            if attempt >= MAX_RETRIES or not within_budget(delay):
                 raise
-            sleep(min(BACKOFF_BASE_SECONDS * (2 ** attempt), MAX_RETRY_AFTER_SECONDS))
+            sleep(delay)
+            waited += delay
             attempt += 1
             continue
         if resp.status_code in RETRYABLE_STATUS and attempt < MAX_RETRIES:
             delay = _retry_after_seconds(resp, attempt)
+            if not within_budget(delay):
+                return resp
             logger.info("[SP-library] Graph answered %s; retrying in %.1fs (attempt %d)",
                         resp.status_code, delay, attempt + 1)
             # a streamed answer holds its connection until it is closed
@@ -67,6 +78,7 @@ def send_with_retry(send: Callable[[], requests.Response],
             if callable(close):
                 close()
             sleep(delay)
+            waited += delay
             attempt += 1
             continue
         return resp
