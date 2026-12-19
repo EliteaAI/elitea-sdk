@@ -208,7 +208,7 @@ def test_page_renders_sections_labels_web_parts_and_footer_in_order():
          standard_part("p4", EVENTS, "Events", {"searchablePlainTexts": [{"key": "title", "value": "Team calendar"}]},
                        properties={"selectedListId": "list-guid"}),
          standard_part("p5", QUICK_LINKS, "Quick links", {
-             "searchablePlainTexts": [{"key": "title", "value": "Quick links"},
+             "searchablePlainTexts": [{"key": "title", "value": "Benefits and payroll"},
                                       {"key": "items[0].title", "value": "Benefits"}],
              "links": [{"key": "items[0].sourceItem.url", "value": "/sites/hr/SitePages/Benefits.aspx"}]})],
     ])
@@ -218,7 +218,8 @@ def test_page_renders_sections_labels_web_parts_and_footer_in_order():
     assert markdown.index("Always visible") < markdown.index("## FAQ (collapsible, collapsed when the page opens)")
     assert markdown.index("## FAQ") < markdown.index("Collapsed text")
     assert "- [Benefits](https://tenant.sharepoint.com/sites/hr/SitePages/Benefits.aspx)" in markdown
-    assert markdown.count("Quick links") == 2  # the bold heading and the footer note, never a bullet
+    assert "**Benefits and payroll**\n- [Benefits]" in markdown
+    assert markdown.count("Quick links") == 1  # only the footer note: the editor's heading replaces the type title
     footer = markdown[markdown.index("Not shown in full:"):]
     assert "- News: its items are picked when the page is viewed" in footer
     assert '- Events "Team calendar": its items are picked when the page is viewed' in footer
@@ -270,11 +271,51 @@ def test_unread_labels_are_reported_not_guessed():
 #  Listing through the Site Pages library                                      #
 # --------------------------------------------------------------------------- #
 
+def test_the_site_pages_library_is_found_on_a_later_page_of_lists():
+    next_link = "https://graph.microsoft.com/v1.0/sites/site-1/lists?$skiptoken=2"
+    first_page = {"value": [{"id": "docs", "list": {"template": "documentLibrary"}}], "@odata.nextLink": next_link}
+    pages = SitePageReader(FakeClient({
+        "/lists": lambda url, params: LISTS if url == next_link else first_page,
+        "/items": {"value": [item("A.aspx")]}}), SITE, app_only=False)
+    assert [entry["name"] for entry in pages.list_pages()["pages"]] == ["A.aspx"]
+    assert pages.client.calls[0][1]["$top"] == 200 and pages.client.calls[1] == (next_link, None)
+
+
+def test_short_pages_of_lists_are_followed_until_the_library_is_found():
+    base = "https://graph.microsoft.com/v1.0/sites/site-1/lists"
+
+    def lists_page(url, params):
+        page = int(url.split("$skiptoken=")[1]) if "$skiptoken=" in url else 0
+        if page == 15:
+            return LISTS
+        return {"value": [{"id": f"l{page}-{i}", "list": {"template": "genericList"}} for i in range(20)],
+                "@odata.nextLink": f"{base}?$skiptoken={page + 1}"}
+
+    pages = SitePageReader(FakeClient({"/lists": lists_page, "/items": {"value": [item("A.aspx")]}}), SITE, False)
+    assert [entry["name"] for entry in pages.list_pages()["pages"]] == ["A.aspx"]
+
+
+def test_the_library_search_stops_after_the_list_cap():
+    endless = {"value": [{"id": "x", "list": {"template": "genericList"}}] * 200,
+               "@odata.nextLink": "https://graph.microsoft.com/v1.0/sites/site-1/lists?$skiptoken=n"}
+    pages = SitePageReader(FakeClient({"/lists": endless}), SITE, app_only=False)
+    with pytest.raises(ToolException, match="no Site Pages library"):
+        pages.list_pages()
+    assert len(pages.client.calls) == 11
+
+
+def test_a_site_without_a_site_pages_library_says_so():
+    lists = {"value": [{"id": "docs", "list": {"template": "documentLibrary"}},
+                       {"list": {"template": "webPageLibrary"}}]}
+    with pytest.raises(ToolException, match="no Site Pages library"):
+        SitePageReader(FakeClient({"/lists": lists}), SITE, app_only=False).list_pages()
+
+
 def test_listing_reads_the_library_items_newest_first_with_the_system_list_lookup():
     pages = reader({"/items": {"value": [item("A.aspx")]}})
     result = pages.list_pages()
     lists_call, items_call = pages.client.calls
-    assert lists_call[1] == {"$select": "id,name,list,system"}
+    assert lists_call[1] == {"$select": "id,name,list,system", "$top": 200}
     assert items_call[0].endswith(f"/lists/{LIBRARY_ID}/items")
     assert items_call[1]["$orderby"] == "fields/Modified desc"
     assert result == {"pages": [parse_listed_page(item("A.aspx")).as_dict()], "more": False}
@@ -377,6 +418,23 @@ def test_app_only_refused_on_a_page_hints_it_may_be_unpublished():
     routes = {f"/pages/{PAGE_ID}/microsoft.graph.sitePage": LibraryMetadataError("no", 403)}
     with pytest.raises(ToolException, match="Sites.Read.All.*may be unpublished"):
         reader(routes, app_only=True).read_page(PAGE_ID)
+
+
+NO_LIBRARY = {"value": [{"id": "docs", "list": {"template": "documentLibrary"}}]}
+
+
+def test_a_missing_library_leaves_the_page_readable_without_labels():
+    routes = {"/lists": NO_LIBRARY, **page_routes()}
+    _, markdown = SitePageReader(FakeClient(routes), SITE, app_only=False).read_page(PAGE_ID)
+    assert "Body" in markdown and "labels couldn't be read" in markdown
+
+
+def test_a_missing_page_on_a_site_without_a_library_says_the_page_is_missing():
+    routes = {"/lists": NO_LIBRARY, f"/pages/{PAGE_ID}/microsoft.graph.sitePage": LibraryMetadataError("gone", 404)}
+    toolkit = SharepointApiWrapper.model_construct()
+    toolkit._page_reader = SitePageReader(FakeClient(routes), SITE, app_only=False)
+    with pytest.raises(ToolException, match="No such site or page"):
+        toolkit.read_site_page(PAGE_ID)
 
 
 def test_failed_label_call_still_returns_the_text():

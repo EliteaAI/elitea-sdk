@@ -221,7 +221,8 @@ def _render_web_part(part: WebPart, page_url: str, budget: ExpansionBudget) -> L
     if part.kind == "text":
         markdown = convert_web_part_html(part.html, page_url, budget)
         return [markdown] if markdown else []
-    lines = [f"**{part.title}**"] if part.title and part.kind == "static" else []
+    heading = part.heading or part.title
+    lines = [f"**{heading}**"] if heading and part.kind == "static" else []
     for group in part.groups:
         lines.extend(_render_content_group(group, page_url, budget))
     return lines

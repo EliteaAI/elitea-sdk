@@ -13,7 +13,9 @@ from urllib.parse import unquote, urlsplit
 
 from langchain_core.tools import ToolException
 
-from .library_metadata import GRAPH_BASE, GraphListClient, LibraryMetadataError, _checked_next_link, _segment
+from .library_metadata import (
+    GRAPH_BASE, MAX_CATALOGUE_LISTS, PAGE_SIZE, GraphListClient, LibraryMetadataError, _checked_next_link, _segment,
+)
 from .site_page_model import parse_listed_page, parse_collapsible_labels, parse_page
 from .site_page_render import render_news_link, render_page
 from .site_pages import https_parts
@@ -68,14 +70,22 @@ class SitePageReader:
 
     def _find_pages_library_id(self) -> str:
         if self._library_id is None:
+            url: Optional[str] = f"{self._build_site_url()}/lists"
+            prefix = urlsplit(url).path
             # The Site Pages library is a system list: Graph returns it only when `system` is selected
-            data = self.client.get_json(f"{self._build_site_url()}/lists", {"$select": "id,name,list,system"})
-            for entry in data.get("value") or []:
-                if isinstance(entry, dict) and (entry.get("list") or {}).get("template") == PAGES_LIBRARY_TEMPLATE:
-                    self._library_id = str(entry.get("id") or "")
-                    break
-            if not self._library_id:
-                raise ToolException("This site has no Site Pages library.")
+            params: Optional[dict] = {"$select": "id,name,list,system", "$top": PAGE_SIZE}
+            lists_seen = 0
+            while url and lists_seen <= MAX_CATALOGUE_LISTS:
+                data = self.client.get_json(url, params)
+                params = None
+                for entry in data.get("value") or []:
+                    lists_seen += 1
+                    if (isinstance(entry, dict) and entry.get("id")
+                            and (entry.get("list") or {}).get("template") == PAGES_LIBRARY_TEMPLATE):
+                        self._library_id = str(entry["id"])
+                        return self._library_id
+                url = _checked_next_link(data.get("@odata.nextLink"), prefix)
+            raise LibraryMetadataError("This site has no Site Pages library.")
         return self._library_id
 
     def _build_items_url(self) -> str:
