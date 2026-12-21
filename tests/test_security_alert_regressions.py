@@ -7,47 +7,59 @@ import tomllib
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
+from packaging.version import Version
 import pytest
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 
 
+# Lowest patched release per security alert. Dependabot may bump past these;
+# the contract is only that nothing slides back below a patched version.
+PATCHED_FLOORS = {
+    "unstructured": "0.24.1",
+    "nh3": "0.3.7",
+    "unstructured-inference": "1.6.12",
+    "psutil": "7.2.2",
+    "zstandard": "0.25.0",
+    "xxhash": "4.0.1",
+    "xlsxwriter": "3.2.9",
+    "websocket-client": "1.9.2",
+    "sse-starlette": "3.0.3",
+    "unstructured-client": "0.39.1",
+    "langchain-unstructured": "1.0.1",
+    "statsmodels": "0.14.5",
+    "pdfminer-six": "20251230",
+    "pdf2image": "1.17.0",
+    "pypdf": "6.21.4",
+    "gitpython": "3.2.1",
+    "dulwich": "1.2.9",
+    "langgraph-checkpoint": "4.3.0",
+    "langgraph-checkpoint-sqlite": "3.1.2",
+    "langgraph-checkpoint-postgres": "3.1.3",
+    "azure-core": "1.38.0",
+    "lxml": "6.1.0",
+    "svglib": "2.3.1",
+    "reportlab": "4.4.10",
+}
+
+
 def test_critical_and_high_dependency_pins_stay_at_patched_versions():
     project = tomllib.loads((REPOSITORY_ROOT / "pyproject.toml").read_text())
     optional_dependencies = project["project"]["optional-dependencies"]
     requirements = {
-        canonicalize_name(Requirement(value).name): str(
-            Requirement(value).specifier
-        )
+        canonicalize_name(Requirement(value).name): Requirement(value).specifier
         for group in ("runtime", "tools")
         for value in optional_dependencies[group]
     }
 
-    assert requirements["unstructured"] == "==0.24.1"
-    assert requirements["nh3"] == "==0.3.7"
-    assert requirements["unstructured-inference"] == "==1.6.12"
-    assert requirements["psutil"] == "==7.2.2"
-    assert requirements["zstandard"] == "==0.25.0"
-    assert requirements["xxhash"] == "==4.0.1"
-    assert requirements["xlsxwriter"] == "==3.2.9"
-    assert requirements["websocket-client"] == "==1.9.2"
-    assert requirements["sse-starlette"] == "==3.0.3"
-    assert requirements["unstructured-client"] == "==0.39.1"
-    assert requirements["langchain-unstructured"] == "==1.0.1"
-    assert requirements["statsmodels"] == "==0.14.5"
-    assert requirements["pdfminer-six"] == "==20251230"
-    assert requirements["pdf2image"] == "==1.17.0"
-    assert requirements["pypdf"] == "==6.21.4"
-    assert requirements["gitpython"] == "==3.2.1"
-    assert requirements["dulwich"] == "==1.2.9"
-    assert requirements["langgraph-checkpoint"] == "==4.3.0"
-    assert requirements["langgraph-checkpoint-sqlite"] == "==3.1.2"
-    assert requirements["langgraph-checkpoint-postgres"] == "==3.1.3"
-    assert requirements["azure-core"] == "==1.38.0"
-    assert requirements["lxml"] == "==6.1.0"
-    assert requirements["svglib"] == "==2.3.1"
-    assert requirements["reportlab"] == "==4.4.10"
+    for name, floor in PATCHED_FLOORS.items():
+        specifier = requirements[name]
+        pinned = [spec.version for spec in specifier if spec.operator == "=="]
+        assert pinned, f"{name} must stay pinned with ==, got {specifier}"
+        assert Version(pinned[0]) >= Version(floor), (
+            f"{name} pinned {pinned[0]}, below patched release {floor}"
+        )
     assert "textract-py3" not in requirements
 
 
