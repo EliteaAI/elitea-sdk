@@ -12,6 +12,8 @@ from ...configurations.github import GithubConfiguration
 from ...configurations.pgvector import PgVectorConfiguration
 from ..common_tooltips import get_credentials_tooltip, PGVECTOR_CONFIGURATION_TOOLTIP, EMBEDDING_MODEL_TOOLTIP
 from ...runtime.utils.constants import TOOLKIT_NAME_META, TOOL_NAME_META, TOOLKIT_TYPE_META
+from ...runtime.utils.auth_refresh import RUNTIME_HIDDEN_LOGIN_FIELDS, injected_token
+from langchain_core.tools import ToolException
 
 name = "github"
 
@@ -22,7 +24,8 @@ def get_toolkit(tool) -> BaseToolkit:
         github_repository=tool['settings'].get('repository'),
         active_branch=tool['settings'].get('active_branch'),
         github_base_branch=tool['settings'].get('base_branch'),
-        github_configuration=tool['settings']['github_configuration'],
+        github_configuration=_with_injected_login(tool['settings']['github_configuration'],
+                                                  tool['settings'].get('tokens')),
         llm=tool['settings'].get('llm', None),
         elitea=tool['settings'].get('elitea', None),
         pgvector_configuration=tool['settings'].get('pgvector_configuration', {}),
@@ -32,6 +35,18 @@ def get_toolkit(tool) -> BaseToolkit:
         vectorstore_type="PGVector",
         toolkit_name=tool.get('toolkit_name')
     )
+
+def _with_injected_login(config, tokens):
+    """Sign in with GitHub (#7923): the platform's access token replaces every other auth option."""
+    if not isinstance(config, dict) or not config.get('oauth_app_id'):
+        return config
+    config = {k: v for k, v in config.items() if k not in RUNTIME_HIDDEN_LOGIN_FIELDS}
+    access_token = injected_token(tokens, config.get('configuration_uuid'))
+    if not access_token:
+        raise ToolException("GitHub: not signed in. Open the credential and use Sign in with GitHub.")
+    config.update(access_token=access_token, username=None, password=None, app_id=None, app_private_key=None)
+    return config
+
 
 def get_tools(tool):
     return get_toolkit(tool).get_tools()

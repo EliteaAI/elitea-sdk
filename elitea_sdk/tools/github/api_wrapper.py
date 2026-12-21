@@ -94,7 +94,8 @@ class EliteAGitHubAPIWrapper(CodeIndexerToolkit):
             github_password=github_password,
             github_app_id=github_app_id,  # This will be None if not provided - GitHubAuthConfig should allow this
             github_app_private_key=github_app_private_key,
-            github_base_url=github_base_url
+            github_base_url=github_base_url,
+            configuration_uuid=values.get("configuration_uuid") if values.get("oauth_app_id") else None,
         )
 
         # The repository is only a default: tools and index runs can name another one per call.
