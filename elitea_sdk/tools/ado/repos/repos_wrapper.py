@@ -28,7 +28,6 @@ from azure.devops.v7_0.git.models import (
 )
 from azure.devops.v7_1.search.models import CodeSearchRequest
 from langchain_core.tools import ToolException
-from msrest.authentication import BasicAuthentication
 from pydantic import Field, PrivateAttr, create_model, model_validator, SecretStr
 
 from ...elitea_base import BaseCodeToolApiWrapper
@@ -38,6 +37,7 @@ from ..utils import (
     with_project_argument,
     AdoSearchPaging,
     SearchIndexHints,
+    ado_credentials,
     create_search_client,
     describe_search_info_code,
     generate_diff,
@@ -47,6 +47,7 @@ from ..utils import (
     record_index_project,
 )
 from ...base_indexer_toolkit import IndexTools
+from ....runtime.utils.auth_refresh import platform_token_fetcher
 from ...code_indexer_toolkit import CodeIndexerToolkit
 from ...utils import normalize_base_url
 from ...utils.available_tools_decorator import extend_with_parent_available_tools
@@ -604,6 +605,9 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
     organization_url: Optional[str] = None
     project: Optional[str] = None
     token: Optional[SecretStr] = None
+    # Sign in with Microsoft (#7922): the access token Main injected and the credential it renews through
+    access_token: Optional[SecretStr] = None
+    configuration_uuid: Optional[str] = None
 
     # Repositories of the configured project the toolkit may use; empty means any of them
     repositories: List[str] = []
@@ -658,7 +662,9 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
         )
         # Optional: get_from_dict_or_env() raises when neither source holds a value
         project = normalize_project(values.get("project") or environ.get("ADO_PROJECT"))
-        token = get_from_dict_or_env(values, ["token"], "ADO_TOKEN", default=None)
+        access_token = values.get("access_token")
+        # A signed-in login replaces the PAT: never fall back to an ADO_TOKEN from the environment then
+        token = None if access_token else get_from_dict_or_env(values, ["token"], "ADO_TOKEN", default=None)
 
         # Get repository-specific values
         # Read the repositories straight from the payload: get_from_dict_or_env() stringifies
@@ -681,7 +687,10 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
                 "they belong to, or clear the repositories."
             )
 
-        credentials = BasicAuthentication("", token)
+        # Built before the instance exists: the run's refresher comes from the payload, as for the other wrappers
+        credentials = ado_credentials(
+            organization_url, token=token, access_token=access_token,
+            fetch=platform_token_fetcher(values.get("elitea"), values.get("configuration_uuid")))
 
         # A single configured repository is bound and validated up front so that
         # misconfiguration surfaces at toolkit creation. With several (or zero)
@@ -1997,7 +2006,7 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
     def _search_client(self):
         """Access to ADO Search client methods"""
         if self._search_client_instance is None:
-            self._search_client_instance = create_search_client(self.organization_url, self.token)
+            self._search_client_instance = create_search_client(self.organization_url, self.ado_client_instance.config.credentials)
         return self._search_client_instance
 
     def _read_file_prefix(self, commit_id: str, path: str, char_limit: int) -> Optional[str]:

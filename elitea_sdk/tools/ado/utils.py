@@ -5,11 +5,17 @@ import functools
 from dataclasses import dataclass, fields
 from typing import Annotated, Any, Optional
 
+from urllib.parse import urlsplit
+
 import requests
 from azure.devops.connection import Connection
 from langchain_core.tools import ToolException
-from msrest.authentication import BasicAuthentication
+from msrest.authentication import BasicAuthentication, BasicTokenAuthentication
 from pydantic import BeforeValidator, Field, SecretStr, create_model
+
+from ...runtime.utils.auth_refresh import (
+    RUNTIME_HIDDEN_LOGIN_FIELDS, TokenFetcher, injected_token, install_session_refresh, platform_token_fetcher,
+)
 
 
 @dataclass(frozen=True)
@@ -129,10 +135,95 @@ SEARCH_INFO_CODES = {
 }
 
 
-def create_search_client(organization_url, token):
-    """A client for the almsearch host, which the azure-devops connection resolves itself."""
-    secret = token.get_secret_value() if isinstance(token, SecretStr) else token
-    connection = Connection(base_url=organization_url, creds=BasicAuthentication("", secret))
+def _secret(value) -> Optional[str]:
+    return value.get_secret_value() if isinstance(value, SecretStr) else value
+
+
+def is_azure_devops_url(url: str) -> bool:
+    """https on an Azure DevOps host: the only places a signed-in token may be renewed for (#7922)."""
+    parts = urlsplit(url or "")
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https" or parts.username or parts.password:
+        return False
+    return host == "dev.azure.com" or host.endswith((".dev.azure.com", ".visualstudio.com"))
+
+
+class RefreshingBearerAuthentication(BasicTokenAuthentication):
+    """Bearer credentials of a signed-in Azure DevOps login (#7922).
+
+    msrest signs the session before every request, so a token renewed after a 401 is used by every later call;
+    the renewal itself runs on the session, below msrest, and replays the request once.
+    """
+
+    def __init__(self, access_token: str, fetch: Optional[TokenFetcher] = None):
+        super().__init__({"access_token": access_token})
+        self._fetch = fetch
+
+    def _renew(self, rejected):
+        fresh = self._fetch(rejected) if self._fetch is not None else None
+        if fresh:
+            self.token = {"access_token": fresh}
+        return fresh
+
+    def signed_session(self, session=None):
+        session = super().signed_session(session)
+        # Marked on the session itself: msrest makes a session per client and thread, and ids are reused
+        if self._fetch is not None and not getattr(session, "_elitea_ado_refresh", False):
+            session._elitea_ado_refresh = True  # pylint: disable=W0212
+            install_session_refresh(session, "", self._renew, allowed=is_azure_devops_url)
+        return session
+
+
+def ado_credentials(organization_url: str = None, token=None, access_token=None,
+                    fetch: Optional[TokenFetcher] = None):
+    """msrest credentials of an ADO wrapper: the PAT as basic auth, exactly as before, or the signed-in login."""
+    access_token = _secret(access_token)
+    if access_token:
+        return RefreshingBearerAuthentication(access_token, fetch)
+    return BasicAuthentication("", _secret(token) or "")
+
+
+def wrapper_credentials(wrapper):
+    """The credentials of a wrapper built from `token` or from `access_token` + `configuration_uuid` (#7922)."""
+    fetch = platform_token_fetcher(getattr(wrapper, "elitea", None), getattr(wrapper, "configuration_uuid", None))
+    return ado_credentials(wrapper.organization_url, token=wrapper.token,
+                           access_token=getattr(wrapper, "access_token", None), fetch=fetch)
+
+
+def login_kwargs(wrapper) -> dict:
+    """What a nested ADO wrapper needs to authenticate like its parent: the PAT or the signed-in login."""
+    access_token = getattr(wrapper, "access_token", None)
+    if access_token:
+        return {"access_token": access_token, "configuration_uuid": wrapper.configuration_uuid,
+                "elitea": getattr(wrapper, "elitea", None)}
+    return {"token": _secret(wrapper.token)}
+
+
+def require_credentials(token, access_token) -> None:
+    if not _secret(token) and not _secret(access_token):
+        raise ToolException("Azure DevOps needs a token or a signed-in login (Sign in with Microsoft).")
+
+
+def ado_runtime_config(config, tokens):
+    """Sign in with Microsoft (#7922): the access token Main injected replaces the PAT; login secrets are dropped."""
+    if not isinstance(config, dict) or not config.get("oauth_app_id"):
+        return config
+    config = {k: v for k, v in config.items() if k not in RUNTIME_HIDDEN_LOGIN_FIELDS}
+    access_token = injected_token(tokens, config.get("configuration_uuid"))
+    if not access_token:
+        raise ToolException("Azure DevOps: not signed in. Open the credential and use Sign in with Microsoft.")
+    config.update(access_token=access_token, token=None)
+    return config
+
+
+def create_search_client(organization_url, credentials):
+    """A client for the almsearch host, which the azure-devops connection resolves itself.
+
+    `credentials` are the wrapper's msrest credentials; a raw PAT is still accepted.
+    """
+    if not hasattr(credentials, "signed_session"):
+        credentials = BasicAuthentication("", _secret(credentials))
+    connection = Connection(base_url=organization_url, creds=credentials)
     return connection.clients_v7_1.get_search_client()
 
 

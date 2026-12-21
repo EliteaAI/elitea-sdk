@@ -10,7 +10,7 @@ from ....configurations.ado import AdoConfiguration
 from ....configurations.pgvector import PgVectorConfiguration
 from ...common_tooltips import get_credentials_tooltip, PGVECTOR_CONFIGURATION_TOOLTIP, EMBEDDING_MODEL_TOOLTIP
 from ...base.tool import BaseAction
-from ..utils import check_organization_access
+from ..utils import ado_runtime_config, check_organization_access
 from ...utils import clean_string, get_max_toolkit_length, check_connection_response, normalize_base_url
 from ....runtime.utils.constants import TOOLKIT_NAME_META, TOOL_NAME_META, TOOLKIT_TYPE_META
 
@@ -19,7 +19,7 @@ name = "ado_boards"
 def get_toolkit(tool):
     return AzureDevOpsWorkItemsToolkit().get_toolkit(
         selected_tools=tool['settings'].get('selected_tools', []),
-        ado_configuration=tool['settings']['ado_configuration'],
+        ado_configuration=ado_runtime_config(tool['settings']['ado_configuration'], tool['settings'].get('tokens')),
         project=tool['settings'].get('project'),
         limit=tool['settings'].get('limit', 5),
         toolkit_name=tool.get('toolkit_name', ''),

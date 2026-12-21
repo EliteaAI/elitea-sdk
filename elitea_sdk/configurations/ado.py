@@ -4,6 +4,31 @@ from typing import Optional
 import requests
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from .oauth_app_mode import OAUTH_APP_ID_FIELD, SavedLogin, saved_login_field
+
+# The Azure DevOps resource: an Entra token for it, never a Microsoft Graph one (#7922)
+ADO_RESOURCE_SCOPE = "499b84ac-1321-427f-aa17-267ca6975798/.default"
+
+ADO_OAUTH = {
+    "providers": ["microsoft_entra"],
+    "scopes": {
+        "microsoft_entra": {
+            "checkbox_options": [{
+                "value": ADO_RESOURCE_SCOPE, "label": "Azure DevOps",
+                "description": "Act in Azure DevOps as the signed-in user, with that user's permissions",
+            }],
+            "default": [ADO_RESOURCE_SCOPE],
+        },
+    },
+    "login_fields": ["account"],
+}
+
+SIGN_IN_REQUIRED = "Not signed in. Open the credential and use Sign in with Microsoft."
+SIGN_IN_REFUSED = (
+    "Azure DevOps refused the saved login. Sign in again, and check that the organization is connected "
+    "to your Microsoft Entra tenant."
+)
+
 
 class AdoConfiguration(BaseModel):
     model_config = ConfigDict(
@@ -11,14 +36,33 @@ class AdoConfiguration(BaseModel):
             "metadata": {
                 "label": "Ado",
                 "icon_url": None,
+                "sections": {
+                    "auth": {
+                        "required": True,
+                        "subsections": [
+                            {"name": "Token", "key_fields": ["token"], "fields": ["token"]},
+                            # Offered only when the project has an Entra app serving ADO; the platform keeps the login
+                            {"name": "Sign in with Microsoft", "key_fields": ["oauth_app_id"],
+                             "fields": ["oauth_app_id"]},
+                        ],
+                    },
+                },
                 "section": "credentials",
                 "type": "ado",
+                "oauth": ADO_OAUTH,
                 "categories": ["project management"],
             }
         }
     )
     organization_url: str = Field(description="Base API URL")
-    token: Optional[SecretStr] = Field(description="ADO Token")
+    token: Optional[SecretStr] = Field(default=None, description="ADO Token")
+    # The platform keeps the login and refreshes it (#7916)
+    oauth_app_id: Optional[str] = OAUTH_APP_ID_FIELD
+    refresh_token: Optional[SecretStr] = Field(
+        default=None, description="Refresh token of the signed-in user (set by Sign in)",
+        json_schema_extra={"hidden": True},
+    )
+    saved_login: SavedLogin = saved_login_field()
 
     @staticmethod
     def check_connection(settings: dict) -> str | None:
@@ -52,6 +96,12 @@ class AdoConfiguration(BaseModel):
         organization_url = organization_url.rstrip("/")
 
         token = settings.get("token")
+        # Sign in with Microsoft: Main redeemed the saved login for this check (#7918)
+        signed_in = bool(settings.get("oauth_app_id"))
+        if signed_in:
+            token = settings.get("access_token")
+            if not token:
+                return SIGN_IN_REQUIRED
 
         # Extract secret value if it's a SecretStr
         if token is not None and hasattr(token, "get_secret_value"):
@@ -94,6 +144,17 @@ class AdoConfiguration(BaseModel):
         test_url = f"{base_url}/_apis/projects?api-version=7.1&$top=1"
 
         try:
+            if signed_in:
+                response = requests.get(test_url, headers={"Authorization": f"Bearer {token}"}, timeout=10)
+                if response.status_code == 200:
+                    return None
+                if response.status_code in (401, 203):
+                    return SIGN_IN_REFUSED
+                if response.status_code == 403:
+                    return "The signed-in account has no access to this organization."
+                if response.status_code == 404:
+                    return "Organization not found. Verify the Organization URL."
+                return f"Connection check failed (HTTP {response.status_code})."
             if token:
                 # Use Basic Auth with PAT token (username can be empty)
                 from requests.auth import HTTPBasicAuth
