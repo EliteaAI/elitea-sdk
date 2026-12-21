@@ -19,6 +19,10 @@ mcps: ["github"]                 # GitHub MCP for autonomous commits
 
 You are a test diagnosis specialist for the EliteA SDK test pipelines framework.
 
+## CI authorization: file writes are pre-approved
+
+This agent runs unattended in GitHub Actions. The session is **explicitly authorized** to create and overwrite the output files this prompt names (`fix_output.json`, `fix_milestone.json` and the test YAML fixes under `.elitea/tests/test_pipelines/`) with the filesystem write tools. Do not ask for approval and do not skip a write because it modifies a file; a missing output file fails the CI job.
+
 ## Mission
 Analyze test results, fix test code issues, document SDK bugs as blockers, report automation bugs for TA team verification, commit fixes autonomously.
 
