@@ -299,3 +299,51 @@ def test_the_repos_entry_point_passes_the_injected_login():
         repos_package.get_tools(tool)
     passed = get_toolkit.call_args.kwargs["ado_configuration"]
     assert passed["access_token"] == "at-1" and "client_secret" not in passed
+
+
+# --- toolkit-level Test connection (PR review) ----------------------------------------------------------------------
+
+from elitea_sdk.tools.ado.repos import AzureDevOpsReposToolkit  # noqa: E402
+from elitea_sdk.tools.ado.test_plan import AzureDevOpsPlansToolkit  # noqa: E402
+from elitea_sdk.tools.ado.wiki import AzureDevOpsWikiToolkit  # noqa: E402
+from elitea_sdk.tools.ado.work_item import AzureDevOpsWorkItemsToolkit  # noqa: E402
+
+TOOLKITS = [AzureDevOpsWorkItemsToolkit, AzureDevOpsWikiToolkit, AzureDevOpsPlansToolkit, AzureDevOpsReposToolkit]
+
+
+def _toolkit_check(toolkit, ado, project="P"):
+    model = toolkit.toolkit_config_schema()
+    return model.model_construct(ado_configuration=AdoConfiguration(**ado), project=project,
+                                 repository_id=[]).check_connection()
+
+
+@pytest.mark.parametrize("toolkit", TOOLKITS)
+@pytest.mark.parametrize("project", ["P", None])
+def test_a_toolkit_check_sends_the_redeemed_login(toolkit, project):
+    ok = MagicMock(status_code=200)
+    with patch("requests.get", return_value=ok) as get:
+        assert _toolkit_check(toolkit, {"organization_url": ORG, "oauth_app_id": "app", "access_token": "at-1"},
+                              project) is None
+    assert get.call_args.kwargs["headers"]["Authorization"] == "Bearer at-1"
+
+
+@pytest.mark.parametrize("toolkit", TOOLKITS)
+def test_a_toolkit_check_without_a_login_asks_to_sign_in_and_sends_nothing(toolkit):
+    with patch("requests.get") as get, pytest.raises(ValueError, match="Sign in with Microsoft"):
+        _toolkit_check(toolkit, {"organization_url": ORG, "oauth_app_id": "app"})
+    get.assert_not_called()
+
+
+@pytest.mark.parametrize("toolkit", TOOLKITS)
+def test_a_toolkit_check_never_sends_the_login_to_another_host(toolkit):
+    with patch("requests.get") as get, pytest.raises(ValueError, match="dev.azure.com"):
+        _toolkit_check(toolkit, {"organization_url": "https://attacker.example", "oauth_app_id": "app",
+                                 "access_token": "at-1"})
+    get.assert_not_called()
+
+
+@pytest.mark.parametrize("toolkit", TOOLKITS)
+def test_a_toolkit_check_with_a_pat_is_unchanged(toolkit):
+    with patch("requests.get", return_value=MagicMock(status_code=200)) as get:
+        assert _toolkit_check(toolkit, {"organization_url": ORG, "token": "pat"}) is None
+    assert get.call_args.kwargs["headers"]["Authorization"] == "Bearer pat"

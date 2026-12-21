@@ -63,6 +63,8 @@ class AdoConfiguration(BaseModel):
         json_schema_extra={"hidden": True},
     )
     saved_login: SavedLogin = saved_login_field()
+    # Set by the platform for a check or run in Sign in mode, never by the user (#7922)
+    access_token: Optional[SecretStr] = Field(default=None, json_schema_extra={"hidden": True})
 
     @staticmethod
     def check_connection(settings: dict) -> str | None:

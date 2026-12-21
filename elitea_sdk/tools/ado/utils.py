@@ -13,6 +13,7 @@ from langchain_core.tools import ToolException
 from msrest.authentication import BasicAuthentication, BasicTokenAuthentication
 from pydantic import BeforeValidator, Field, SecretStr, create_model
 
+from ...configurations.ado import SIGN_IN_REQUIRED
 from ...runtime.utils.auth_refresh import (
     RUNTIME_HIDDEN_LOGIN_FIELDS, TokenFetcher, injected_token, install_session_refresh, platform_token_fetcher,
 )
@@ -139,6 +140,9 @@ def _secret(value) -> Optional[str]:
     return value.get_secret_value() if isinstance(value, SecretStr) else value
 
 
+SIGN_IN_HOST_REQUIRED = "Sign in with Microsoft needs an https://dev.azure.com organization URL."
+
+
 def is_azure_devops_url(url: str) -> bool:
     """https on an Azure DevOps host: the only places a signed-in token may be renewed for (#7922)."""
     parts = urlsplit(url or "")
@@ -211,7 +215,7 @@ def ado_runtime_config(config, tokens):
     config = {k: v for k, v in config.items() if k not in RUNTIME_HIDDEN_LOGIN_FIELDS}
     # The signed-in user's token goes only to an Azure DevOps Services host
     if not is_azure_devops_url(config.get("organization_url")):
-        raise ToolException("Azure DevOps: Sign in with Microsoft needs an https://dev.azure.com organization URL.")
+        raise ToolException(f"Azure DevOps: {SIGN_IN_HOST_REQUIRED}")
     access_token = injected_token(tokens, config.get("configuration_uuid"))
     if not access_token:
         raise ToolException("Azure DevOps: not signed in. Open the credential and use Sign in with Microsoft.")
@@ -463,6 +467,18 @@ def with_project_argument(method):
     def wrapper(self, *args, **kwargs):
         return self._add_project_argument(method(self, *args, **kwargs))
     return wrapper
+
+
+def toolkit_check_token(ado_config) -> str:
+    """The bearer a toolkit-level check sends: the redeemed login in Sign in mode, else the PAT (#7922)."""
+    if getattr(ado_config, "oauth_app_id", None):
+        token = _secret(getattr(ado_config, "access_token", None))
+        if not token:
+            raise ValueError(SIGN_IN_REQUIRED)
+        if not is_azure_devops_url(ado_config.organization_url):
+            raise ValueError(SIGN_IN_HOST_REQUIRED)
+        return token
+    return _secret(ado_config.token) or ""
 
 
 def check_organization_access(organization_url: str, token: str, timeout: int = 5):
