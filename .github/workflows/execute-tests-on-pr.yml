@@ -37,7 +37,7 @@ jobs:
       run_all: ${{ steps.set-matrix.outputs.run_all }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Docker Compose
         run: |
@@ -46,7 +46,7 @@ jobs:
           docker-compose --version
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -153,7 +153,7 @@ jobs:
 
       - name: Upload PR change context artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pr-change-context
           path: .elitea/tests/test_pipelines/pr_change_context.json
@@ -205,7 +205,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Make elitea-sdk source available
         run: echo "PYTHONPATH=$GITHUB_WORKSPACE:${PYTHONPATH}" >> $GITHUB_ENV
@@ -261,7 +261,7 @@ jobs:
 
       - name: Upload unit test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unit-test-results
           path: tests/reports/*unit-test-results.xml
@@ -269,7 +269,7 @@ jobs:
           retention-days: 7
 
       - name: PUBLISH TEST REPORT
-        uses: mikepenz/action-junit-report@v4
+        uses: mikepenz/action-junit-report@v6
         if: always()
         with:
           report_paths: 'tests/reports/*unit-test-results.xml'
@@ -292,7 +292,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Post test summary to PR
         uses: ./.github/actions/post-test-summary
