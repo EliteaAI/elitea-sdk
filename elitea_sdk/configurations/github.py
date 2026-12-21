@@ -2,6 +2,29 @@ from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
+from .oauth_app_mode import OAUTH_APP_ID_FIELD, SavedLogin, saved_login_field
+
+def _option(value: str, description: str) -> dict:
+    return {'value': value, 'label': value, 'description': description}
+
+
+# OAuth App scopes (D12); GitHub App providers take none, access comes from the App installation
+_GITHUB_SCOPES = {
+    'checkbox_options': [
+        _option('repo', 'Full access to public and private repositories, issues and pull requests'),
+        _option('read:org', 'Read organization and team membership'),
+        _option('read:user', 'Read the signed-in user profile'),
+        _option('workflow', 'Update GitHub Actions workflow files'),
+        _option('public_repo', 'Access to public repositories only'),
+    ],
+    'default': ['repo', 'read:org', 'read:user'],
+}
+
+GITHUB_OAUTH = {
+    'providers': ['github', 'github_enterprise', 'github_app', 'github_enterprise_app'],
+    'scopes': {'github': _GITHUB_SCOPES, 'github_enterprise': _GITHUB_SCOPES},
+    'login_fields': ['account'],
+}
 
 
 class GithubConfiguration(BaseModel):
@@ -25,12 +48,19 @@ class GithubConfiguration(BaseModel):
                             {
                                 "name": "App private key",
                                 "fields": ["app_id", "app_private_key"]
+                            },
+                            # Offered only when the project has a GitHub app; the platform keeps the login
+                            {
+                                "name": "Sign in with GitHub",
+                                "key_fields": ["oauth_app_id"],
+                                "fields": ["oauth_app_id"]
                             }
                         ]
                     },
                 },
                 "section": "credentials",
                 "type": "github",
+                "oauth": GITHUB_OAUTH,
                 "categories": ["code repositories"],
                 "extra_categories": ["github", "git", "repository", "code", "version control"],
             }
@@ -52,6 +82,14 @@ class GithubConfiguration(BaseModel):
 
     username: Optional[str] = Field(description="Github Username", default=None)
     password: Optional[SecretStr] = Field(description="Github Password", default=None)
+
+    # The platform keeps the login and rotates it (#7923)
+    oauth_app_id: Optional[str] = OAUTH_APP_ID_FIELD
+    refresh_token: Optional[SecretStr] = Field(
+        default=None, description="Refresh token of the signed-in user (set by Sign in)",
+        json_schema_extra={"hidden": True},
+    )
+    saved_login: SavedLogin = saved_login_field()
 
     @model_validator(mode='before')
     @classmethod
@@ -108,6 +146,11 @@ class GithubConfiguration(BaseModel):
 
         base_url = (settings.get('base_url') or 'https://api.github.com').strip().rstrip('/')
         access_token = settings.get('access_token')
+        # Sign in with GitHub: Main redeemed the saved login for this check (#7923)
+        if settings.get('oauth_app_id'):
+            if not access_token:
+                return "Not signed in: use Sign in with GitHub on this credential"
+            settings = {**settings, 'username': None, 'password': None, 'app_id': None, 'app_private_key': None}
         username = settings.get('username')
         password = settings.get('password')
         app_id = settings.get('app_id')

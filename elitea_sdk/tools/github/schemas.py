@@ -12,6 +12,8 @@ class GitHubAuthConfig(BaseModel):
     github_app_id: Optional[str] = None
     github_app_private_key: Optional[SecretStr] = None
     github_base_url: Optional[str] = None
+    # Sign in with GitHub (#7923): the login the platform renews on a 401
+    configuration_uuid: Optional[str] = None
 
 class GitHubRepoConfig(BaseModel):
     github_repository: Optional[str] = None

@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 from pydantic import BaseModel, Field, create_model, model_validator
 
 from github import Auth, Github, GithubIntegration, GithubRetry, Repository
-from github.GithubException import RateLimitExceededException
+from github.GithubException import GithubException, RateLimitExceededException
 from github.PaginatedList import PaginatedListBase
 from github.Requester import Requester
 from urllib3.exceptions import MaxRetryError
@@ -25,6 +25,7 @@ from github.Consts import DEFAULT_BASE_URL
 from langchain_core.tools import ToolException
 
 from ...runtime.tool_outcome import quota_exhausted
+from ...runtime.utils.auth_refresh import platform_token_fetcher, renewed
 
 from ..elitea_base import (
     extend_with_file_operations,
@@ -261,6 +262,43 @@ class BoundedGithubRetry(GithubRetry):
         return getattr(response, "status", None) in (403, 429)
 
 
+class RenewingToken(Auth.Token):
+    """Sign in with GitHub (#7923): a user token the platform may swap for a fresh one after a 401."""
+
+    def renew(self, fetch) -> bool:
+        fresh = renewed(self._token, fetch)
+        if fresh is None:
+            return False
+        self._token = fresh
+        return True
+
+
+# File-like bodies (requestMemoryBlobAndCheck) are spent after one send, so they are never replayed
+_REPLAYABLE_CALLS = ("requestJsonAndCheck", "requestMultipartAndCheck", "requestBlobAndCheck")
+
+
+SIGN_IN_AGAIN = "GitHub: your sign-in was revoked or expired. Open the credential and sign in again."
+
+
+def install_github_refresh(requester, auth: RenewingToken, fetch) -> None:
+    """A 401 renews the token through the platform and replays the call once; PyGithub reads auth per request."""
+    if fetch is None:
+        return
+    for name in _REPLAYABLE_CALLS:
+        original = getattr(requester, name)
+
+        def call(*args, _original=original, **kwargs):
+            try:
+                return _original(*args, **kwargs)
+            except GithubException as e:
+                if e.status != 401:
+                    raise
+                if not auth.renew(fetch):
+                    raise ToolException(SIGN_IN_AGAIN) from e
+                return _original(*args, **kwargs)
+        setattr(requester, name, call)
+
+
 class GitHubClient(BaseModel):
     """Client for interacting with the GitHub REST API."""
 
@@ -352,7 +390,7 @@ class GitHubClient(BaseModel):
                 token = auth_config.github_access_token
                 if hasattr(token, 'get_secret_value'):
                     token = token.get_secret_value()
-                auth = Auth.Token(token)
+                auth = RenewingToken(token) if auth_config.configuration_uuid else Auth.Token(token)
             elif auth_config.github_username and auth_config.github_password:
                 password = auth_config.github_password
                 if hasattr(password, 'get_secret_value'):
@@ -379,9 +417,18 @@ class GitHubClient(BaseModel):
                 installation = gi.get_installations()[0]
                 return installation.get_github_for_installation()
             else:
-                return Github(base_url=self.github_base_url, auth=auth,
-                              seconds_between_requests=GITHUB_SECONDS_BETWEEN_REQUESTS,
-                              retry=BoundedGithubRetry(total=10, raise_on_status=False))
+                client = Github(base_url=self.github_base_url, auth=auth,
+                                seconds_between_requests=GITHUB_SECONDS_BETWEEN_REQUESTS,
+                                retry=BoundedGithubRetry(total=10, raise_on_status=False))
+                if isinstance(auth, RenewingToken):
+                    install_github_refresh(client._Github__requester, auth,  # pylint: disable=W0212
+                                           platform_token_fetcher(self.elitea, auth_config.configuration_uuid))
+                return client
+
+        # The signed-in client binds this run's refresher, so it must not be shared across runs
+        if auth_config.configuration_uuid:
+            self.github_api = create_github_client()
+            return
 
         # Get shared client from registry (or create new one)
         registry = get_client_registry()
@@ -2502,6 +2549,9 @@ class GitHubClient(BaseModel):
 
     def _get_access_token(self) -> Optional[str]:
         """Get access token from auth_config for direct API calls."""
+        auth = getattr(getattr(self.github_api, '_Github__requester', None), 'auth', None)
+        if isinstance(auth, RenewingToken):
+            return auth.token  # the renewed token, not the one the run started with
         if self.auth_config and self.auth_config.github_access_token:
             token = self.auth_config.github_access_token
             if hasattr(token, 'get_secret_value'):
