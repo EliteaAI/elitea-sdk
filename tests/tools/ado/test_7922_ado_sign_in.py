@@ -101,6 +101,13 @@ def test_not_signed_in_fails_with_a_clear_message():
         ado_utils.ado_runtime_config(SIGNED_IN, {})
 
 
+@pytest.mark.parametrize("url", ["https://attacker.example", "http://dev.azure.com/acme",
+                                 "https://dev.azure.com.attacker.example/acme"])
+def test_a_signed_in_token_never_goes_to_another_host(url):
+    with pytest.raises(ToolException, match="dev.azure.com"):
+        ado_utils.ado_runtime_config({**SIGNED_IN, "organization_url": url}, TOKENS)
+
+
 def test_a_pat_config_is_untouched():
     pat = {"organization_url": ORG, "token": "pat"}
     assert ado_utils.ado_runtime_config(pat, TOKENS) is pat

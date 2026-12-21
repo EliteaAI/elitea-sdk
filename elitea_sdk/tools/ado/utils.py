@@ -209,6 +209,9 @@ def ado_runtime_config(config, tokens):
     if not isinstance(config, dict) or not config.get("oauth_app_id"):
         return config
     config = {k: v for k, v in config.items() if k not in RUNTIME_HIDDEN_LOGIN_FIELDS}
+    # The signed-in user's token goes only to an Azure DevOps Services host
+    if not is_azure_devops_url(config.get("organization_url")):
+        raise ToolException("Azure DevOps: Sign in with Microsoft needs an https://dev.azure.com organization URL.")
     access_token = injected_token(tokens, config.get("configuration_uuid"))
     if not access_token:
         raise ToolException("Azure DevOps: not signed in. Open the credential and use Sign in with Microsoft.")
