@@ -12,6 +12,7 @@ from urllib.parse import quote
 from atlassian.bitbucket import Bitbucket, Cloud
 from langchain_core.tools import ToolException
 from requests import Response
+from .auth import RateLimitExceeded, bitbucket_session
 from ..utils.text_operations import parse_old_new_markers
 
 logger = logging.getLogger(__name__)
@@ -40,7 +41,7 @@ def is_rate_limit_error(error: Exception) -> bool:
 def retry_on_rate_limit(
     max_retries: int = 5,
     base_delay: float = 1.0,
-    max_delay: float = 60.0
+    max_delay: float = 10.0
 ) -> Callable[[Callable[..., T]], Callable[..., T]]:
     """Decorator to retry API calls on 429 rate limit errors with exponential backoff.
 
@@ -50,7 +51,7 @@ def retry_on_rate_limit(
     Args:
         max_retries: Maximum number of retry attempts (default: 5)
         base_delay: Initial delay in seconds before first retry (default: 1.0)
-        max_delay: Maximum delay between retries in seconds (default: 60.0)
+        max_delay: Maximum delay between retries in seconds (default: 10.0)
 
     Returns:
         Decorated function with retry logic
@@ -68,6 +69,8 @@ def retry_on_rate_limit(
             for attempt in range(max_retries + 1):  # +1 for initial attempt
                 try:
                     return func(*args, **kwargs)
+                except RateLimitExceeded:
+                    raise
                 except Exception as e:
                     last_exception = e
 
@@ -89,7 +92,7 @@ def retry_on_rate_limit(
                             f"Max retries ({max_retries}) exceeded for {func.__name__} "
                             f"due to rate limiting"
                         )
-                        raise ToolException(
+                        raise RateLimitExceeded(
                             f"Bitbucket API rate limit exceeded after {max_retries} retries. "
                             f"Please wait a few minutes before trying again. "
                             f"Original error: {str(e)}"
@@ -179,13 +182,14 @@ class BitbucketApiAbstract(ABC):
 class BitbucketServerApi(BitbucketApiAbstract):
     api_client: Bitbucket
 
-    def __init__(self, url, project, repository, username, password):
+    def __init__(self, url, project, repository, username=None, password=None, session=None):
         self.url = url
         self.project = project
         self.repository = repository
         self.username = username
         self.password = password
-        self.api_client = Bitbucket(url=url, username=username, password=password)
+        self.api_client = Bitbucket(url=url, username=username, password=password,
+                                    session=session or bitbucket_session(url))
 
     @retry_on_rate_limit()
     def default_branch(self) -> Optional[str]:
@@ -260,11 +264,11 @@ class BitbucketServerApi(BitbucketApiAbstract):
         Returns:
             list: List of file paths
         """
+        file_path = (file_path or '').strip('/')
         files = self.api_client.get_file_list(project_key=self.project, repository_slug=self.repository, query=branch,
                                               sub_folder=file_path)
-        files_list = []
-        for file in files:
-            files_list.append(file['path'])
+        # Bitbucket returns plain paths relative to the requested folder
+        files_list = [f'{file_path}/{file}' if file_path else file for file in files]
 
         # Apply client-side filtering when recursive=False
         if not recursive:
@@ -437,13 +441,9 @@ class BitbucketServerApi(BitbucketApiAbstract):
         Returns:
             The API response
         """
-        # Bitbucket Server API uses 'decline' to close a PR without merging
-        response = self.api_client.decline_pull_request(
-            project_key=self.project,
-            repository_slug=self.repository,
-            pull_request_id=pr_id,
-            version=None  # Use latest version
-        )
+        # Bitbucket Server API uses 'decline' to close a PR without merging, and refuses a missing or old version
+        version = self.api_client.get_pull_request(self.project, self.repository, pr_id)['version']
+        response = self.api_client.decline_pull_request(self.project, self.repository, pr_id, version)
 
         # If a message is provided, add it as a comment
         if message:
@@ -455,13 +455,14 @@ class BitbucketServerApi(BitbucketApiAbstract):
 class BitbucketCloudApi(BitbucketApiAbstract):
     api_client: Cloud
 
-    def __init__(self, url, workspace, repository, username, password):
+    def __init__(self, url, workspace, repository, username=None, password=None, session=None):
         self.url = url
         self.workspace_name = workspace
         self.repository_name = repository
         self.username = username
         self.password = password
-        self.api_client = Cloud(url=url, username=username, password=password)
+        self.api_client = Cloud(url=url, username=username, password=password,
+                                session=session or bitbucket_session(url))
         try:
             self.workspace = self.api_client.workspaces.get(self.workspace_name)
             self.repository = self.workspace.repositories.get(self.repository_name)
@@ -562,6 +563,8 @@ class BitbucketCloudApi(BitbucketApiAbstract):
                 )
 
             return file_text
+        except RateLimitExceeded:
+            raise
         except Exception as e:
             # Network/transport or client-level failure
             raise ToolException(
