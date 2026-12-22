@@ -209,9 +209,12 @@ def resolve_run_error(tool_name: Optional[str], toolkit_type: Optional[str] = No
     holder.pop(_HOLDER_ERROR_KEY, None)
 
 
-def record_outcome(outcome: ToolOutcome) -> None:
-    """Notes the first error for an open run holder, then appends to the sink if one is open."""
-    note_run_error(outcome)
+def record_outcome(outcome: ToolOutcome, *, fails_run: bool = True) -> None:
+    """Notes the first error for an open run holder, then appends to the sink if one is open.
+
+    ``fails_run=False`` keeps the error to the node: the pipeline can branch on it, the run status ignores it."""
+    if fails_run:
+        note_run_error(outcome)
     sink = _OUTCOME_SINK.get()
     if sink is not None:
         sink.append(outcome)

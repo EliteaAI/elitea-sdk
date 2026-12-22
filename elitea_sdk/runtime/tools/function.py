@@ -139,6 +139,17 @@ alita_state = elitea_state.copy()
             # Sandbox returns a plain error string when it fails before execution
             raise ToolException(str(tool_result))
 
+        error = tool_result.get('error')
+        if error or tool_result.get('status') == 'Execution failed':
+            # The sandbox returns a failure instead of raising it. A pipeline may retry the code, so the run goes on.
+            record_outcome(ToolOutcome(
+                status=ToolResultStatus.ERROR,
+                message=str(error or 'Execution failed'),
+                tool_name=getattr(self.tool, 'name', None),
+                toolkit_type=(getattr(self.tool, 'metadata', None) or {}).get('toolkit_type'),
+                **toolkit_identity(self.tool),
+            ), fails_run=False)
+
         tool_result_converted = {}
 
         if self.output_variables:
@@ -660,7 +671,8 @@ alita_state = elitea_state.copy()
                 child_outcome = tool_result.get(LAST_TOOL_OUTCOME_KEY)
                 if isinstance(child_outcome, dict) and child_outcome.get('status') == ToolResultStatus.ERROR.value:
                     try:
-                        record_outcome(ToolOutcome(**child_outcome))
+                        # The child shares this run's error holder and already noted what fails the run
+                        record_outcome(ToolOutcome(**child_outcome), fails_run=False)
                     except Exception:
                         logger.debug("[FUNC_TOOL] Malformed child last_tool_outcome, skipping relay", exc_info=True)
 
