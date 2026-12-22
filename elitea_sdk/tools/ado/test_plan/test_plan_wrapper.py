@@ -10,11 +10,13 @@ from azure.devops.v7_0.test_plan.models import TestPlanCreateParams, TestSuiteCr
 from azure.devops.v7_0.test_plan.test_plan_client import TestPlanClient
 from langchain_core.documents import Document
 from langchain_core.tools import ToolException
-from msrest.authentication import BasicAuthentication
 from pydantic import create_model, PrivateAttr, model_validator, SecretStr
 from pydantic.fields import FieldInfo as Field
 
-from ..utils import AdoProjectScope, ado_connection_error, with_project_argument
+from ..utils import (
+    AdoProjectScope, ado_connection_error, login_kwargs, require_credentials, with_project_argument,
+    wrapper_credentials,
+)
 from ..work_item import AzureDevOpsApiWrapper
 from ...non_code_indexer_toolkit import NonCodeIndexerToolkit
 from ...utils import normalize_base_url
@@ -183,7 +185,10 @@ class TestPlanApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
     organization_url: str
     # Default project; each tool call may target another one
     project: Optional[str] = None
-    token: SecretStr
+    token: Optional[SecretStr] = None
+    # Sign in with Microsoft (#7922): the access token Main injected and the credential it renews through
+    access_token: Optional[SecretStr] = None
+    configuration_uuid: Optional[str] = None
     limit: Optional[int] = 5
     _client: Optional[TestPlanClient] = PrivateAttr()
     _work_item_wrapper: Optional[AzureDevOpsApiWrapper] = PrivateAttr()
@@ -198,15 +203,15 @@ class TestPlanApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
 
     @model_validator(mode='after')
     def connect(self):
+        require_credentials(self.token, self.access_token)
         try:
-            credentials = BasicAuthentication('', self.token.get_secret_value())
-            connection = Connection(base_url=self.organization_url, creds=credentials)
+            connection = Connection(base_url=self.organization_url, creds=wrapper_credentials(self))
             self._client = connection.clients.get_test_plan_client()
 
             # Per instance: toolkits of different projects must not share one wrapper
             self._work_item_wrapper = AzureDevOpsApiWrapper(
                 organization_url=self.organization_url,
-                token=self.token.get_secret_value(),
+                **login_kwargs(self),
                 project=self.project,
                 llm=self.llm
             )

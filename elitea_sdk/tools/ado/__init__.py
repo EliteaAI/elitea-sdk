@@ -7,6 +7,7 @@ if not environ.get("AZURE_DEVOPS_CACHE_DIR", None):
     environ["AZURE_DEVOPS_CACHE_DIR"] = "/tmp/.azure-devops"
 
 from .test_plan import AzureDevOpsPlansToolkit
+from .utils import ado_runtime_config
 from .wiki import AzureDevOpsWikiToolkit
 from .work_item import AzureDevOpsWorkItemsToolkit
 
@@ -17,7 +18,7 @@ def get_tools(tool_type, tool):
     config_dict = {
         # common
         "selected_tools": tool['settings'].get('selected_tools', []),
-        "ado_configuration": tool['settings']['ado_configuration'],
+        "ado_configuration": ado_runtime_config(tool['settings']['ado_configuration'], tool['settings'].get('tokens')),
         "project": tool['settings'].get('project'),
         "limit": tool['settings'].get('limit', 5),
         "toolkit_name": tool.get('toolkit_name', ''),

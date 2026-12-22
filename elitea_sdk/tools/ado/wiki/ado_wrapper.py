@@ -16,14 +16,16 @@ from azure.devops.v7_0.wiki import WikiClient, WikiPageCreateOrUpdateParameters,
 from azure.devops.v7_0.wiki.models import GitVersionDescriptor, WikiPagesBatchRequest
 from langchain_core.documents import Document
 from langchain_core.tools import ToolException
-from msrest.authentication import BasicAuthentication
 from pydantic import create_model, PrivateAttr, SecretStr, BaseModel
 from pydantic import model_validator
 from pydantic.fields import Field
 
 import elitea_sdk.tools.ado.work_item
 from ..repos import ReposApiWrapper
-from ..utils import AdoProjectScope, ado_connection_error, in_caller_context, with_project_argument
+from ..utils import (
+    AdoProjectScope, ado_connection_error, in_caller_context, login_kwargs, require_credentials,
+    with_project_argument, wrapper_credentials,
+)
 from ...non_code_indexer_toolkit import NonCodeIndexerToolkit
 from ...utils import normalize_base_url
 from ...utils.source_info import join_location, web_host
@@ -333,7 +335,10 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
     organization_url: str
     # Default project; each tool call may target another one
     project: Optional[str] = None
-    token: SecretStr
+    token: Optional[SecretStr] = None
+    # Sign in with Microsoft (#7922): the access token Main injected and the credential it renews through
+    access_token: Optional[SecretStr] = None
+    configuration_uuid: Optional[str] = None
     default_wiki_identifier: Optional[str] = None
     _client: Optional[WikiClient] = PrivateAttr()  # Private attribute for the wiki client
     _core_client: Optional[CoreClient] = PrivateAttr()  # Private attribute for the CoreClient client
@@ -356,9 +361,9 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
         They live on the instance: on the class, the last wrapper built would replace the clients
         of every other one, and two toolkits for different organizations would share one (#7957).
         """
+        require_credentials(self.token, self.access_token)
         try:
-            connection = Connection(base_url=self.organization_url,
-                                    creds=BasicAuthentication('', self.token.get_secret_value()))
+            connection = Connection(base_url=self.organization_url, creds=wrapper_credentials(self))
             self._client = connection.clients.get_wiki_client()
             self._core_client = connection.clients.get_core_client()
         except Exception as e:
@@ -593,7 +598,7 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
             repos_wrapper = ReposApiWrapper(
                 organization_url=self.organization_url,
                 project=self._project(),
-                token=self.token.get_secret_value(),
+                **login_kwargs(self),
                 repository_id=wiki.repository_id,
                 base_branch=branch,
                 active_branch=branch,

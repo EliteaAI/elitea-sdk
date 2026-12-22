@@ -66,18 +66,23 @@ def _origin(url: str) -> tuple:
     return parts.scheme.lower(), (parts.hostname or "").lower(), parts.port
 
 
-def install_session_refresh(session: requests.Session, api_base: str, fetch: Optional[TokenFetcher]) -> None:
-    """A 401 from `api_base`'s origin renews the session's Bearer token and replays the request once (#7920)."""
+def install_session_refresh(session: requests.Session, api_base: str, fetch: Optional[TokenFetcher],
+                            allowed: Optional[Callable[[str], bool]] = None) -> None:
+    """A 401 from `api_base`'s origin renews the session's Bearer token and replays the request once (#7920).
+
+    `allowed(url)` widens the hosts that may get the renewed token, for APIs spread over several hosts (#7922)."""
     if fetch is None:
         return
     origin = _origin(api_base)
+    if allowed is None:
+        allowed = lambda url: _origin(url) == origin  # noqa: E731
 
     def on_response(response, *args, **kwargs):
         request = response.request
         if response.status_code != 401 or getattr(request, "_elitea_refreshed", False):
             return response
         # Only the API host gets the renewed token: never a redirect target or another site
-        if _origin(request.url) != origin:
+        if not allowed(request.url):
             return response
         if request.body is not None and not isinstance(request.body, (bytes, str)):
             return response  # a streamed body is spent and cannot be replayed

@@ -18,7 +18,6 @@ from azure.devops.v7_1.search.models import WorkItemSearchRequest
 from bs4 import BeautifulSoup
 from langchain_core.documents import Document
 from langchain_core.tools import ToolException
-from msrest.authentication import BasicAuthentication
 from pydantic import create_model, PrivateAttr, SecretStr
 from pydantic import model_validator
 from pydantic.fields import Field
@@ -32,7 +31,9 @@ from ..utils import (
     create_search_client,
     describe_search_info_code,
     in_caller_context,
+    require_credentials,
     with_project_argument,
+    wrapper_credentials,
 )
 from ...utils import get_file_bytes_from_artifact, detect_mime_type, normalize_base_url
 from ...utils.content_parser import parse_file_content
@@ -251,7 +252,10 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
     organization_url: str
     # Default project; each tool call may target another one
     project: Optional[str] = None
-    token: SecretStr
+    token: Optional[SecretStr] = None
+    # Sign in with Microsoft (#7922): the access token Main injected and the credential it renews through
+    access_token: Optional[SecretStr] = None
+    configuration_uuid: Optional[str] = None
     limit: Optional[int] = 5
     _client: Optional[WorkItemTrackingClient] = PrivateAttr()
     _wiki_client: Optional[WikiClient] = PrivateAttr() # Add WikiClient instance
@@ -278,9 +282,9 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
         They live on the instance: on the class, the last wrapper built would replace the clients
         of every other one, and two toolkits for different organizations would share one (#7957).
         """
+        require_credentials(self.token, self.access_token)
         try:
-            connection = Connection(base_url=self.organization_url,
-                                    creds=BasicAuthentication('', self.token.get_secret_value()))
+            connection = Connection(base_url=self.organization_url, creds=wrapper_credentials(self))
             self._client = connection.clients_v7_1.get_work_item_tracking_client()
             self._wiki_client = connection.clients_v7_1.get_wiki_client()
             self._core_client = connection.clients_v7_1.get_core_client()
@@ -599,7 +603,7 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
     @property
     def _search_client(self):
         if self._search_client_instance is None:
-            self._search_client_instance = create_search_client(self.organization_url, self.token)
+            self._search_client_instance = create_search_client(self.organization_url, wrapper_credentials(self))
         return self._search_client_instance
 
     @tool_group('read')
