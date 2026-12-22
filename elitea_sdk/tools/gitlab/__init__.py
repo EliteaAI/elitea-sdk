@@ -10,6 +10,7 @@ from .api_wrapper import GitLabAPIWrapper
 from ..elitea_base import filter_missconfigured_index_tools
 from ..utils import clean_string, get_max_toolkit_length
 from ...configurations.gitlab import GitlabConfiguration
+from .auth import with_injected_login
 from ...configurations.pgvector import PgVectorConfiguration
 from ..common_tooltips import get_credentials_tooltip, PGVECTOR_CONFIGURATION_TOOLTIP, EMBEDDING_MODEL_TOOLTIP
 from ...runtime.utils.constants import TOOLKIT_NAME_META, TOOL_NAME_META, TOOLKIT_TYPE_META
@@ -22,7 +23,8 @@ def get_toolkit(tool):
         selected_tools=tool['settings'].get('selected_tools', []),
         repository=tool['settings']['repository'],
         branch=tool['settings']['branch'],
-        gitlab_configuration=tool['settings']['gitlab_configuration'],
+        gitlab_configuration=with_injected_login(tool['settings']['gitlab_configuration'],
+                                                 tool['settings'].get('tokens')),
 
         llm=tool['settings'].get('llm', None),
         elitea=tool['settings'].get('elitea', None),

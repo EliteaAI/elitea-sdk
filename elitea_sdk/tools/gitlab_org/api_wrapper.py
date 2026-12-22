@@ -8,6 +8,7 @@ from pydantic import model_validator, PrivateAttr, create_model, SecretStr
 from pydantic.fields import Field
 
 from ..elitea_base import BaseToolApiWrapper, BaseCodeToolApiWrapper
+from ..gitlab.auth import gitlab_client
 from ..gitlab.utils import expand_inclusive_upper_bound, get_diff_w_position, get_position
 from ..utils.tool_prompts import EDIT_FILE_DESCRIPTION, UPDATE_FILE_PROMPT_NO_PATH
 from ..utils.text_operations import apply_line_slice
@@ -168,10 +169,18 @@ _misconfigured_alert = "Misconfigured repositories"
 _undefined_repo_alert = "Unable to get repository"
 
 
+def _plain(value) -> Optional[str]:
+    return value.get_secret_value() if hasattr(value, 'get_secret_value') else value
+
+
 # Toolkit API wrapper
 class GitLabWorkspaceAPIWrapper(BaseToolApiWrapper):
     url: str
-    private_token: SecretStr
+    private_token: Optional[SecretStr] = None
+    # Sign in with GitLab (#7924)
+    oauth_token: Optional[SecretStr] = None
+    configuration_uuid: Optional[str] = None
+    elitea: Any = None  # platform client: renews a signed-in token
     branch: Optional[str] = 'main'
     client: Any = None
     repo_instances: Dict[str, Any] = {}
@@ -189,13 +198,8 @@ class GitLabWorkspaceAPIWrapper(BaseToolApiWrapper):
     def validate_toolkit(cls, values):
         """Validate and set up the GitLab client."""
         try:
-            import gitlab
-            g = gitlab.Gitlab(
-                url=values['url'],
-                private_token=values['private_token'],
-                keep_base_url=True,
-            )
-            g.auth()
+            g = gitlab_client(values['url'], _plain(values.get('private_token')), _plain(values.get('oauth_token')),
+                              elitea=values.get('elitea'), configuration_uuid=values.get('configuration_uuid'))
             values['client'] = g
             if values.get('repositories'):
                 values['repo_instances'] = {}
@@ -205,6 +209,8 @@ class GitLabWorkspaceAPIWrapper(BaseToolApiWrapper):
                     if repo:
                         values['repo_instances'][repo] = g.projects.get(repo)
             values['_active_branch'] = values.get('branch', 'main')
+        except ToolException:
+            raise
         except Exception as e:
             raise ImportError(f"Failed to connect to GitLab: {e}")
         return values
