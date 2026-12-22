@@ -140,6 +140,14 @@ def test_discovery_states_the_direct_answer_rule_first_and_replaces_the_skill_se
         assert text in turn['prefix']
 
 
+def test_the_model_is_told_to_name_the_agent_and_put_its_result_in_the_reply():
+    prefix = _turn()['prefix']
+
+    assert 'The user reads only your reply' in prefix
+    assert 'name it and put its result in your reply' in prefix
+    assert 'Do not mention capabilities' not in prefix
+
+
 def test_a_skills_only_registry_binds_search_capabilities_and_load_skill_only():
     assert _bound_names(_turn(entries=[])) == ['search_capabilities', 'load_skill']
 

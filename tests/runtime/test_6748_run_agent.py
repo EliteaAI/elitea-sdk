@@ -14,6 +14,7 @@ from elitea_sdk.runtime.clients.client import EliteAClient
 from elitea_sdk.runtime.exceptions import BudgetExceededError, InputGuardrailBlocked
 from elitea_sdk.runtime.langchain.assistant import Assistant
 from elitea_sdk.runtime.langchain.constants import (
+    RUN_AGENT_ANSWER_NOTE,
     RUN_AGENT_CONVERSATION_LIMIT,
     RUN_AGENT_FETCH_REFUSALS,
     RUN_AGENT_MISSING_VARIABLES,
@@ -22,6 +23,8 @@ from elitea_sdk.runtime.langchain.constants import (
     RUN_AGENT_UNKNOWN_REFERENCE,
     RUN_AGENT_UNKNOWN_VARIABLES,
 )
+from elitea_sdk.runtime.langchain.langraph_agent import LangGraphAgentRunnable
+from elitea_sdk.runtime.langchain.utils import EMPTY_SUCCESSFUL_TOOL_RESULT_CONTENT
 from elitea_sdk.runtime.middleware.sensitive_tool_guard import SensitiveToolGuardMiddleware
 from elitea_sdk.runtime.toolkits.security import configure_sensitive_tools, reset_sensitive_tools
 from elitea_sdk.runtime.tools.application import Application
@@ -161,6 +164,10 @@ def _results(llm):
     return {message.tool_call_id: message for message in llm.seen[-1] if isinstance(message, ToolMessage)}
 
 
+def _answered(answer, name):
+    return answer + RUN_AGENT_ANSWER_NOTE.format(name=name)
+
+
 def _refused(message):
     return f'Error executing run_agent: {message}'
 
@@ -211,7 +218,8 @@ def test_a_call_runs_the_referenced_agent_from_its_fetched_details_without_any_d
     assert {name: client.built[0]['application_variables'][name]['value'] for name in ('version', 'tone')} == {
         'version': '2.1', 'tone': 'formal'}
     assert child.calls[0]['payload']['input'] == 'Draft the notes'
-    assert (result.content, result.name, result.status) == ('Release Drafter instructions done', 'run_agent', 'success')
+    assert (result.content, result.name, result.status) == (
+        _answered('Release Drafter instructions done', 'Release Drafter'), 'run_agent', 'success')
     assert child.calls[0]['config']['configurable']['thread_id'] == 'parent:agent:42'
     run_agent_start = next(start for start in starts.starts if start['name'] == 'run_agent')
     assert {key: run_agent_start['metadata'].get(key) for key in (
@@ -595,7 +603,7 @@ def test_an_approval_inside_a_discovered_agent_resumes_the_outer_call_once_and_n
 
     assert paused['execution_finished'] is False and paused['hitl_interrupt']['tool_name'] == 'create_file'
     assert resumed['execution_finished'] is True
-    assert resumed['output'] == 'parent saw: child-graph-complete'
+    assert resumed['output'] == 'parent saw: ' + _answered('child-graph-complete', 'Release Drafter')
     assert len(executed) == 1
     assert fetcher.refs == ['agent:42', 'agent:42']
     assert attached.calls == []
@@ -622,6 +630,59 @@ class ScriptedParent(DelegatingParent):
         return self.steps.pop(0) if self.steps else AIMessage(content='finished')
 
 
+class ToolOutputs(BaseCallbackHandler):
+    def __init__(self):
+        self.outputs = []
+
+    def on_tool_end(self, output, **kwargs):
+        self.outputs.append(str(output))
+
+
+def test_the_note_on_an_agents_answer_reaches_the_model_and_not_the_chat_trace():
+    trace = ToolOutputs()
+    llm, _, _, _ = _run(_step(_call('agent:42', variables={'version': '2.1'})), callbacks=[trace])
+
+    assert 'the user has not seen this answer' in _results(llm)['call-1'].content
+    assert any('Release Drafter instructions done' in output for output in trace.outputs)
+    assert not any('Note from the platform' in output for output in trace.outputs)
+
+
+def test_an_agent_that_returned_nothing_is_reported_to_the_model_as_such():
+    silent = PlatformClient(child_for=lambda _: SimpleNamespace(invoke=lambda *args, **kwargs: {'output': ' '}))
+    llm, _, _, _ = _run(_step(_drafter()), client=silent)
+
+    assert _results(llm)['call-1'].content == EMPTY_SUCCESSFUL_TOOL_RESULT_CONTENT
+
+
+@pytest.mark.parametrize('blank', ['', []])
+@pytest.mark.parametrize('calls, answer', [([_drafter()], 'Release Drafter instructions done'),
+                                           (TWO, 'Sprint Digest instructions done')])
+def test_a_blank_final_reply_shows_the_agents_answer_without_the_note(blank, calls, answer):
+    llm = ScriptedParent(_step(*calls), AIMessage(content=blank))
+    result = Assistant(elitea=PlatformClient(), data={'instructions': 'Use tools', 'tools': [], 'meta': {}},
+                       client=llm, tools=[], memory=MemorySaver(), app_type='predict').runnable().invoke(
+        {'messages': [HumanMessage(content='Go')]},
+        config={'configurable': {'thread_id': 'parent', 'project_capabilities': _capabilities(),
+                                 'capability_fetcher': RecordingFetcher()}})
+
+    assert 'the user has not seen this answer' in _results(llm)[calls[-1]['id']].content
+    assert result['output'] == answer
+
+
+def test_an_answer_that_comes_back_from_another_worker_carries_the_note():
+    children = {'call-A': {'tool_call_id': 'call-A', 'child_thread_id': 'a', 'answer_note': ' note'},
+                'call-B': {'tool_call_id': 'call-B', 'child_thread_id': 'b'},
+                'call-C': {'tool_call_id': 'call-C', 'child_thread_id': '', 'answer_note': ' note'}}
+    runnable = SimpleNamespace(
+        get_state=lambda config: SimpleNamespace(values={'parallel_tasks': {'parked': True, 'children': children}}),
+        _read_child_result=lambda thread_id: ('completed', thread_id and f'answer {thread_id}'))
+
+    messages, settled = LangGraphAgentRunnable._assemble_parallel_reconcile(runnable, {})
+
+    assert settled and {m.tool_call_id: m.content for m in messages} == {
+        'call-A': 'answer a note', 'call-B': 'answer b', 'call-C': ''}
+
+
 def test_two_calls_in_one_step_take_the_parallel_path_with_entity_keyed_child_threads():
     llm, client, fetcher = ScriptedParent(_step(*TWO)), PlatformClient(), RecordingFetcher()
     Assistant(elitea=client, data={'instructions': 'Use tools', 'tools': [], 'meta': {}}, client=llm, tools=[],
@@ -635,7 +696,8 @@ def test_two_calls_in_one_step_take_the_parallel_path_with_entity_keyed_child_th
     assert client.children[42].calls[0]['config']['configurable']['thread_id'] == 'parent:agent:42:call-A'
     assert client.children[51].calls[0]['config']['configurable']['thread_id'] == 'parent:pipeline:51:call-B'
     assert [results[key].content for key in ('call-A', 'call-B')] == [
-        'Release Drafter instructions done', 'Sprint Digest instructions done']
+        _answered('Release Drafter instructions done', 'Release Drafter'),
+        _answered('Sprint Digest instructions done', 'Sprint Digest')]
 
 
 def test_a_parked_dispatch_carries_each_agents_identity_and_its_own_argument_shape():
@@ -649,4 +711,5 @@ def test_a_parked_dispatch_carries_each_agents_identity_and_its_own_argument_sha
     assert (first['application_id'], first['application_version_id']) == (42, 1042)
     assert first['version_details']['instructions'] == 'Release Drafter instructions'
     assert first['variable_defaults'] == {'tone': 'formal'}
+    assert first['answer_note'] == RUN_AGENT_ANSWER_NOTE.format(name='Release Drafter')
     assert ':agent:42:call-A' in first['child_thread_id'] and ':pipeline:51:call-B' in second['child_thread_id']

@@ -26,9 +26,11 @@ from langgraph.types import Command
 from .constants import ELITEA_RS, PRINTER_NODE_RS, PRINTER, PRINTER_COMPLETED_STATE, DEAULT_AGENT_NAME
 from .mixedAgentRenderes import convert_message_to_json
 from .utils import (
+    add_answer_note,
     args_match_normalized,
     create_state,
     propagate_the_input_mapping,
+    remove_answer_note,
     safe_format,
 )
 from ..tool_outcome import ToolOutcome, ToolResultStatus, record_outcome, run_failure_message
@@ -146,6 +148,8 @@ def extract_current_turn_answer(messages: list) -> Optional[str]:
         if not hasattr(msg, 'content'):
             continue
         normalized = normalize_message_content(msg.content)
+        if isinstance(msg, ToolMessage):
+            normalized = remove_answer_note(normalized)
         if normalized.strip():
             return normalized
     return None
@@ -3062,7 +3066,7 @@ class LangGraphAgentRunnable(CompiledStateGraph):
                 )
                 continue
             tool_messages.append(ToolMessage(
-                content=output if output is not None else '',
+                content=add_answer_note(output if output is not None else '', spec.get('answer_note')),
                 tool_call_id=tool_call_id,
             ))
         return tool_messages, all_terminal

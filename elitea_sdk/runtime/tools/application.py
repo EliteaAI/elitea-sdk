@@ -2,6 +2,7 @@ import json
 from uuid import uuid4
 
 from ..langchain.constants import ELITEA_RS, PRINTER_NODE_RS
+from ..langchain.utils import add_answer_note
 from ..models.agent_response import AgentResponse
 from ..utils.constants import DISCOVERY_CALL_META
 from ..utils.utils import clean_string
@@ -239,6 +240,8 @@ class Application(BaseTool):
     thread_key: Optional[str] = None
     # Resume replays the call the model made, so interrupts carry that call's own arguments
     outer_call_args: Optional[dict] = None
+    # Added to the answer the calling model reads, not to the one the chat shows
+    answer_note: str = ''
 
     @model_validator(mode='before')
     @classmethod
@@ -375,7 +378,7 @@ class Application(BaseTool):
             # Sub-agent calls skip the middleware wrapper, so this is their only bound.
             content = bound_and_record(content, self.name, toolkit_type_of(self))
             return ToolMessage(
-                content=content,
+                content=add_answer_note(content, self.answer_note),
                 name=self.name,
                 tool_call_id=tool_call_id,
             )

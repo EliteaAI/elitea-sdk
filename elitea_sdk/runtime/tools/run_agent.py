@@ -16,6 +16,7 @@ from langchain_core.tools import BaseTool, ToolException
 from pydantic import BaseModel, Field
 
 from ..langchain.constants import (
+    RUN_AGENT_ANSWER_NOTE,
     RUN_AGENT_CONVERSATION_LIMIT,
     RUN_AGENT_FETCH_REFUSALS,
     RUN_AGENT_LIMIT_DEFAULTS,
@@ -237,6 +238,7 @@ def resolve_run_agent_call(  # pylint: disable=R0913
     application = applications[capability.entity_id]
     return application.model_copy(update={
         'outer_call_args': dict(args),
+        'answer_note': RUN_AGENT_ANSWER_NOTE.format(name=capability.name),
         'metadata': {**(application.metadata or {}), **discovery_stamps(tool.registry, capability)},
     }), call.application_arguments()
 
