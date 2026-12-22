@@ -1037,7 +1037,22 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
         )
         try:
             futures_queue: "list[tuple[int, str, str, object]]" = []  # (page_idx, path, page_id, future)
-            page_iter = enumerate(pages, start=1)
+            # ADO lists files under /.attachments/ as pages too; a linked one is already indexed with its page
+            attachment_pages: list = []
+            linked_attachments: set = set()
+
+            def _attachment_key(path):
+                # Page paths may show the hyphens of a file name as spaces
+                return unquote(path).replace("-", " ").lower()
+
+            def _without_attachment_pages():
+                for page_idx, page in enumerate(pages, start=1):
+                    if self._index_include_attachments and page.path.startswith("/.attachments/"):
+                        attachment_pages.append((page_idx, page))
+                    else:
+                        yield page_idx, page
+
+            page_iter = _without_attachment_pages()
 
             def _submit_next():
                 try:
@@ -1058,12 +1073,28 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
                 futures_queue.append((page_idx, page.path, page.id, fut))
                 return True
 
-            # Prime the pool.
-            for _ in range(self._index_workers):
-                if not _submit_next():
-                    break
+            def _prime_pool():
+                for _ in range(self._index_workers):
+                    if not _submit_next():
+                        break
+                return bool(futures_queue)
 
-            while futures_queue:
+            def _load_unlinked_attachment_pages():
+                """Once every page's links are known, load the attachment pages nothing links to."""
+                nonlocal page_iter
+                unlinked = []
+                for page_idx, page in attachment_pages:
+                    if _attachment_key(page.path) in linked_attachments:
+                        self.get_indexing_stats().total_fetched += 1
+                        self._track_skipped_document(page.path, reason="attachment")
+                    else:
+                        unlinked.append((page_idx, page))
+                attachment_pages.clear()
+                page_iter = iter(unlinked)
+                return _prime_pool()
+
+            _prime_pool()
+            while futures_queue or _load_unlinked_attachment_pages():
                 page_idx, page_path, page_id, fut = futures_queue.pop(0)
                 # Submit next before waiting so the pool stays saturated.
                 _submit_next()
@@ -1094,6 +1125,7 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
                 attachment_paths = (
                     self._extract_attachment_paths(raw_content) if self._index_include_attachments else []
                 )
+                linked_attachments.update(map(_attachment_key, attachment_paths))
 
                 metadata = {
                     'id': str(page.id),
@@ -1441,7 +1473,9 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
                     "content parser (LLM description for images/PDFs, text for supported files). "
                     "External image URLs (http/https) are not indexed — only files stored in the "
                     "wiki repo. Independent of process_images: enabling both means image content "
-                    "is searchable both inline in the parent page and as a standalone row."
+                    "is searchable both inline in the parent page and as a standalone row. "
+                    "Azure DevOps also lists .md attachments as wiki pages: when True, a linked one is "
+                    "indexed once, with the page that links it; when False, it is indexed as a regular page."
                 ),
             )),
             'include_extensions': (Optional[List[str]], Field(
