@@ -3689,6 +3689,7 @@ class LLMNode(BaseTool):
                 'application_version_id': runnable.get('application_version_id'),
                 'version_details': runnable.get('version_details'),
                 'variable_defaults': getattr(tool, 'variable_defaults', None) or {},
+                'answer_note': getattr(tool, 'answer_note', ''),
             })
         return specs
 

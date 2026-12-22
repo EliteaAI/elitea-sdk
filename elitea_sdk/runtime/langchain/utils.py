@@ -9,7 +9,7 @@ from typing import Tuple, TypedDict, Any, Optional, Annotated
 from langchain_core.messages import AIMessage, AnyMessage, ToolMessage
 from langgraph.graph import add_messages
 
-from ...runtime.langchain.constants import ELITEA_RS, PRINTER_NODE_RS
+from ...runtime.langchain.constants import ELITEA_RS, PRINTER_NODE_RS, RUN_AGENT_ANSWER_NOTE_START
 from ...runtime.utils import safe_templates
 
 logger = logging.getLogger(__name__)
@@ -29,6 +29,16 @@ EMPTY_SUCCESSFUL_TOOL_RESULT_CONTENT = (
 EMPTY_ERROR_TOOL_RESULT_CONTENT = (
     "The tool execution failed but returned no error details."
 )
+
+
+def add_answer_note(answer: Any, note: Optional[str]) -> Any:
+    """The answer with the note for the calling model; an empty answer stays empty, so it is still reported as such."""
+    return f'{answer}{note}' if note and str(answer).strip() else answer
+
+
+def remove_answer_note(text: str) -> str:
+    """The text without the note add_answer_note put at its end."""
+    return text.rsplit(RUN_AGENT_ANSWER_NOTE_START, 1)[0]
 
 
 def tool_result_summary(node_name, tool_name, toolkit_id, tool_result, label='response'):

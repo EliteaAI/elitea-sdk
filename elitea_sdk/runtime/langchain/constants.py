@@ -894,7 +894,7 @@ How to use each kind:
 - agent or pipeline: call `run_agent` with its reference, for example agent:42, and the task.
 - toolkit: call `load_toolkit` with its reference, for example toolkit:135, to see its tools, then `invoke_discovered_tool` with that reference, the tool name and its arguments.
 
-If the user asks for a skill by name and `search_capabilities` does not return it, call `load_skill` with that exact name once: the answer tells you whether the skill exists and whether only the user can start it. Never invent a capability name or reference: use only those listed, suggested or returned by `search_capabilities`. Never imitate a skill you have not loaded. Do not mention capabilities, references or these tools in your reply."""
+If the user asks for a skill by name and `search_capabilities` does not return it, call `load_skill` with that exact name once: the answer tells you whether the skill exists and whether only the user can start it. Never invent a capability name or reference: use only those listed, suggested or returned by `search_capabilities`. Never imitate a skill you have not loaded. The user reads only your reply, not what an agent, pipeline or tool returns. When an agent or pipeline did the work, name it and put its result in your reply, in full unless the user asked for less. Never point to content that is not in your reply. Do not mention skills, references or the names of these tools."""
 
 CAPABILITY_ENTRY = '<capability{attributes}>{description}</capability>'
 CAPABILITY_LIST = "<capabilities>\n{entries}\n</capabilities>"
@@ -965,6 +965,12 @@ RUN_AGENT_TOOL_DESCRIPTION = (
     "not see this conversation: put everything it needs in `task`. Pass `variables` only with names "
     "the agent declares. Use only a reference that is listed, suggested or returned by "
     "search_capabilities."
+)
+RUN_AGENT_ANSWER_NOTE_START = "\n\n[Note from the platform: the user has not seen this answer."
+RUN_AGENT_ANSWER_NOTE = RUN_AGENT_ANSWER_NOTE_START + (
+    " Unless they asked for less, write out in your final "
+    "reply everything in it that answers their request, and say it came from {name}. Do so even if it is only part of "
+    "what they asked for, such as a plan instead of a file.]"
 )
 RUN_AGENT_REFERENCE_ARGUMENT = "Reference of the agent or pipeline, for example agent:42."
 RUN_AGENT_TASK_ARGUMENT = "The task for the agent, with all the context it needs."
