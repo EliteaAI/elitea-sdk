@@ -25,6 +25,7 @@ from azure.devops.v7_0.git.models import (
     GitPush,
     GitRefUpdate,
     GitVersionDescriptor, GitQueryCommitsCriteria,
+    WebApiCreateTagRequestData,
 )
 from azure.devops.v7_1.search.models import CodeSearchRequest
 from langchain_core.tools import ToolException
@@ -479,6 +480,14 @@ class ArgsSchema(Enum):
             str,
             Field(description="The name of the source branch, e.g. `feature_branch`."),
         )
+    )
+    AddPullRequestTags = create_model(
+        "AddPullRequestTags",
+        pull_request_id=(int, Field(description="The PR number as an integer, e.g. `12`")),
+        tags=(
+            List[str],
+            Field(description="Names of the tags to add, e.g. ['backend', 'needs-review']", min_length=1),
+        ),
     )
     GetCommits = create_model(
         "GetCommits",
@@ -1950,6 +1959,41 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
             logger.error(msg)
             raise ToolException(msg)
 
+    @tool_group('write')
+    def add_pull_request_tags(self, pull_request_id: int, tags: List[str]) -> str:
+        """
+        Adds tags (labels) to a pull request in Azure DevOps. Tags already on the pull request are kept.
+
+        Parameters:
+            pull_request_id (int): The PR number.
+            tags (List[str]): Names of the tags to add.
+
+        Returns:
+            str: A success message with the added tags.
+        """
+        names = [tag.strip() for tag in tags]
+        if not names or not all(names):
+            raise ToolException("`tags` must contain at least one tag, and no tag can be blank.")
+
+        added = []
+        for name in names:
+            try:
+                self._client.create_pull_request_label(
+                    label=WebApiCreateTagRequestData(name=name),
+                    repository_id=self.repository_id,
+                    pull_request_id=pull_request_id,
+                    project=self._project(),
+                )
+            except Exception as e:
+                # The API takes one tag per call, so the earlier ones are already on the PR
+                msg = (f"Unable to add tag '{name}' to pull request {pull_request_id}: {str(e)}. "
+                       f"Tags added before the error: {', '.join(added) or 'none'}")
+                logger.error(msg)
+                raise ToolException(msg)
+            added.append(name)
+
+        return f"Added tags to pull request {pull_request_id}: {', '.join(added)}"
+
     @tool_group('read')
     def get_commits(
             self,
@@ -2347,6 +2391,12 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
                 "name": "create_pull_request",
                 "description": self.create_pr.__doc__,
                 "args_schema": self._with_repo(ArgsSchema.CreatePullRequest.value),
+            },
+            {
+                "ref": self.add_pull_request_tags,
+                "name": "add_pull_request_tags",
+                "description": self.add_pull_request_tags.__doc__,
+                "args_schema": self._with_repo(ArgsSchema.AddPullRequestTags.value),
             },
             {
                 "ref": self.get_commits,
