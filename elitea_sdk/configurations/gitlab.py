@@ -1,4 +1,30 @@
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from typing import Optional
+
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+
+from .oauth_app_mode import OAUTH_APP_ID_FIELD, SavedLogin, saved_login_field
+
+
+def _option(value: str, description: str) -> dict:
+    return {'value': value, 'label': value, 'description': description}
+
+
+_GITLAB_SCOPES = {
+    'checkbox_options': [
+        _option('api', 'Read and write access to the API: repositories, merge requests, issues'),
+        _option('read_api', 'Read-only access to the API'),
+        _option('read_repository', 'Read repositories over Git'),
+        _option('write_repository', 'Push to repositories over Git'),
+        _option('read_user', 'Read the signed-in user profile'),
+    ],
+    'default': ['api', 'read_user'],
+}
+
+GITLAB_OAUTH = {
+    'providers': ['gitlab', 'gitlab_self_managed'],
+    'scopes': {'gitlab': _GITLAB_SCOPES, 'gitlab_self_managed': _GITLAB_SCOPES},
+    'login_fields': ['account'],
+}
 
 
 class GitlabConfiguration(BaseModel):
@@ -14,19 +40,40 @@ class GitlabConfiguration(BaseModel):
                             {
                                 "name": "GitLab private token",
                                 "fields": ["private_token"]
+                            },
+                            # Offered only when the project has a GitLab app; the platform keeps the login
+                            {
+                                "name": "Sign in with GitLab",
+                                "key_fields": ["oauth_app_id"],
+                                "fields": ["oauth_app_id"]
                             }
                         ]
                     }
                 },
                 "section": "credentials",
                 "type": "gitlab",
+                "oauth": GITLAB_OAUTH,
                 "categories": ["code repositories"],
                 "extra_categories": ["gitlab", "git", "repository", "code", "version control"],
             }
         }
     )
     url: str = Field(description="GitLab URL")
-    private_token: SecretStr = Field(description="GitLab private token")
+    private_token: Optional[SecretStr] = Field(default=None, description="GitLab private token")
+
+    # Sign in with GitLab (#7924): the platform keeps the login and rotates it
+    oauth_app_id: Optional[str] = OAUTH_APP_ID_FIELD
+    refresh_token: Optional[SecretStr] = Field(
+        default=None, description="Refresh token of the signed-in user (set by Sign in)",
+        json_schema_extra={"hidden": True},
+    )
+    saved_login: SavedLogin = saved_login_field()
+
+    @model_validator(mode='after')
+    def require_auth(self):
+        if not self.oauth_app_id and not (self.private_token and self.private_token.get_secret_value().strip()):
+            raise ValueError("Enter a GitLab private token or use Sign in with GitLab")
+        return self
 
     @staticmethod
     def check_connection(settings: dict) -> str | None:
@@ -65,26 +112,21 @@ class GitlabConfiguration(BaseModel):
         # Normalize URL - ensure no trailing slash
         url = f"{parsed_url.scheme}://{parsed_url.netloc}"
         
-        # Validate private_token
-        private_token = settings.get("private_token")
-        if not private_token:
-            return "GitLab private token is required"
-        
-        # Extract token value if it's a SecretStr
-        token_value = private_token.get_secret_value() if hasattr(private_token, 'get_secret_value') else private_token
-        
-        if not token_value or not str(token_value).strip():
-            return "GitLab private token cannot be empty"
-        
-        # Test connection using /api/v4/user endpoint
-        # This endpoint returns current authenticated user info
+        if settings.get("oauth_app_id"):
+            # Sign in with GitLab: Main redeemed the saved login for this check (#7924)
+            if not settings.get("access_token"):
+                return "Not signed in: use Sign in with GitLab on this credential"
+            headers = {"Authorization": f"Bearer {settings['access_token']}"}
+        else:
+            private_token = settings.get("private_token")
+            if not private_token:
+                return "GitLab private token is required"
+            token_value = private_token.get_secret_value() if hasattr(private_token, 'get_secret_value') else private_token
+            if not token_value or not str(token_value).strip():
+                return "GitLab private token cannot be empty"
+            headers = {"PRIVATE-TOKEN": str(token_value).strip()}
+
         test_url = f"{url}/api/v4/user"
-        
-        # GitLab supports both PRIVATE-TOKEN header and Authorization Bearer
-        # Using PRIVATE-TOKEN is GitLab-specific and more explicit
-        headers = {
-            "PRIVATE-TOKEN": str(token_value).strip()
-        }
         
         try:
             response = requests.get(
@@ -98,7 +140,8 @@ class GitlabConfiguration(BaseModel):
                 # Successfully connected and authenticated
                 return None
             elif response.status_code == 401:
-                return "Authentication failed: invalid private token"
+                return "Authentication failed: sign in again" if settings.get("oauth_app_id") \
+                    else "Authentication failed: invalid private token"
             elif response.status_code == 403:
                 return "Access forbidden: token lacks required permissions"
             elif response.status_code == 404:

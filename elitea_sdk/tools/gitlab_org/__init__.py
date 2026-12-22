@@ -8,6 +8,7 @@ from pydantic import create_model, BaseModel, ConfigDict, Field, SecretStr
 from ..elitea_base import filter_missconfigured_index_tools
 from ..utils import clean_string, get_max_toolkit_length
 from ...configurations.gitlab import GitlabConfiguration
+from ..gitlab.auth import with_injected_login
 from ...runtime.utils.constants import TOOLKIT_NAME_META, TOOL_NAME_META, TOOLKIT_TYPE_META
 from ..common_tooltips import get_credentials_tooltip
 
@@ -16,7 +17,9 @@ name = "gitlab_org"
 def get_tools(tool):
     return EliteAGitlabSpaceToolkit().get_toolkit(
         selected_tools=tool['settings'].get('selected_tools', []),
-        gitlab_configuration=tool['settings']['gitlab_configuration'],
+        gitlab_configuration=with_injected_login(tool['settings']['gitlab_configuration'],
+                                                 tool['settings'].get('tokens')),
+        elitea=tool['settings'].get('elitea'),
         repositories=tool['settings'].get('repositories', ''),
         branch=tool['settings']['branch'],
         toolkit_name=tool.get('toolkit_name')

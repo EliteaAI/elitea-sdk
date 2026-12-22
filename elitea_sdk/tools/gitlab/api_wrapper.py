@@ -13,6 +13,7 @@ from ..utils.content_parser import parse_file_content
 from ...runtime.langchain.document_loaders.image_cache import ImageDescriptionCache
 from ..utils.text_operations import apply_line_slice
 from ..utils.file_metadata import guard_text_read, guard_nontext_read, capped_read_multiple_files
+from .auth import gitlab_client
 from .utils import expand_inclusive_upper_bound, get_position
 from ..utils.tool_prompts import EDIT_FILE_DESCRIPTION, UPDATE_FILE_PROMPT_WITH_PATH
 from ..utils.tool_groups import tool_group, with_tool_groups
@@ -167,11 +168,18 @@ GetMergeRequestModel = create_model(
     include_commits=(bool, Field(default=False, description="If True, include the list of commits (heavier payload)")),
 )
 
+def _secret(value) -> Optional[str]:
+    return value.get_secret_value() if value is not None else None
+
+
 class GitLabAPIWrapper(CodeIndexerToolkit):
     index_source_type = "gitlab"
     url: str
     repository: str
-    private_token: SecretStr
+    private_token: Optional[SecretStr] = None
+    # Sign in with GitLab (#7924): the run's access token and the login to renew it
+    oauth_token: Optional[SecretStr] = None
+    configuration_uuid: Optional[str] = None
     branch: Optional[str] = 'main'
     _git: Any = PrivateAttr()
     _active_branch: Any = PrivateAttr()
@@ -232,22 +240,10 @@ class GitLabAPIWrapper(CodeIndexerToolkit):
 
     @model_validator(mode='after')
     def validate_toolkit(self):
-        try:
-           import gitlab
-        except ImportError:
-            raise ImportError(
-                "python-gitlab is not installed. "
-                "Please install it with `pip install python-gitlab`"
-            )
         self.repository = self._sanitize_url(self.repository)
-        g = gitlab.Gitlab(
-            url=self._sanitize_url(self.url),
-            private_token=self.private_token.get_secret_value(),
-            keep_base_url=True,
-        )
-
-        g.auth()
-        self._git = g
+        self._git = gitlab_client(
+            self._sanitize_url(self.url), _secret(self.private_token), _secret(self.oauth_token),
+            elitea=self.elitea, configuration_uuid=self.configuration_uuid)
         self._active_branch = self.branch
         return self
 
