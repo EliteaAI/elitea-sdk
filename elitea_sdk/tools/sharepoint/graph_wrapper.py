@@ -15,8 +15,6 @@ from __future__ import annotations
 
 import base64
 import logging
-import math
-import os
 import re
 import time
 from typing import Any, Callable, Dict, Generator, Optional, List, Tuple, Union
@@ -33,16 +31,8 @@ from .browser_url import NOT_A_FILE_URL_MESSAGE, SharepointFileUrl, parse_sharep
 from .graph_retry import send_with_retry
 from .models import OnenotePageItems, OnenoteTextItem, OnenoteImageItem, OnenoteAttachmentItem
 from ..utils.content_parser import parse_file_content, parse_content_from_bytes
-from ..utils.file_metadata import bound_read_result, describe_requested_range
-from .read_guidance import build_excel_over_limit_response
 from ...runtime.langchain.document_loaders.image_cache import ImageDescriptionCache
 from ...runtime.langchain.document_loaders.EliteAExcelLoader import ExcelReadLimitExceeded
-from ..utils.http_utils import (
-    stream_download_to_tempfile,
-    FileSizeLimitExceeded,
-    EmptyFileError,
-    DownloadError,
-)
 
 _GRAPH_BASE = "https://graph.microsoft.com/v1.0"
 _GRAPH_HOST = "graph.microsoft.com"
@@ -61,22 +51,6 @@ _SMALL_FILE_THRESHOLD = 4 * 1024 * 1024   # 4 MB — simple PUT
 _CHUNK_SIZE = 5 * 1024 * 1024             # 5 MB chunks for resumable upload
 
 
-def _format_oversize_message(file_name, max_bytes, is_image, *, actual_bytes=None):
-    mb = 1024 * 1024
-    limit_mb = max_bytes / mb
-    scope = "images" if is_image else "files"
-    if actual_bytes is None:
-        size_clause = "it exceeds"
-    else:
-        actual_mb = math.ceil(actual_bytes / mb * 100) / 100
-        size_clause = f"{actual_mb:.2f} MB exceeds"
-    return (
-        f"File '{file_name}' is too large: {size_clause} the "
-        f"{limit_mb:.0f} MB limit for shared {scope}. "
-        f"Try compressing it or sharing a smaller export."
-    )
-
-
 class SharepointGraphWrapper(BaseSharepointWrapper):
     """Graph-API-backed SharePoint wrapper for **delegated (user) access**.
 
@@ -90,6 +64,8 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
         elitea: Optional EliteA client for artifact resolution.
         llm: Optional LLM instance forwarded to the content parser.
     """
+
+    renews_from_saved_login = True
 
     def __init__(self, site_url: str, token: str, scopes: List[str],
                  elitea=None, llm=None,
@@ -188,6 +164,7 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
         if fresh is None:
             return False
         self._token = fresh
+        logging.info("[SP Auth] Token renewed from the saved login for toolkit '%s'", self._toolkit_name)
         return True
 
     def get_sharepoint_token(self, rejected: Optional[str] = None) -> Optional[str]:
@@ -2148,168 +2125,6 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
     #  Sharing Links                                                      #
     # ------------------------------------------------------------------ #
 
-    _SHARING_LINK_MAX_SIZE = 20 * 1024 * 1024
-    # Mirrors the chat-attachment image cap enforced by the backend. Kept in
-    # sync manually: there is no shared constant importable from the SDK, so
-    # update this if the platform chat-attachment limit changes.
-    _SHARING_LINK_MAX_IMAGE_SIZE = 3 * 1024 * 1024
-
-    @staticmethod
-    def _get_file_extension(file_name: str) -> str:
-        """Return the lowercased extension (with leading dot), or '' if none."""
-        return ('.' + file_name.rsplit('.', 1)[-1].lower()) if '.' in file_name else ''
-
-    def _max_size_for_file(self, file_name: str) -> int:
-        """Return the max allowed size in bytes for a file based on its type.
-
-        Size-gating for sharing links is introduced by this change, so the
-        classification follows the platform's existing attachment policy rather
-        than any prior behavior of this tool:
-
-        - Raster images get the tight 3 MB cap. For them, file size closely
-          approximates the base64 payload sent to the vision model, so a
-          byte-size limit is an effective guard.
-        - SVG is excluded from that cap and keeps the default 20 MB limit. This
-          mirrors how the chat-attachment layer classifies SVG (with documents,
-          not images) for size-gating.
-        - All other supported files also use the default 20 MB limit.
-        """
-        from elitea_sdk.runtime.langchain.document_loaders.constants import loaders_map
-
-        ext = self._get_file_extension(file_name)
-        mime_type = (loaders_map.get(ext) or {}).get('mime_type', '')
-        if mime_type.startswith('image/') and ext != '.svg':
-            return self._SHARING_LINK_MAX_IMAGE_SIZE
-        return self._SHARING_LINK_MAX_SIZE
-
-    def _stream_download_to_tempfile(
-        self,
-        url: str,
-        file_name: str,
-        timeout: int = 120,
-        headers: Optional[dict] = None,
-        cookies: Optional[dict] = None,
-        max_size: Optional[int] = None,
-    ) -> str:
-        """Stream download a file to a temporary file with size limit enforcement.
-
-        Downloads in chunks to minimize memory usage. Aborts early if size limit
-        is exceeded during download.
-
-        Args:
-            url: Download URL
-            file_name: Original file name (used for temp file extension)
-            timeout: Request timeout in seconds
-            headers: Optional request headers
-            cookies: Optional request cookies
-            max_size: Max allowed size in bytes. Defaults to the per-type limit
-                derived from ``file_name`` (images 3 MB, everything else 20 MB).
-
-        Returns:
-            Path to temporary file containing downloaded content
-
-        Raises:
-            ToolException: If download exceeds size limit or fails
-        """
-        if max_size is None:
-            max_size = self._max_size_for_file(file_name)
-        try:
-            return stream_download_to_tempfile(
-                url=url,
-                file_name=file_name,
-                max_size=max_size,
-                timeout=timeout,
-                headers=headers,
-                cookies=cookies,
-            )
-        except FileSizeLimitExceeded as e:
-            raise ToolException(
-                _format_oversize_message(
-                    e.file_name, e.max_size,
-                    is_image=(max_size == self._SHARING_LINK_MAX_IMAGE_SIZE),
-                )
-            ) from e
-        except EmptyFileError as e:
-            raise ToolException(f"Downloaded file '{e.file_name}' is empty.") from e
-        except DownloadError as e:
-            raise ToolException(f"Failed to download file '{e.file_name}': {e.cause}") from e
-
-    def _validate_sharing_link_file(self, file_name: str, file_size: Optional[int]) -> None:
-        """Validate file type and size before downloading from sharing link.
-
-        Args:
-            file_name: Name of the file from Graph API metadata
-            file_size: Size of the file in bytes (may be None if unavailable)
-
-        Raises:
-            ToolException: If file type is unsupported or file is too large
-        """
-        from elitea_sdk.runtime.langchain.document_loaders.constants import loaders_map
-
-        max_size = self._max_size_for_file(file_name)
-        if file_size is not None and file_size > max_size:
-            raise ToolException(
-                _format_oversize_message(
-                    file_name, max_size,
-                    is_image=(max_size == self._SHARING_LINK_MAX_IMAGE_SIZE),
-                    actual_bytes=file_size,
-                )
-            )
-
-        # Check file extension against loaders_map
-        ext = self._get_file_extension(file_name)
-
-        if not ext:
-            # Files without extensions cannot be reliably processed
-            raise ToolException(
-                f"File '{file_name}' has no extension. "
-                f"Cannot determine file type for processing."
-            )
-
-        if ext not in loaders_map:
-            raise ToolException(
-                f"File type '{ext}' is not supported. "
-                f"Supported formats include documents (PDF, DOCX, XLSX, PPTX), "
-                f"text files (TXT, MD, CSV, JSON, HTML, XML), "
-                f"images (PNG, JPG, JPEG, GIF, WEBP, BMP, SVG), "
-                f"and common code files. Archives (ZIP, RAR), media (MP4, MP3), "
-                f"and executables are not supported."
-            )
-
-        # Check for double-extension attack (e.g., malware.zip.pdf)
-        # Split on all dots and check if any intermediate extension is dangerous
-        dangerous_extensions = {'.zip', '.rar', '.7z', '.tar', '.gz', '.exe', '.msi',
-                                '.bat', '.cmd', '.sh', '.mp4', '.avi', '.mov', '.mp3',
-                                '.wav', '.dll', '.so', '.bin'}
-        name_lower = file_name.lower()
-        parts = name_lower.split('.')
-        if len(parts) > 2:  # Has multiple extensions
-            for part in parts[1:-1]:  # Check intermediate extensions (not first/last)
-                intermediate_ext = '.' + part
-                if intermediate_ext in dangerous_extensions:
-                    raise ToolException(
-                        f"File '{file_name}' has suspicious double extension. "
-                        f"Files with intermediate extensions like '{intermediate_ext}' are not allowed."
-                    )
-
-    @staticmethod
-    def _excel_over_limit(exc: ExcelReadLimitExceeded, file_name: str,
-                          start_line: Optional[int], end_line: Optional[int],
-                          tool_name: str) -> Dict[str, Any]:
-        """Turn an over-limit workbook into guidance instead of a bare raise.
-
-        A workbook big enough to trip the pre-parse estimate never reaches the
-        output cap — it raises first — so without this catch the largest Excel
-        files escape the sharing-link read guard entirely. Unlike read_document
-        this tool takes no sheet_name, so there is no narrowing lever to offer.
-        """
-        return build_excel_over_limit_response(
-            exc.estimate, filename=file_name,
-            requested=describe_requested_range(start_line, end_line),
-            tool_name=tool_name,
-            supports_sheet_name=False,
-        )
-
     def read_file_from_sharing_link(self, sharing_url: str, is_capture_image: bool = False,
                                     start_line: Optional[int] = None,
                                     end_line: Optional[int] = None
@@ -2366,21 +2181,8 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
             # Note: _download_public_link validates file type/size via HEAD request before downloading
             file_name, temp_path = self._download_public_link(sharing_url)
             if temp_path:
-                try:
-                    result = parse_file_content(
-                        file_path=temp_path, llm=self.llm,
-                        is_capture_image=is_capture_image,
-                        image_cache=self._image_cache,
-                    )
-                    return bound_read_result(
-                        result, file_name, start_line=start_line, end_line=end_line)
-                except ExcelReadLimitExceeded as e:
-                    return self._excel_over_limit(
-                        e, file_name, start_line, end_line, tool_name)
-                finally:
-                    # Always clean up temp file
-                    if os.path.exists(temp_path):
-                        os.remove(temp_path)
+                return self.parse_downloaded_file(
+                    temp_path, file_name, is_capture_image, start_line, end_line, tool_name)
             try:
                 error_msg = resp.json().get('error', {}).get('message', '')
             except Exception:
@@ -2548,20 +2350,8 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
             timeout=120,
             headers=headers,
         )
-
-        try:
-            result = parse_file_content(
-                file_path=temp_path, llm=self.llm,
-                is_capture_image=is_capture_image,
-                image_cache=self._image_cache)
-            return bound_read_result(
-                result, file_name, start_line=start_line, end_line=end_line)
-        except ExcelReadLimitExceeded as e:
-            return self._excel_over_limit(e, file_name, start_line, end_line, tool_name)
-        finally:
-            # Always clean up temp file
-            if temp_path and os.path.exists(temp_path):
-                os.remove(temp_path)
+        return self.parse_downloaded_file(
+            temp_path, file_name, is_capture_image, start_line, end_line, tool_name)
 
     def _download_public_link(self, sharing_url: str) -> Tuple[str, Optional[str]]:
         """Download a file from a public sharing link directly.

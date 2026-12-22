@@ -49,6 +49,61 @@ class DownloadError(StreamingDownloadError):
 DEFAULT_CHUNK_SIZE = 8 * 1024
 
 
+def _declared_size(resp) -> Optional[int]:
+    declared = (getattr(resp, "headers", None) or {}).get("Content-Length")
+    return int(declared) if isinstance(declared, str) and declared.isdigit() else None
+
+
+def write_response_to_tempfile(
+    resp,
+    file_name: str,
+    max_size: int,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+) -> str:
+    """Write an open streamed response's body to a temporary file, enforcing ``max_size``.
+
+    A declared ``Content-Length`` over the limit is refused before the body is read. The caller
+    owns the response and the returned file.
+
+    Raises:
+        FileSizeLimitExceeded: If the body exceeds max_size (partial file is cleaned up)
+        EmptyFileError: If the body has zero bytes
+        DownloadError: If reading the body fails
+    """
+    declared = _declared_size(resp)
+    if declared is not None and declared > max_size:
+        raise FileSizeLimitExceeded(file_name=file_name, actual_size=declared, max_size=max_size)
+
+    ext = ('.' + file_name.rsplit('.', 1)[-1].lower()) if '.' in file_name else ''
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='wb', suffix=ext, delete=False) as tmp:
+            temp_path = tmp.name
+            total_size = 0
+            for chunk in resp.iter_content(chunk_size=chunk_size):
+                if chunk:
+                    total_size += len(chunk)
+                    if total_size > max_size:
+                        raise FileSizeLimitExceeded(
+                            file_name=file_name,
+                            actual_size=total_size,
+                            max_size=max_size,
+                        )
+                    tmp.write(chunk)
+
+        if total_size == 0:
+            raise EmptyFileError(file_name=file_name)
+
+        return temp_path
+
+    except Exception as e:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
+        if isinstance(e, StreamingDownloadError):
+            raise
+        raise DownloadError(file_name=file_name, cause=e) from e
+
+
 def stream_download_to_tempfile(
     url: str,
     file_name: str,
@@ -81,52 +136,11 @@ def stream_download_to_tempfile(
         EmptyFileError: If downloaded file has zero bytes
         DownloadError: If download fails due to network/server error
     """
-    # Extract extension for temp file (helps loaders detect file type)
-    ext = ('.' + file_name.rsplit('.', 1)[-1].lower()) if '.' in file_name else ''
-
-    temp_path = None
     try:
         with requests.get(url, stream=True, timeout=timeout, headers=headers, cookies=cookies) as resp:
             resp.raise_for_status()
-
-            # Create temp file with proper extension
-            with tempfile.NamedTemporaryFile(mode='wb', suffix=ext, delete=False) as tmp:
-                temp_path = tmp.name
-                total_size = 0
-
-                for chunk in resp.iter_content(chunk_size=chunk_size):
-                    if chunk:  # Filter out keep-alive chunks
-                        total_size += len(chunk)
-
-                        # Early abort if size limit exceeded
-                        if total_size > max_size:
-                            raise FileSizeLimitExceeded(
-                                file_name=file_name,
-                                actual_size=total_size,
-                                max_size=max_size,
-                            )
-
-                        tmp.write(chunk)
-
-        if total_size == 0:
-            raise EmptyFileError(file_name=file_name)
-
-        return temp_path
-
-    except (FileSizeLimitExceeded, EmptyFileError):
-        # Clean up temp file on validation errors
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
+            return write_response_to_tempfile(resp, file_name, max_size, chunk_size)
+    except StreamingDownloadError:
         raise
-
     except Exception as e:
-        # Clean up temp file on any error
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
-
-        # Re-raise our custom exceptions as-is
-        if isinstance(e, StreamingDownloadError):
-            raise
-
-        # Wrap other exceptions
         raise DownloadError(file_name=file_name, cause=e) from e

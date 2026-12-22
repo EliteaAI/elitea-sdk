@@ -42,6 +42,18 @@ def _selects_only_index_read_tools(selected_tools) -> bool:
             and all(isinstance(name, str) and name in SHAREPOINT_INDEX_READ_TOOLS for name in selected_tools))
 
 
+def _tool_description(head: str, doc: str, tail: str) -> str:
+    """At most 1000 characters; only the docstring is shortened, so the site, notice and toolkit lines stay whole."""
+    return f"{head}{doc[:max(0, 1000 - len(head) - len(tail))]}{tail}"
+
+
+def _saved_login_notice(sp_config: dict, wrapper: SharepointApiWrapper) -> str:
+    """The sentence every tool description carries when a rejected sign-in falls back to the saved login."""
+    if sp_config.get('saved_login') and wrapper.continues_with_saved_login:
+        return "If your chat sign-in expires during a run, the toolkit continues with the credential's saved login.\n"
+    return ""
+
+
 def _delegated_payload(wrapper_payload: dict, sp_config: dict) -> dict:
     """The wrapper of a credential that acts with the person's Microsoft sign-in (C-1009 #6756): the Graph token the
     platform released for this run is the bearer, and nothing else is used — no browser token, no client credentials,
@@ -171,8 +183,8 @@ class SharepointToolkit(BaseToolkit):
 
         wrapper_payload = {
             **kwargs,
-            **sp_config,
             **(kwargs.get('pgvector_configuration') or {}),
+            **sp_config,
             'toolkit_name': toolkit_name,
         }
 
@@ -254,15 +266,15 @@ class SharepointToolkit(BaseToolkit):
             wrapper_payload.pop('refresh_token', None)
         sharepoint_api_wrapper = wrapper_class(**wrapper_payload)
         available_tools = sharepoint_api_wrapper.get_available_tools()
+        saved_login_notice = _saved_login_notice(sp_config, sharepoint_api_wrapper)
         tools = []
         for tool in available_tools:
             if selected_tools:
                 if tool["name"] not in selected_tools:
                     continue
-            description = f"Sharepoint {sharepoint_api_wrapper.site_url}\n{tool['description']}"
-            if toolkit_name:
-                description = f"{description}\nToolkit: {toolkit_name}"
-            description = description[:1000]
+            description = _tool_description(f"Sharepoint {sharepoint_api_wrapper.site_url}\n{saved_login_notice}",
+                                            tool['description'] or "",
+                                            f"\nToolkit: {toolkit_name}" if toolkit_name else "")
             tools.append(BaseAction(
                 api_wrapper=sharepoint_api_wrapper,
                 name=tool["name"],
