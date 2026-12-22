@@ -84,7 +84,7 @@ def graph():
     fake = _Graph({})
     with patch("elitea_sdk.tools.sharepoint.graph_wrapper.requests") as requests_mock, \
             patch("elitea_sdk.tools.utils.http_utils.requests") as download_mock, \
-            patch("elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content") as parse_mock:
+            patch("elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content") as parse_mock:
         requests_mock.get.side_effect = fake.get
         download_mock.get.return_value = _download_response(b"file content")
         parse_mock.return_value = "parsed content"

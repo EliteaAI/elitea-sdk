@@ -69,11 +69,14 @@ from .library_metadata import (
     has_categories, report_label,
 )
 from .site_page_tools import SitePageReader, build_page_tool_error
+from .list_attachments import READ_WITH, AttachmentReader
 from ..non_code_indexer_toolkit import NonCodeIndexerToolkit
-from ..utils.file_metadata import bound_read_result, describe_requested_range
+from ..utils.file_metadata import RESULT_STATUS_KEY, bound_read_result, describe_requested_range
 from .read_guidance import build_excel_over_limit_response
 from ...runtime.langchain.document_loaders.EliteAExcelLoader import ExcelReadLimitExceeded
 from ...runtime.utils.utils import IndexerKeywords
+from ...runtime.utils.trace_limits import estimate_chars
+from ...runtime.langchain.constants import DEFAULT_MAX_OUTPUT_CHARS
 from ..base_indexer_toolkit import DEPENDENT_DOC_META_KEY, stored_metadata_form
 from ..vector_adapters.VectorStoreAdapter import VectorStoreAdapter
 from .. import index_change_check
@@ -252,6 +255,30 @@ ReadList = create_model(
     limit=(Optional[int], Field(
         description="Limit (maximum number) of list items to be returned",
         default=1000, gt=0))
+)
+
+GetListItemAttachments = create_model(
+    "GetListItemAttachments",
+    list_title=(str, Field(description="Name of the SharePoint list, as for read_list.")),
+    item_id=(Optional[int], Field(default=None, ge=1,
+        description="Id of one list item. Omit it to list the attachments of every item in the list.")),
+    limit=(Optional[int], Field(default=200, ge=1, le=200,
+        description="The most items with attachments returned when item_id is omitted.")),
+    after_item_id=(Optional[int], Field(default=None, ge=1,
+        description="Continue a listing after this item id: pass next_after_id of the previous answer.")),
+)
+
+ReadListItemAttachment = create_model(
+    "ReadListItemAttachment",
+    list_title=(str, Field(description="Name of the SharePoint list, as for read_list.")),
+    item_id=(int, Field(ge=1, description="Id of the list item that holds the attachment.")),
+    file_name=(str, Field(description="Name of the attachment, as get_list_item_attachments returns it.")),
+    is_capture_image=(Optional[bool], Field(default=False,
+        description="Determines is pictures in the attachment should be recognized.")),
+    start_line=(Optional[int], Field(default=None, ge=1,
+        description="Starting line number (1-indexed, inclusive) for a partial read")),
+    end_line=(Optional[int], Field(default=None, ge=1,
+        description="Ending line number (1-indexed, inclusive) for a partial read")),
 )
 
 ListLibraryCategories = create_model(
@@ -841,7 +868,9 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
 
     @tool_group('read')
     def read_list(self, list_title: str, limit: int = 1000):
-        """ Reads a specified List in sharepoint site. Number of list items is limited by limit (default is 1000). """
+        """ Reads a specified List in sharepoint site. Number of list items is limited by limit (default is 1000).
+        Items with Attachments=true have files: list them with get_list_item_attachments (omit item_id for the whole
+        list). """
         self._sync_backend_context()
         return self._backend.read_list(list_title, limit)
 
@@ -1030,6 +1059,68 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         except LibraryMetadataError as exc:
             raise build_page_tool_error(exc, reader.app_only, reading_page=True)
         return bound_read_result(markdown, name, start_line=start_line, end_line=end_line)
+
+    def _attachment_reader(self) -> AttachmentReader:
+        return AttachmentReader(self.site_url, self._backend.get_sharepoint_token,
+                                self._no_attachment_token_message())
+
+    def _no_attachment_token_message(self) -> str:
+        if self.continues_with_saved_login:
+            return ("Reading attachments needs SharePoint API access. Save the sign-in with Login on the toolkit "
+                    "page (a sign-in through the chat alone is not enough), and the app registration needs the "
+                    "delegated SharePoint permission AllSites.Read with consent. Credentials that act with your "
+                    "Microsoft sign-in are not supported. If this worked before, the saved login may have expired: "
+                    "sign in again.")
+        if self.client_id and self.client_secret:
+            return ("List item attachments need SharePoint's own API, which accepts App-only sign-in only with a "
+                    "certificate. Add a certificate to the credential, or use a delegated sign-in.")
+        return "This credential gives no SharePoint API token."
+
+    @tool_group('read')
+    def get_list_item_attachments(self, list_title: str, item_id: Optional[int] = None, limit: int = 200,
+                                  after_item_id: Optional[int] = None):
+        """List the files attached to list items: one item's (item_id), or every item's that has any.
+
+        Each entry has the item id and title, and each attachment its name and URL. When `more` is true, pass
+        `next_after_id` as after_item_id to continue. Read a file with read_list_item_attachment. Attachments are
+        read with the credential's saved login and need the SharePoint permission AllSites.Read.
+        """
+        reader = self._attachment_reader()
+        if item_id:
+            result = reader.list_item(list_title, item_id)
+        else:
+            result = reader.list_items(list_title, limit or 200, after_item_id)
+        return {**result, "read_with": READ_WITH}
+
+    @tool_group('read')
+    def read_list_item_attachment(self, list_title: str, item_id: int, file_name: str,
+                                  is_capture_image: bool = False, start_line: Optional[int] = None,
+                                  end_line: Optional[int] = None):
+        """Read one file attached to a list item: PDF, Office files, text and images, like read_document.
+
+        Get the file names from get_list_item_attachments. Attachments are read with the credential's saved login
+        and need the SharePoint permission AllSites.Read.
+        """
+        self._sync_backend_context()
+        self._backend._validate_sharing_link_file(file_name, None)
+        reader = self._attachment_reader()
+        name, resp = reader.open_attachment(list_title, item_id, file_name)
+        try:
+            temp_path = self._backend.save_response_to_tempfile(resp, name)
+        finally:
+            resp.close()
+        wrapper_chars = estimate_chars({"file_name": name, "content": "", "read_with": READ_WITH})
+        result = self._backend.parse_downloaded_file(
+            temp_path, name, is_capture_image, start_line, end_line, "read_list_item_attachment",
+            max_output_chars=DEFAULT_MAX_OUTPUT_CHARS - wrapper_chars)
+        if isinstance(result, dict) and RESULT_STATUS_KEY in result:
+            return {**result, "read_with": READ_WITH}
+        return {"file_name": name, "content": result, "read_with": READ_WITH}
+
+    @property
+    def continues_with_saved_login(self) -> bool:
+        """True when a rejected sign-in is renewed by the platform from the credential's saved login."""
+        return getattr(getattr(self, '_backend', None), 'renews_from_saved_login', False) is True
 
     @tool_group('write')
     def move_file(self, source_path: str, target_folder_path: str, new_name: Optional[str] = None,
@@ -2774,6 +2865,18 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 "description": self.read_list.__doc__,
                 "args_schema": ReadList,
                 "ref": self.read_list,
+            },
+            {
+                "name": "get_list_item_attachments",
+                "description": self.get_list_item_attachments.__doc__,
+                "args_schema": GetListItemAttachments,
+                "ref": self.get_list_item_attachments,
+            },
+            {
+                "name": "read_list_item_attachment",
+                "description": self.read_list_item_attachment.__doc__,
+                "args_schema": ReadListItemAttachment,
+                "ref": self.read_list_item_attachment,
             },
             {
                 "name": "get_lists",

@@ -188,7 +188,7 @@ class TestReadFileFromSharingLinkBaseWrapper:
 class TestReadFileFromSharingLinkGraphWrapper:
     """Test Graph wrapper implementation for sharing links."""
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.utils.http_utils.requests')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_calls_shares_endpoint_with_encoded_url(self, mock_requests, mock_http_requests, mock_parse):
@@ -226,7 +226,7 @@ class TestReadFileFromSharingLinkGraphWrapper:
         assert '/shares/u!' in call_url
         assert '/driveItem' in call_url
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.utils.http_utils.requests')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_uses_download_url_when_available(self, mock_requests, mock_http_requests, mock_parse):
@@ -264,7 +264,7 @@ class TestReadFileFromSharingLinkGraphWrapper:
         assert http_call[0][0] == download_url
         assert http_call[1].get('stream') is True
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.utils.http_utils.requests')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_passes_prefer_header(self, mock_requests, mock_http_requests, mock_parse):
@@ -300,7 +300,7 @@ class TestReadFileFromSharingLinkGraphWrapper:
         assert 'Prefer' in call_kwargs['headers']
         assert 'redeemSharingLinkIfNecessary' in call_kwargs['headers']['Prefer']
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.utils.http_utils.requests')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_extracts_filename_from_response(self, mock_requests, mock_http_requests, mock_parse):
@@ -340,7 +340,7 @@ class TestReadFileFromSharingLinkGraphWrapper:
         # file_name is NOT passed when using file_path (per prepare_loader validation)
         assert 'file_name' not in call_kwargs or call_kwargs.get('file_name') is None
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_403_triggers_public_link_fallback(self, mock_requests, mock_parse):
         """Graph 403 response triggers _download_public_link fallback."""
@@ -650,7 +650,7 @@ class TestSharingLinkFileValidation:
 
         assert "not supported" in str(exc_info.value).lower()
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_validates_before_download(self, mock_requests, mock_parse):
         """Validation happens BEFORE downloading file content."""
@@ -879,7 +879,7 @@ class TestSharingLinkFileValidation:
         # Should not raise
         wrapper._validate_sharing_link_file("document.v2.final.pdf", 1024)
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.utils.http_utils.requests')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_graph_api_rejects_oversized_download_despite_metadata(self, mock_requests, mock_http_requests, mock_parse):
@@ -1193,7 +1193,7 @@ class TestSharingLinkReadCap:
         }
         return response
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.utils.http_utils.requests')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_oversized_content_returns_guidance_not_content(
@@ -1214,7 +1214,7 @@ class TestSharingLinkReadCap:
         assert result['context']['requested'] == 'full file read'
         assert result['read_limits']['full_read_allowed'] is False
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.utils.http_utils.requests')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_guidance_reports_the_real_file_name_and_line_total(
@@ -1237,7 +1237,7 @@ class TestSharingLinkReadCap:
         assert result['unit'] == 'lines'
         assert result['total_lines'] == 200_000
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.utils.http_utils.requests')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_line_range_returns_only_the_requested_slice(
@@ -1255,7 +1255,7 @@ class TestSharingLinkReadCap:
         assert isinstance(result, str)
         assert result.splitlines() == ['line 10', 'line 11', 'line 12', 'line 13', 'line 14']
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.utils.http_utils.requests')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_still_oversized_slice_reports_full_file_line_total(
@@ -1278,7 +1278,7 @@ class TestSharingLinkReadCap:
         assert result['total_lines'] == 200_000
         assert result['context']['requested'] == 'start_line=1, end_line=199999'
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.utils.http_utils.requests')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_within_cap_content_passes_through_unchanged(
@@ -1294,7 +1294,7 @@ class TestSharingLinkReadCap:
 
         assert result == self.SMALL
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.utils.http_utils.requests')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_non_text_result_refuses_rather_than_chunking(
@@ -1312,7 +1312,7 @@ class TestSharingLinkReadCap:
         assert result['read_limits']['full_read_allowed'] is False
         assert 'start_line' not in result['instruction_for_readFile']['first_class_params']
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.utils.http_utils.requests')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_inverted_range_is_rejected_not_silently_empty(
@@ -1336,7 +1336,7 @@ class TestSharingLinkReadCap:
         assert result['__result_status__'] == 'error'
         assert 'end_line (5) is before start_line (10)' in result['message']
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.utils.http_utils.requests')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_start_line_past_eof_reports_the_line_total(
@@ -1355,7 +1355,7 @@ class TestSharingLinkReadCap:
         assert 'this file has 200000 lines' in result['message']
         assert '1..200000' in result['message']
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.utils.http_utils.requests')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_requested_label_omits_an_unset_bound(
@@ -1384,7 +1384,7 @@ class TestSharingLinkReadCap:
             file_size_bytes=18_000_000, is_unbounded_read=True, violations=["too big"],
         )
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.utils.http_utils.requests')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_oversized_workbook_returns_guidance_not_a_bare_raise(
@@ -1408,7 +1408,7 @@ class TestSharingLinkReadCap:
         assert result['filename'] == 'huge.xlsx'
         assert result['read_limits']['full_read_allowed'] is False
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.utils.http_utils.requests')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_workbook_guidance_names_this_tool_and_offers_no_sheet_name(
@@ -1432,7 +1432,7 @@ class TestSharingLinkReadCap:
         assert 'read_file_from_sharing_link' in instruction['notes']
         assert 'read_document' not in instruction['notes']
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_403_fallback_oversized_workbook_is_guarded_too(
             self, mock_requests, mock_parse):
@@ -1465,7 +1465,7 @@ class TestSharingLinkReadCap:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
 
-    @patch('elitea_sdk.tools.sharepoint.graph_wrapper.parse_file_content')
+    @patch('elitea_sdk.tools.sharepoint.base_wrapper.parse_file_content')
     @patch('elitea_sdk.tools.sharepoint.graph_wrapper.requests')
     def test_403_public_link_fallback_is_capped_too(self, mock_requests, mock_parse):
         """The cross-tenant fallback path returns through the same guard."""
