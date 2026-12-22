@@ -1,3 +1,4 @@
+import os
 from urllib.parse import quote, urlparse, urlunparse
 
 import requests
@@ -109,7 +110,7 @@ if __name__ == '__main__':
     settings = {
         "endpoint": "https://reportportal.epam.com",
         "project": "epm-alta",
-        "api_key": "my-api-key_U1kF0zFvToqcweG3x552cI8pnYkMqszgtht_LHGZhpxwrxDl5nXlmrSf_JLEE8jy",
+        "api_key": os.environ.get("REPORT_PORTAL_API_KEY", ""),
     }
 
     print(ReportPortalConfiguration.check_connection(settings))
