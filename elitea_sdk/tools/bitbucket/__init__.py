@@ -3,6 +3,7 @@ from typing import Dict, List, Literal, Optional
 from requests.auth import HTTPBasicAuth
 
 from .api_wrapper import BitbucketAPIWrapper
+from .auth import NOT_SIGNED_IN, with_injected_login
 from langchain_core.tools import BaseToolkit
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, Field, ConfigDict, create_model
@@ -26,7 +27,8 @@ def get_toolkit(tool):
         selected_tools=tool['settings'].get('selected_tools', []),
         project=tool['settings'].get('project'),
         repository=tool['settings'].get('repository'),
-        bitbucket_configuration=tool['settings']['bitbucket_configuration'],
+        bitbucket_configuration=with_injected_login(tool['settings']['bitbucket_configuration'],
+                                                    tool['settings'].get('tokens')),
         branch=tool['settings'].get('branch') or 'main',
         cloud=tool['settings'].get('cloud'),
         llm=tool['settings'].get('llm', None),
@@ -78,8 +80,13 @@ class EliteABitbucketToolkit(BaseToolkit):
         def check_connection(self):
             bitbucket_config = self.bitbucket_configuration or {}
             url = normalize_base_url(bitbucket_config.get('url', ''))
-            username = bitbucket_config.get('username', '')
-            password = bitbucket_config.get('password', '')
+            if bitbucket_config.get('oauth_app_id'):
+                if not bitbucket_config.get('access_token'):
+                    raise ValueError(NOT_SIGNED_IN)
+                request_auth = {'headers': {'Authorization': f"Bearer {bitbucket_config['access_token']}"}}
+            else:
+                request_auth = {'auth': HTTPBasicAuth(bitbucket_config.get('username', ''),
+                                                      bitbucket_config.get('password', ''))}
 
             cloud = self.cloud
             if cloud is None:
@@ -90,7 +97,7 @@ class EliteABitbucketToolkit(BaseToolkit):
                                else f"{url}/rest/api/1.0/projects/{self.project}/repos/{self.repository}")
             else:
                 request_url = f"{url}/2.0/user" if cloud else f"{url}/rest/api/1.0/projects"
-            response = requests.get(request_url, auth=HTTPBasicAuth(username, password))
+            response = requests.get(request_url, **request_auth)
             return response
 
         m.check_connection = check_connection

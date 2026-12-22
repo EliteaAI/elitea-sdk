@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from langchain_core.tools import ToolException
 from pydantic import model_validator, SecretStr, create_model, Field
+from .auth import RateLimitExceeded, bitbucket_session
 from .bitbucket_constants import create_pr_data
 from .cloud_api_wrapper import BitbucketCloudApi, BitbucketServerApi
 from pydantic.fields import PrivateAttr
@@ -242,10 +243,13 @@ class BitbucketAPIWrapper(CodeIndexerToolkit):
     """The key of the project this repo belongs to. A default each call may override."""
     repository: Optional[str] = None
     """The name of the Bitbucket repository. A default each call may override."""
-    username: str = None
+    username: Optional[str] = None
     """Username required for authentication."""
-    password: SecretStr = None
+    password: Optional[SecretStr] = None
     # """User's password or OAuth token required for authentication."""
+    # Sign in with Bitbucket (#7925): the run's access token and the login to renew it
+    oauth_token: Optional[SecretStr] = None
+    configuration_uuid: Optional[str] = None
     branch: Optional[str] = 'main'
     """The specific branch in the Bitbucket repository where the bot will make 
         its commits. Defaults to 'main'.
@@ -286,11 +290,13 @@ class BitbucketAPIWrapper(CodeIndexerToolkit):
 
     def _build_client(self, project: str, repository: str):
         password = self.password.get_secret_value() if isinstance(self.password, SecretStr) else self.password
+        session = bitbucket_session(self.url, self.oauth_token.get_secret_value() if self.oauth_token else None,
+                                    elitea=self.elitea, configuration_uuid=self.configuration_uuid)
         if self.cloud:
             return BitbucketCloudApi(url=self.url, username=self.username, password=password,
-                                     workspace=project, repository=repository)
+                                     workspace=project, repository=repository, session=session)
         return BitbucketServerApi(url=self.url, username=self.username, password=password,
-                                  project=project, repository=repository)
+                                  project=project, repository=repository, session=session)
 
     def _target_key(self, project: Optional[str] = None, repository: Optional[str] = None) -> Optional[Tuple[str, str]]:
         """None for the configured repository, else the (project, repository) a call names.
@@ -463,7 +469,7 @@ class BitbucketAPIWrapper(CodeIndexerToolkit):
             client.create_branch(branch_name, self._active_branch_for(project, repository))
         except Exception as e:
             if "not permitted to access this resource" in str(e):
-                return f"Please, verify you token/password: {str}"
+                return f"Please, verify your permissions and sign-in or password: {e}"
             if "already exists" in str(e):
                 self._record_active_branch(branch_name, project, repository)
                 return f"Branch {branch_name} already exists. set it as active"
@@ -561,6 +567,8 @@ class BitbucketAPIWrapper(CodeIndexerToolkit):
             raise ToolException(
                 f"File already exists: {file_path}. Use update_file() to modify existing files."
             )
+        except RateLimitExceeded:
+            raise  # not an answer to "does it exist?": writing now could overwrite the file
         except ToolException as e:
             # If the error is about file not found, proceed with creation
             # Otherwise, re-raise (it could be our "already exists" error or another issue)
@@ -787,6 +795,8 @@ class BitbucketAPIWrapper(CodeIndexerToolkit):
         branch = branch.strip() if branch and branch.strip() else self._active_branch_for(project, repository)
         try:
             return client.get_file(file_path=file_path, branch=branch)
+        except RateLimitExceeded:
+            raise
         except Exception as e:
             raise ToolException(f"Can't extract file content (`{file_path}`) due to error:\n{str(e)}")
 
