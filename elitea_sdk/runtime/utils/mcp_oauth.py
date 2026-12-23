@@ -172,10 +172,8 @@ class McpContext:
             toolkit names that were skipped/declined; read back by the pipeline
             (was skipped_pipeline_toolkit_names).
         reraise_on_auth_required: When True, McpAuthorizationRequired raised by a
-            built-in toolkit (e.g. SharePoint delegated) is re-raised instead of
-            being converted to deferred proxy tools.  Set by test_toolkit_tool so
-            the indexer worker can emit the mcp_authorization_required socket event
-            to the frontend.  Has no effect on MCP toolkit paths.
+            toolkit is re-raised instead of being converted to deferred proxy tools.
+            Set by test_toolkit_tool so the indexer worker can report the sign-in.
     """
     tokens: Optional[Dict[str, Any]] = field(default=None)
     ignored_servers: Optional[list] = field(default=None)
