@@ -193,7 +193,7 @@ jobs:
 
   unit-tests:
     runs-on: ubuntu-latest
-    if: github.actor != 'breilian'
+    # TEMP (verification PR for #1191 only, never merge): run unit tests for breilian
     permissions:
       contents: read
       packages: read
