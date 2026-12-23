@@ -422,6 +422,16 @@ def _annotate_mcp_auth_error(auth_err: Any, tool: dict) -> None:
             auth_err.provided_settings = _ps
 
 
+def _name_sign_in_needed(auth_err: McpAuthorizationRequired, tool: dict) -> McpAuthorizationRequired:
+    """The same error, saying which toolkit needs the sign-in and in which linked credential to do it."""
+    message = f"MCP toolkit '{auth_err.toolkit_name or auth_err.server_url}' needs a sign-in."
+    credential = ((tool.get("settings") or {}).get("mcp_login_configuration") or {}).get("elitea_title")
+    if credential:
+        message += f" Open the credential '{credential}' and use Login."
+    auth_err.args = (message,)
+    return auth_err
+
+
 def _build_deferred_mcp_auth_tools(
     tool: dict,
     auth_err: McpAuthorizationRequired,
@@ -1080,6 +1090,8 @@ def get_tools(tools_list: list, elitea_client=None, llm=None, memory_store: Base
                             _inject_display_metadata(tool, mcp_tools)
                             tools.extend(mcp_tools)
                             continue
+                    if mcp_context.reraise_on_auth_required:
+                        raise _name_sign_in_needed(auth_err, tool)
                     mcp_tools = _build_deferred_mcp_auth_tools(
                         tool,
                         auth_err,
@@ -1231,6 +1243,8 @@ def get_tools(tools_list: list, elitea_client=None, llm=None, memory_store: Base
                             _inject_display_metadata(tool, toolkit_tools)
                             tools.extend(toolkit_tools)
                             continue
+                    if mcp_context.reraise_on_auth_required:
+                        raise _name_sign_in_needed(auth_err, tool)
                     toolkit_tools = _build_deferred_mcp_auth_tools(
                         tool,
                         auth_err,
