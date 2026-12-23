@@ -87,7 +87,7 @@ runtime = [
     "unstructured-client==0.42.12",
     "anthropic==0.120.2",
     "chromadb>=1.0.20,<2.0.0",
-    "pgvector==0.5.1",
+    "pgvector==0.3.6",
     "unstructured[local-inference]==0.24.1",
     "nh3==0.3.8",
     "unstructured_pytesseract==0.3.15",
