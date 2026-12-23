@@ -96,6 +96,8 @@ class NonCodeIndexerToolkit(BaseIndexerToolkit):
         stats = self.get_indexing_stats() or self._init_indexing_stats()
         if reason == "filtered":
             stats.documents_skipped_filtered.add(doc_id)
+        elif reason == "attachment":
+            stats.documents_skipped_attachment.add(doc_id)
         else:
             stats.documents_skipped_error.add(doc_id)
 

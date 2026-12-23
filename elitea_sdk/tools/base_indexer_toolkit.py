@@ -156,6 +156,8 @@ class IndexingStats:
     documents_skipped_error: Set[str] = field(default_factory=set)
     documents_skipped_empty: Set[str] = field(default_factory=set)
     documents_skipped_filtered: Set[str] = field(default_factory=set)
+    # Listed by the source as a document, but indexed as an attachment of another one
+    documents_skipped_attachment: Set[str] = field(default_factory=set)
     runtime_skipped_extension: Set[str] = field(default_factory=set)
     runtime_skipped_error: Set[str] = field(default_factory=set)
 
@@ -214,6 +216,7 @@ class IndexingStats:
             len(self.documents_skipped_error) +
             len(self.documents_skipped_empty) +
             len(self.documents_skipped_filtered) +
+            len(self.documents_skipped_attachment) +
             len(self.runtime_skipped_extension) +
             len(self.runtime_skipped_error)
         )
@@ -236,7 +239,8 @@ class IndexingStats:
         documents_skipped_count = (
             len(self.documents_skipped_error) +
             len(self.documents_skipped_empty) +
-            len(self.documents_skipped_filtered)
+            len(self.documents_skipped_filtered) +
+            len(self.documents_skipped_attachment)
         )
         runtime_skipped_count = (
             len(self.runtime_skipped_extension) +
@@ -269,6 +273,8 @@ class IndexingStats:
                 "empty_content_count": len(self.documents_skipped_empty),
                 "filtered": sorted(self.documents_skipped_filtered),
                 "filtered_count": len(self.documents_skipped_filtered),
+                "attachment": sorted(self.documents_skipped_attachment),
+                "attachment_count": len(self.documents_skipped_attachment),
             },
             "runtime_skipped": {
                 "count": runtime_skipped_count,
@@ -326,6 +332,7 @@ class IndexingStats:
         doc_skips = (len(self.documents_skipped_error) +
                     len(self.documents_skipped_empty) +
                     len(self.documents_skipped_filtered) +
+                    len(self.documents_skipped_attachment) +
                     len(self.runtime_skipped_extension) +
                     len(self.runtime_skipped_error))
 
@@ -388,6 +395,12 @@ class IndexingStats:
             lines.append(f"  - Documents filtered out ({len(sorted_doc_filtered)}): {', '.join(sorted_doc_filtered[:5])}")
             if len(sorted_doc_filtered) > 5:
                 lines.append(f"    ... and {len(sorted_doc_filtered) - 5} more")
+
+        if self.documents_skipped_attachment:
+            sorted_doc_attachment = sorted(self.documents_skipped_attachment)
+            lines.append(f"  - Handled as attachments of the pages that link them ({len(sorted_doc_attachment)}): {', '.join(sorted_doc_attachment[:5])}")
+            if len(sorted_doc_attachment) > 5:
+                lines.append(f"    ... and {len(sorted_doc_attachment) - 5} more")
 
         if self.runtime_skipped_extension:
             sorted_runtime_ext = sorted(self.runtime_skipped_extension)
@@ -540,6 +553,8 @@ class IndexingStats:
 _REPORT_GROUP_SPECS: Tuple[Tuple[ReportKind, str, str, Tuple[str, ...]], ...] = (
     (ReportKind.SKIPPED, "filtered", "Excluded by configured filters",
      ("documents_skipped_filtered",)),
+    (ReportKind.SKIPPED, "attachment", "Handled as attachments of the pages that link them",
+     ("documents_skipped_attachment",)),
     (ReportKind.SKIPPED, "not_in_whitelist", "Not matching the configured include patterns",
      ("files_skipped_whitelist",)),
     (ReportKind.SKIPPED, "blacklisted", "Matching the configured exclude patterns",
