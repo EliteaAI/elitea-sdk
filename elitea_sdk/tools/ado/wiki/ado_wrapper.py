@@ -1039,11 +1039,9 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
             futures_queue: "list[tuple[int, str, str, object]]" = []  # (page_idx, path, page_id, future)
             # ADO lists files under /.attachments/ as pages too; a linked one is already indexed with its page
             attachment_pages: list = []
-            linked_attachments: set = set()
-
-            def _attachment_key(path):
-                # Page paths may show the hyphens of a file name as spaces
-                return unquote(path).replace("-", " ").lower()
+            linked_attachments: Dict[str, str] = {}  # attachment key -> id of a page that links it
+            self._superseded_attachment_pages = {}
+            self._superseded_attachment_rows = []
 
             def _without_attachment_pages():
                 for page_idx, page in enumerate(pages, start=1):
@@ -1084,7 +1082,10 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
                 nonlocal page_iter
                 unlinked = []
                 for page_idx, page in attachment_pages:
-                    if _attachment_key(page.path) in linked_attachments:
+                    parent_id = linked_attachments.get(self._attachment_key(page.path))
+                    # Without the repo no attachment can be read, and the page is the only copy of its text
+                    if parent_id is not None and self._get_repos_wrapper(wiki_identifier) is not None:
+                        self._superseded_attachment_pages[str(page.id)] = (page.path, wiki_identifier, parent_id)
                         self.get_indexing_stats().total_fetched += 1
                         self._track_skipped_document(page.path, reason="attachment")
                     else:
@@ -1125,7 +1126,7 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
                 attachment_paths = (
                     self._extract_attachment_paths(raw_content) if self._index_include_attachments else []
                 )
-                linked_attachments.update(map(_attachment_key, attachment_paths))
+                linked_attachments.update((self._attachment_key(path), str(page.id)) for path in attachment_paths)
 
                 metadata = {
                     'id': str(page.id),
@@ -1143,6 +1144,30 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
                     yield Document(page_content=content or "", metadata=metadata)
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
+
+    @staticmethod
+    def _attachment_key(path: str) -> str:
+        # Page paths may show the hyphens of a file name as spaces
+        return unquote(path).replace("-", " ").lower()
+
+    def _collect_orphan_candidates(self, indexed_data, seen_keys):
+        """Set aside the old page rows of attachments that are now indexed with the page that links them."""
+        for page_id, (path, wiki, parent_id) in self._superseded_attachment_pages.items():
+            entry = indexed_data.get(page_id)
+            if entry and (entry['metadata'].get('path'), entry['metadata'].get('wiki')) == (path, wiki):
+                self._superseded_attachment_rows.append((path, parent_id, {str(pk) for pk in entry['all_chunks']}))
+                seen_keys.add(page_id)
+        return super()._collect_orphan_candidates(indexed_data, seen_keys)
+
+    def _assemble_promote_sets(self):
+        """Remove those rows, unless the attachment itself could not be indexed in this run."""
+        stats = self.get_indexing_stats()
+        failed = {self._attachment_key(name.rsplit('/', 1)[-1]) for name in (
+            stats.dependent_items_skipped | stats.dependent_items_empty | stats.dependent_items_unsupported)}
+        for path, parent_id, row_ids in self._superseded_attachment_rows:
+            if self._attachment_key(path.rsplit('/', 1)[-1]) not in failed:
+                self._index_run.staged_removal_ids.setdefault(parent_id, set()).update(row_ids)
+        return super()._assemble_promote_sets()
 
     def _remove_metadata_keys(self) -> List[str]:
         """Drop the transient attachment-paths list before documents are written to the vector store."""
