@@ -89,6 +89,20 @@ class TestRebuildHelper:
         assert content_ids == {"toolu_A", "toolu_B"}
 
 
+def _anthropic_format_messages(history):
+    """Call langchain_anthropic's private payload builder across versions.
+
+    langchain-anthropic 1.7 made ``model`` a required keyword-only argument
+    (used only in warning text); older releases do not accept it.
+    """
+    import inspect
+    from langchain_anthropic.chat_models import _format_messages
+
+    if "model" in inspect.signature(_format_messages).parameters:
+        return _format_messages(history, model=None)
+    return _format_messages(history)
+
+
 class TestAnthropicSerializationInvariant:
     """End-to-end: the cleaned message must survive langchain_anthropic's
     payload builder without leaving an orphaned tool_use (the exact 400)."""
@@ -114,7 +128,6 @@ class TestAnthropicSerializationInvariant:
     def test_unfixed_message_would_orphan(self):
         # Guard against a false-positive test: the RAW (unfixed) message,
         # where .tool_calls is trimmed but .content is not, must orphan.
-        from langchain_anthropic.chat_models import _format_messages
         msg = _ai_with_two_transfers()
         # Simulate the OLD buggy trim: keep both blocks in content, one in tool_calls.
         buggy = msg.model_copy(update={
@@ -125,11 +138,10 @@ class TestAnthropicSerializationInvariant:
             buggy,
             ToolMessage(content="ok", tool_call_id="toolu_A", name="transfer_to_echo_alpha"),
         ]
-        _system, formatted = _format_messages(history)
+        _system, formatted = _anthropic_format_messages(history)
         assert "toolu_B" in self._orphaned_tool_use_ids(formatted)
 
     def test_fixed_message_has_no_orphan(self):
-        from langchain_anthropic.chat_models import _format_messages
         msg = _ai_with_two_transfers()
         fixed = _rebuild_ai_message_without_calls(msg, {"toolu_A"})
         history = [
@@ -137,5 +149,5 @@ class TestAnthropicSerializationInvariant:
             fixed,
             ToolMessage(content="ok", tool_call_id="toolu_A", name="transfer_to_echo_alpha"),
         ]
-        _system, formatted = _format_messages(history)
+        _system, formatted = _anthropic_format_messages(history)
         assert self._orphaned_tool_use_ids(formatted) == []
