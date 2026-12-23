@@ -34,11 +34,13 @@ def renewed(token: Optional[str], fetch: Optional[TokenFetcher]) -> Optional[str
 
 
 def refresh_on_401(send: Callable[[str], requests.Response], get_token: Callable[[], str],
-                   set_token: Callable[[str], None], fetch: Optional[TokenFetcher]) -> requests.Response:
-    """`send(token)`; on a 401 renew the token through the platform and send once more."""
+                   set_token: Callable[[str], None], fetch: Optional[TokenFetcher],
+                   rejected: Callable[[requests.Response], bool] = lambda r: r.status_code == 401) -> requests.Response:
+    """`send(token)`; on a 401 renew the token through the platform and send once more.
+    `rejected(response)` names a dead token for APIs that do not answer 401 (Figma, #7926)."""
     token = get_token()
     response = send(token)
-    if response.status_code != 401:
+    if not rejected(response):
         return response
     fresh = renewed(token, fetch)
     if fresh is None:

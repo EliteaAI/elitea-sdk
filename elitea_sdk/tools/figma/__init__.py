@@ -4,6 +4,7 @@ from langchain_core.tools import BaseTool, BaseToolkit
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from ..base.tool import BaseAction
+from .auth import with_injected_login
 from .api_wrapper import (
     FigmaApiWrapper,
     GLOBAL_LIMIT,
@@ -24,7 +25,8 @@ def get_tools(tool):
         FigmaToolkit()
         .get_toolkit(
             selected_tools=tool["settings"].get("selected_tools", []),
-            figma_configuration=tool['settings']['figma_configuration'],
+            figma_configuration=with_injected_login(tool['settings']['figma_configuration'],
+                                                    tool['settings'].get('tokens')),
             global_limit=tool["settings"].get("global_limit", GLOBAL_LIMIT),
             global_regexp=tool["settings"].get("global_regexp", None),
             toolkit_name=tool.get('toolkit_name'),
