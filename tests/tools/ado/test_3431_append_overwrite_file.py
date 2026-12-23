@@ -69,6 +69,21 @@ def test_append_reads_and_pushes_the_same_commit_and_not_a_cached_copy(wrapper, 
     assert _pushed(client) == ("old line\nnew", "read")
 
 
+@pytest.mark.parametrize("tool", TOOLS)
+def test_a_parallel_call_cannot_move_the_write_to_another_branch(wrapper, client, tool):
+    commit = client.get_branch.return_value
+
+    def parallel_call_resets_the_branch(**_):
+        wrapper.active_branch = "main"
+        return commit
+
+    client.get_branch.side_effect = parallel_call_resets_the_branch
+    _run(wrapper, tool)
+
+    assert client.get_branch.call_args.kwargs["name"] == "dev"
+    assert _pushed(client)  # to refs/heads/dev
+
+
 def test_append_refuses_a_file_that_is_not_text(wrapper, client):
     client.get_item_content.return_value = iter([b"\x89PNG\xff"])
     with pytest.raises(ToolException, match="not a UTF-8 text file"):

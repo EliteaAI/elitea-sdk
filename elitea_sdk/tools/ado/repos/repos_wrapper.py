@@ -1510,9 +1510,9 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
 
     def _activate_write_branch(self, branch_name: Optional[str]) -> Optional[str]:
         """Make the branch active; the refusal text when it is the protected base branch, else None."""
-        self.active_branch = branch_name if branch_name else self.base_branch
-
-        if self.active_branch == self.base_branch:
+        branch = branch_name or self.base_branch
+        self.active_branch = branch
+        if branch == self.base_branch:
             return (
                 "You're attempting to commit directly to the "
                 f"{self.base_branch} branch, which is protected. "
@@ -1782,7 +1782,8 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
             raise ToolException("Nothing to append: content is empty.")
         try:
             # Read and push against one commit, past the read cache, so nobody else's change is lost
-            commit_id = self._latest_commit_id(self.active_branch)
+            # branch_name, not self.active_branch: parallel calls of one toolkit share the latter
+            commit_id = self._latest_commit_id(branch_name)
             current = b"".join(self._client.get_item_content(
                 repository_id=self.repository_id,
                 project=self._project(),
@@ -1794,12 +1795,12 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
         except UnicodeDecodeError:
             raise ToolException(f"Unable to append to {file_path}: it is not a UTF-8 text file.")
         except Exception as e:
-            msg = f"Unable to read file {file_path} on branch {self.active_branch}: {e}"
+            msg = f"Unable to read file {file_path} on branch {branch_name}: {e}"
             logger.error(msg)
             raise ToolException(msg)
         separator = "" if not current or current.endswith("\n") else "\n"
         self._write_file(
-            file_path, current + separator + content, self.active_branch, f"Append to {file_path}",
+            file_path, current + separator + content, branch_name, f"Append to {file_path}",
             base_commit_id=commit_id,
         )
         return f"Appended to file {file_path}"
@@ -1822,7 +1823,7 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
             return refusal
         if not content:
             raise ToolException("New content is empty. Use delete_file to remove the file.")
-        self._write_file(file_path, content, self.active_branch, f"Overwrite {file_path}")
+        self._write_file(file_path, content, branch_name, f"Overwrite {file_path}")
         return f"Overwrote file {file_path}"
 
     @tool_group('delete')
