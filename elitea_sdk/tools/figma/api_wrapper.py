@@ -33,6 +33,10 @@ def _handle_figma_error(e: ToolException) -> str:
     Returns a clean error string without technical details.
     """
     error_str = str(e)
+    if SIGN_IN_AGAIN in error_str:
+        return SIGN_IN_AGAIN
+    if isinstance(e, FigmaRateLimited) or "Figma API timeout" in error_str:
+        return error_str
 
     # Extract status code from error message
     for code, message in FIGMA_ERROR_MESSAGES.items():
@@ -56,7 +60,9 @@ from ..non_code_indexer_toolkit import NonCodeIndexerToolkit
 from ..utils.available_tools_decorator import extend_with_parent_available_tools
 from ..utils.content_parser import _load_content_from_bytes_with_prompt
 from ..utils.source_info import join_location
-from .figma_client import EliteAFigmaPy
+from ...runtime.utils.auth_refresh import platform_token_fetcher
+from .auth import SIGN_IN_AGAIN
+from .figma_client import EliteAFigmaPy, FigmaRateLimited
 from .toon_tools import (
     TOONSerializer,
     process_page_to_toon_data,
@@ -359,6 +365,7 @@ class FigmaApiWrapper(NonCodeIndexerToolkit):
 
     token: Optional[SecretStr] = Field(default=None)
     oauth2: Optional[SecretStr] = Field(default=None)
+    configuration_uuid: Optional[str] = None
     global_limit: Optional[int] = Field(default=GLOBAL_LIMIT)
     global_regexp: Optional[str] = Field(default=None)
     global_fields_retain: Optional[List[str]] = GLOBAL_RETAIN
@@ -1213,6 +1220,8 @@ class FigmaApiWrapper(NonCodeIndexerToolkit):
                 return self._get_file_images_with_scale(
                     file_key, node_ids, scale=scale, debug_logger=log
                 )
+            except FigmaRateLimited:
+                raise
             except Exception as e:
                 log.warning(f"Failed to fetch images at scale {scale_str}: {e}")
                 for node_id in node_ids:
@@ -1235,6 +1244,8 @@ class FigmaApiWrapper(NonCodeIndexerToolkit):
                 for future in as_completed(futures):
                     try:
                         all_image_urls.update(future.result())
+                    except FigmaRateLimited:
+                        raise
                     except Exception as e:
                         log.warning(f"Image fetch future failed: {e}")
                         for node_id in scale_groups[futures[future]]:
@@ -1459,6 +1470,8 @@ class FigmaApiWrapper(NonCodeIndexerToolkit):
         try:
             images = fetch_with_bisection(list(node_ids))
             return images
+        except FigmaRateLimited:
+            raise
         except Exception as e:
             log.warning(f"Failed to fetch images at scale {scale_str} after retries: {e}")
             return {}
@@ -1641,6 +1654,8 @@ class FigmaApiWrapper(NonCodeIndexerToolkit):
                 full_page_node = fetch_full_page()
                 if full_page_node:
                     page_node = full_page_node
+            except FigmaRateLimited:
+                raise
             except Exception as e:
                 log.warning(f"Error fetching full page {page_id} after retries: {e}")
 
@@ -1760,6 +1775,8 @@ class FigmaApiWrapper(NonCodeIndexerToolkit):
         def page_worker(page: Dict):
             try:
                 process_page_streaming(page)
+            except FigmaRateLimited as e:
+                result_queue.put(e)  # raised to the indexer, which reports the file as failed
             except Exception as e:
                 log.error(f"Page processing failed: {e}")
 
@@ -1784,6 +1801,8 @@ class FigmaApiWrapper(NonCodeIndexerToolkit):
             item = result_queue.get()
             if item is SENTINEL:
                 break
+            if isinstance(item, FigmaRateLimited):
+                raise item
             yield item
 
         monitor_thread.join()
@@ -1884,7 +1903,8 @@ class FigmaApiWrapper(NonCodeIndexerToolkit):
                 self._client = EliteAFigmaPy(token=token, oauth2=False)
                 logging.info("Authenticated with Figma token")
             elif oauth2:
-                self._client = EliteAFigmaPy(token=oauth2, oauth2=True)
+                self._client = EliteAFigmaPy(token=oauth2, oauth2=True,
+                                             fetch=platform_token_fetcher(self.elitea, self.configuration_uuid))
                 logging.info("Authenticated with OAuth2 token")
             else:
                 raise ToolException("You have to define Figma token.")
@@ -2183,6 +2203,8 @@ class FigmaApiWrapper(NonCodeIndexerToolkit):
                     page_content = page_full.get('nodes', {}).get(page_id, {}).get('document', page_node)
                 else:
                     page_content = page_node
+            except FigmaRateLimited:
+                raise
             except Exception as e:
                 self._log_tool_event(f"Warning: Could not fetch full page content for {page_id}: {e}")
                 page_content = page_node
@@ -2471,6 +2493,8 @@ class FigmaApiWrapper(NonCodeIndexerToolkit):
                     elif node_type == 'CANVAS':
                         # It's a page - we'll filter to this page
                         node_id_is_page = True
+            except FigmaRateLimited:
+                raise
             except Exception:
                 pass  # Fall through to page/file analysis
 
@@ -2545,6 +2569,8 @@ class FigmaApiWrapper(NonCodeIndexerToolkit):
                         full_page_node = nodes_data.get('nodes', {}).get(page_id, {}).get('document', {})
                         if full_page_node:
                             page_node = full_page_node
+                except FigmaRateLimited:
+                    raise
                 except ToolException as e:
                     page_fetch_error = _handle_figma_error(e)
                     self._log_tool_event(f"Error fetching page {page_id}: {page_fetch_error}")
