@@ -413,6 +413,32 @@ class ArgsSchema(Enum):
             Field(description=UPDATE_FILE_PROMPT_NO_PATH, json_schema_extra={'multiline': True}),
         ),
     )
+    AppendFile = create_model(
+        "AppendFile",
+        branch_name=(str, Field(description="The name of the branch, e.g. `my_branch`.")),
+        file_path=(str, Field(description="Path of an existing file.")),
+        content=(
+            str,
+            Field(
+                min_length=1,
+                description="Text to add at the end of the file. It starts on a new line.",
+                json_schema_extra={'multiline': True},
+            ),
+        ),
+    )
+    OverwriteFile = create_model(
+        "OverwriteFile",
+        branch_name=(str, Field(description="The name of the branch, e.g. `my_branch`.")),
+        file_path=(str, Field(description="Path of an existing file.")),
+        content=(
+            str,
+            Field(
+                min_length=1,
+                description="The complete new content. Everything now in the file is replaced.",
+                json_schema_extra={'multiline': True},
+            ),
+        ),
+    )
     DeleteFile = create_model(
         "DeleteFile",
         branch_name=(str, Field(description="The name of the branch, e.g. `my_branch`.")),
@@ -1482,6 +1508,18 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
             logger.error(msg)
             raise ToolException(msg)
 
+    def _activate_write_branch(self, branch_name: Optional[str]) -> Optional[str]:
+        """Make the branch active; the refusal text when it is the protected base branch, else None."""
+        self.active_branch = branch_name if branch_name else self.base_branch
+
+        if self.active_branch == self.base_branch:
+            return (
+                "You're attempting to commit directly to the "
+                f"{self.base_branch} branch, which is protected. "
+                "Please create a new branch and try again."
+            )
+        return None
+
     @tool_group('write')
     def create_file(self, file_path: str, file_contents: str, branch_name: str = None) -> str:
         """
@@ -1493,14 +1531,8 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
         Returns:
             str: A success or failure message
         """
-        self.active_branch = branch_name if branch_name else self.base_branch
-
-        if self.active_branch == self.base_branch:
-            return (
-                "You're attempting to commit directly to the "
-                f"{self.base_branch} branch, which is protected. "
-                "Please create a new branch and try again."
-            )
+        if refusal := self._activate_write_branch(branch_name):
+            return refusal
         try:
             # Check if file already exists
             try:
@@ -1661,24 +1693,27 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
         # actual offset/limit params so a retry from the guidance is a valid call.
         return _relabel_guidance_offset_limit(result)
 
-    def _write_file(self, file_path: str, content: str, branch: str = None, commit_message: str = None) -> str:
+    def _latest_commit_id(self, branch: str) -> str:
+        branch_obj = self._client.get_branch(
+            repository_id=self.repository_id,
+            project=self._project(),
+            name=branch,
+        )
+        if branch_obj is None or not hasattr(branch_obj, 'commit') or not hasattr(branch_obj.commit, 'commit_id'):
+            raise ToolException(f"Branch `{branch}` does not exist or has no commits.")
+        return branch_obj.commit.commit_id
+
+    def _write_file(self, file_path: str, content: str, branch: str = None, commit_message: str = None,
+                    base_commit_id: str = None) -> str:
         """Write content to a file in Azure DevOps by creating an edit commit.
 
         This implementation follows the previous `update_file` behavior: it always
         performs an 'edit' change (does not create the file), gets the latest
         commit id for the branch and pushes a new commit containing the change.
+        With base_commit_id, ADO refuses the push when the branch has moved on since that commit.
         """
         try:
-            # Get the latest commit ID of the target branch
-            branch_obj = self._client.get_branch(
-                repository_id=self.repository_id,
-                project=self._project(),
-                name=branch,
-            )
-            if branch_obj is None or not hasattr(branch_obj, 'commit') or not hasattr(branch_obj.commit, 'commit_id'):
-                raise ToolException(f"Branch `{branch}` does not exist or has no commits.")
-
-            latest_commit_id = branch_obj.commit.commit_id
+            latest_commit_id = base_commit_id or self._latest_commit_id(branch)
 
             # Build edit change and push
             change = GitChange("edit", file_path, content).to_dict()
@@ -1711,14 +1746,8 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
         Returns:
             A success or failure message
         """
-        self.active_branch = branch_name if branch_name else self.base_branch
-
-        if self.active_branch == self.base_branch:
-            return (
-                "You're attempting to commit directly to the "
-                f"{self.base_branch} branch, which is protected. "
-                "Please create a new branch and try again."
-            )
+        if refusal := self._activate_write_branch(branch_name):
+            return refusal
         try:
             # Let edit_file handle parsing and content updates; this will call _read_file and _write_file.
             # For ADO, branch_name is used as branch; commit message is derived from file_path.
@@ -1734,6 +1763,67 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
             msg = f"Unable to update file due to error:\n{str(e)}"
             logger.error(msg)
             raise ToolException(msg)
+
+    @tool_group('write')
+    def append_file(self, branch_name: str, file_path: str, content: str) -> str:
+        """Adds text at the end of an existing file in Azure DevOps. The current content is not needed.
+
+        Parameters:
+            branch_name (str): The name of the branch where the file is changed.
+            file_path (str): Path of an existing file.
+            content (str): Text to add. It starts on a new line.
+
+        Returns:
+            A success or failure message
+        """
+        if refusal := self._activate_write_branch(branch_name):
+            return refusal
+        if not content:
+            raise ToolException("Nothing to append: content is empty.")
+        try:
+            # Read and push against one commit, past the read cache, so nobody else's change is lost
+            commit_id = self._latest_commit_id(self.active_branch)
+            current = b"".join(self._client.get_item_content(
+                repository_id=self.repository_id,
+                project=self._project(),
+                path=file_path,
+                version_descriptor=GitVersionDescriptor(version=commit_id, version_type="commit"),
+            )).decode("utf-8")
+        except ToolException:
+            raise
+        except UnicodeDecodeError:
+            raise ToolException(f"Unable to append to {file_path}: it is not a UTF-8 text file.")
+        except Exception as e:
+            msg = f"Unable to read file {file_path} on branch {self.active_branch}: {e}"
+            logger.error(msg)
+            raise ToolException(msg)
+        separator = "" if not current or current.endswith("\n") else "\n"
+        self._write_file(
+            file_path, current + separator + content, self.active_branch, f"Append to {file_path}",
+            base_commit_id=commit_id,
+        )
+        return f"Appended to file {file_path}"
+
+    @tool_group('write')
+    def overwrite_file(self, branch_name: str, file_path: str, content: str) -> str:
+        """Replaces the entire content of an existing file in Azure DevOps. The old content is not needed.
+
+        Use update_file to change only a part of a file, and create_file for a new one.
+
+        Parameters:
+            branch_name (str): The name of the branch where the file is changed.
+            file_path (str): Path of an existing file.
+            content (str): The complete new content.
+
+        Returns:
+            A success or failure message
+        """
+        if refusal := self._activate_write_branch(branch_name):
+            return refusal
+        if not content:
+            raise ToolException("New content is empty. Use delete_file to remove the file.")
+        self._write_file(file_path, content, self.active_branch, f"Overwrite {file_path}")
+        return f"Overwrote file {file_path}"
 
     @tool_group('delete')
     def delete_file(self, branch_name: str, file_path: str) -> str:
@@ -2367,6 +2457,18 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
                 "name": "update_file",
                 "description": EDIT_FILE_DESCRIPTION,
                 "args_schema": self._with_repo(ArgsSchema.UpdateFile.value),
+            },
+            {
+                "ref": self.append_file,
+                "name": "append_file",
+                "description": self.append_file.__doc__,
+                "args_schema": self._with_repo(ArgsSchema.AppendFile.value),
+            },
+            {
+                "ref": self.overwrite_file,
+                "name": "overwrite_file",
+                "description": self.overwrite_file.__doc__,
+                "args_schema": self._with_repo(ArgsSchema.OverwriteFile.value),
             },
             {
                 "ref": self.delete_file,
