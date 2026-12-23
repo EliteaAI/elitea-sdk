@@ -8,6 +8,11 @@ updates:
       day: "monday"
       time: "04:00"
     open-pull-requests-limit: 5
+    ignore:
+      # langchain-postgres 0.0.x requires pgvector<0.4 (see #1191). Remove
+      # this once langchain-postgres allows pgvector 0.4+.
+      - dependency-name: "pgvector"
+        versions: [">=0.4"]
     groups:
       minor-and-patch:
         update-types: ["minor", "patch"]
