@@ -29,6 +29,7 @@ from ...runtime.utils.auth_refresh import renewed
 from .base_wrapper import BaseSharepointWrapper
 from .browser_url import NOT_A_FILE_URL_MESSAGE, SharepointFileUrl, parse_sharepoint_file_url
 from .graph_retry import send_with_retry
+from .graph_site_scope import check_site_scope
 from .models import OnenotePageItems, OnenoteTextItem, OnenoteImageItem, OnenoteAttachmentItem
 from ..utils.content_parser import parse_file_content, parse_content_from_bytes
 from ...runtime.langchain.document_loaders.image_cache import ImageDescriptionCache
@@ -228,7 +229,7 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
 
     def graph_request(self, method: str, path: str, params: Optional[dict] = None,
                       body: Optional[dict] = None):
-        """Call any Microsoft Graph v1.0 endpoint with this credential's token.
+        """Call a Microsoft Graph v1.0 endpoint of the toolkit's site with this credential's token.
 
         ``path`` is relative to /v1.0; ``{site_id}`` and ``{drive_id}`` are filled from the toolkit site.
         """
@@ -243,6 +244,7 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
             path = path.replace("{site_id}", self._resolve_site_id())
         if "{drive_id}" in path:
             path = path.replace("{drive_id}", self._resolve_drive_id())
+        check_site_scope(path, params, body, self._resolve_site_id(), {d.get('id') for d in self._list_drives()})
         url = f"{_GRAPH_BASE}{path}"
 
         def send():
