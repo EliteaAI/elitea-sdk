@@ -41,7 +41,9 @@ env:
 jobs:
   test-execution:
     runs-on: ubuntu-latest
-    environment: ${{ inputs.environment == 'local' && 'stage2' || inputs.environment }}
+    # local mode runs against STAGE2 with the repository *_STAGE2 secrets (same as
+    # configure-matrix and unit-tests); other envs use their GitHub Environment secrets.
+    environment: ${{ inputs.environment != 'local' && inputs.environment || '' }}
     permissions:
       contents: read
       packages: read
@@ -109,20 +111,24 @@ jobs:
 
       - name: Verify environment secrets
         env:
-          DEPLOYMENT_URL: ${{ secrets.DEPLOYMENT_URL }}
-          ELITEA_API_KEY: ${{ secrets.ELITEA_API_KEY }}
+          DEPLOYMENT_URL: ${{ inputs.environment == 'local' && secrets.DEPLOYMENT_URL_STAGE2 || secrets.DEPLOYMENT_URL }}
+          ELITEA_API_KEY: ${{ inputs.environment == 'local' && secrets.ELITEA_API_KEY_STAGE2 || secrets.ELITEA_API_KEY }}
         run: |
           if [ -z "$DEPLOYMENT_URL" ] || [ -z "$ELITEA_API_KEY" ]; then
-            echo "::error::GitHub Environment '${{ inputs.environment == 'local' && 'stage2' || inputs.environment }}' is missing or has no DEPLOYMENT_URL / ELITEA_API_KEY"
+            if [ "${{ inputs.environment }}" = "local" ]; then
+              echo "::error::Repository secrets DEPLOYMENT_URL_STAGE2 / ELITEA_API_KEY_STAGE2 are not set"
+            else
+              echo "::error::GitHub Environment '${{ inputs.environment }}' is missing or has no DEPLOYMENT_URL / ELITEA_API_KEY"
+            fi
             exit 1
           fi
 
       - name: Setup test environment
         uses: ./.github/actions/setup-test-environment
         with:
-          deployment-url: ${{ secrets.DEPLOYMENT_URL }}
-          api-token: ${{ secrets.ELITEA_API_KEY }}
-          project-id: ${{ secrets.PROJECT_ID }}
+          deployment-url: ${{ inputs.environment == 'local' && secrets.DEPLOYMENT_URL_STAGE2 || secrets.DEPLOYMENT_URL }}
+          api-token: ${{ inputs.environment == 'local' && secrets.ELITEA_API_KEY_STAGE2 || secrets.ELITEA_API_KEY }}
+          project-id: ${{ inputs.environment == 'local' && secrets.PROJECT_ID_STAGE2 || secrets.PROJECT_ID }}
           sandbox-subdir: '.elitea/tests/test_pipelines'
 
       - name: Setup gh CLI
@@ -171,7 +177,7 @@ jobs:
         timeout-minutes: 30
         run: |
           echo "::notice::Running tests with command: ${{ env.DOCKER_COMMAND_COMPOSED }}"
-          echo "::notice::On environment: ${{ inputs.environment == 'local' && 'stage2' || inputs.environment }}"
+          echo "::notice::On environment: ${{ inputs.environment == 'local' && 'stage2 (repository *_STAGE2 secrets)' || inputs.environment }}"
           
           set +e
           ${{ env.DOCKER_COMMAND_COMPOSED }}
