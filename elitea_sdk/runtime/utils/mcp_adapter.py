@@ -43,6 +43,7 @@ from .mcp_transport_negotiation import (
     STREAMABLE_HTTP,
     TransportDecision,
     TransportNegotiator,
+    log_url,
     shares_scheme_and_host,
     transport_from_url_suffix,
 )
@@ -98,6 +99,7 @@ class UnifiedMcpClient:
         tool_name: Optional[str] = None,
         toolkit_type: Optional[str] = None,
         toolkit_name: Optional[str] = None,
+        internal_hosts: Optional[List[str]] = None,
     ):
         """
         Initialize the unified MCP client.
@@ -118,6 +120,8 @@ class UnifiedMcpClient:
                 in auth-required payloads.
             toolkit_name: Optional toolkit display/config name used in auth-required
                 payloads.
+            internal_hosts: When given (an empty list counts), only public addresses are
+                connected to, plus these hosts, and sign-in metadata is not fetched.
         """
         self.url = url
         self.session_id = session_id or str(uuid.uuid4())
@@ -129,6 +133,7 @@ class UnifiedMcpClient:
         self.tool_name = tool_name
         self.toolkit_type = toolkit_type
         self.toolkit_name = toolkit_name
+        self.internal_hosts = internal_hosts
 
         # Internal state
         self._client = None
@@ -142,7 +147,7 @@ class UnifiedMcpClient:
         self._detected_transport = None
         self._resolved_url = None
 
-        logger.info(f"[Unified MCP] Created client for {url} (transport={transport}, ssl_verify={ssl_verify})")
+        logger.info(f"[Unified MCP] Created client for {log_url(url)} (transport={transport}, ssl_verify={ssl_verify})")
 
     async def __aenter__(self):
         """Async context manager entry."""
@@ -298,7 +303,7 @@ class UnifiedMcpClient:
             # truncation is disabled, which yields a plain unbounded client.
             byte_limit = _resolve_response_limit()
             config['httpx_client_factory'] = build_httpx_client_factory(
-                self.ssl_verify, byte_limit, self._size_trip,
+                self.ssl_verify, byte_limit, self._size_trip, self.internal_hosts,
             )
             if not self.ssl_verify:
                 logger.warning("[Unified MCP] Using custom httpx client with SSL verification disabled")
@@ -325,13 +330,14 @@ class UnifiedMcpClient:
             configured_auth=self.configured_auth,
             requested_transport=self.transport,
             on_unauthorized=self._handle_401_response,
+            internal_hosts=self.internal_hosts,
         )
         try:
             return await negotiator.negotiate()
         except (McpAuthorizationRequired, ValueError):
             raise
         except Exception as error:  # pylint: disable=W0718
-            logger.warning(f"[Unified MCP] Transport negotiation for {self.url} failed "
+            logger.warning(f"[Unified MCP] Transport negotiation for {log_url(self.url)} failed "
                            f"({type(error).__name__}: {error}); falling back to the URL suffix")
             return None
 
@@ -414,6 +420,13 @@ class UnifiedMcpClient:
             raise ValueError(
                 f"Authorization failed: {error_desc}. "
                 f"Please check the credentials in the toolkit settings."
+            )
+        if self.internal_hosts is not None:
+            # The metadata URLs come from the remote server, so they are not followed here
+            raise McpAuthorizationRequired(
+                message="The MCP server requires a sign-in",
+                server_url=canonical_resource(self.url),
+                status=401,
             )
         resource_metadata_url = extract_resource_metadata_url(auth_header, self.url)
 

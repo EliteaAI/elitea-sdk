@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 from .mcp_oauth import McpAuthorizationRequired
 # Migration: Use UnifiedMcpClient (wraps langchain-mcp-adapters) instead of custom McpClient
 from .mcp_adapter import UnifiedMcpClient as McpClient
+from .mcp_transport_negotiation import log_url
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +23,7 @@ def discover_mcp_tools(
     session_id: Optional[str] = None,
     ssl_verify: bool = True,
     configured_auth: bool = False,
+    internal_hosts: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Discover available tools from a remote MCP server.
@@ -37,6 +39,8 @@ def discover_mcp_tools(
         session_id: Optional session ID for stateful connections
         configured_auth: True when the Authorization header is an operator-configured
             credential, so a 401 reports invalid credentials instead of starting OAuth
+        internal_hosts: When given (an empty list counts), only public addresses are connected
+            to, plus these hosts. None: addresses are not checked
         
     Returns:
         List of tool definitions, each containing:
@@ -55,13 +59,13 @@ def discover_mcp_tools(
         ... )
         >>> print(f"Found {len(tools)} tools")
     """
-    logger.info(f"[MCP Discovery] Starting tool discovery from {url}")
+    logger.info(f"[MCP Discovery] Starting tool discovery from {log_url(url)}")
 
     def _run_in_new_loop():
         loop = asyncio.new_event_loop()
         try:
             return loop.run_until_complete(
-                _discover_tools_async(url, headers, timeout, session_id, ssl_verify, configured_auth)
+                _discover_tools_async(url, headers, timeout, session_id, ssl_verify, configured_auth, internal_hosts)
             )
         finally:
             loop.close()
@@ -79,18 +83,18 @@ def discover_mcp_tools(
                 tools_list = future.result()
         else:
             tools_list = asyncio.run(
-                _discover_tools_async(url, headers, timeout, session_id, ssl_verify, configured_auth)
+                _discover_tools_async(url, headers, timeout, session_id, ssl_verify, configured_auth, internal_hosts)
             )
-        logger.info(f"[MCP Discovery] Successfully discovered {len(tools_list)} tools from {url}")
+        logger.info(f"[MCP Discovery] Successfully discovered {len(tools_list)} tools from {log_url(url)}")
         return tools_list
         
     except McpAuthorizationRequired:
         # Re-raise auth exceptions directly
-        logger.info(f"[MCP Discovery] Authorization required for {url}")
+        logger.info(f"[MCP Discovery] Authorization required for {log_url(url)}")
         raise
         
     except Exception as e:
-        logger.error(f"[MCP Discovery] Failed to discover tools from {url}: {e}")
+        logger.error(f"[MCP Discovery] Failed to discover tools from {log_url(url)}: {e}")
         raise
 
 
@@ -101,6 +105,7 @@ async def _discover_tools_async(
     session_id: Optional[str],
     ssl_verify: bool = True,
     configured_auth: bool = False,
+    internal_hosts: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Async implementation of tool discovery using unified MCP client.
@@ -115,6 +120,7 @@ async def _discover_tools_async(
         timeout=timeout,
         ssl_verify=ssl_verify,
         configured_auth=configured_auth,
+        internal_hosts=internal_hosts,
     )
     
     async with client:
@@ -145,10 +151,11 @@ async def discover_mcp_tools_async(
     session_id: Optional[str] = None,
     ssl_verify: bool = True,
     configured_auth: bool = False,
+    internal_hosts: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Async version of discover_mcp_tools.
 
     See discover_mcp_tools for full documentation.
     """
-    return await _discover_tools_async(url, headers, timeout, session_id, ssl_verify, configured_auth)
+    return await _discover_tools_async(url, headers, timeout, session_id, ssl_verify, configured_auth, internal_hosts)

@@ -320,7 +320,7 @@ def test_real_transport_surfaces_size_error_and_fetches_the_body_once(monkeypatc
     limit = 256 * 1024
     server = _MockMcpServer()
 
-    def fake_factory(ssl_verify, byte_limit, trip):
+    def fake_factory(ssl_verify, byte_limit, trip, internal_hosts=None):
         def factory(headers=None, timeout=None, auth=None):
             return BoundedAsyncClient(
                 response_limit_bytes=limit,

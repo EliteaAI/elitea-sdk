@@ -2,7 +2,7 @@ import asyncio
 import logging
 import uuid
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Dict, Optional
+from typing import Awaitable, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
@@ -210,6 +210,7 @@ class TransportNegotiator:
         configured_auth: bool,
         requested_transport: str,
         on_unauthorized: UnauthorizedHandler,
+        internal_hosts: Optional[List[str]] = None,
     ):
         self.url = url
         self.headers = headers
@@ -217,6 +218,7 @@ class TransportNegotiator:
         self.configured_auth = configured_auth
         self.requested_transport = requested_transport
         self.on_unauthorized = on_unauthorized
+        self.internal_hosts = internal_hosts
 
     async def negotiate(self) -> Optional[TransportDecision]:
         async with self._probe_client() as client:
@@ -226,7 +228,7 @@ class TransportNegotiator:
             return await self._decide(client, url, responses)
 
     def _probe_client(self) -> httpx.AsyncClient:
-        factory = build_httpx_client_factory(self.ssl_verify, None, SizeTrip())
+        factory = build_httpx_client_factory(self.ssl_verify, None, SizeTrip(), self.internal_hosts)
         return factory(timeout=httpx.Timeout(PROBE_TIMEOUT_SECONDS))
 
     async def _post_initialize(self, client: httpx.AsyncClient):
