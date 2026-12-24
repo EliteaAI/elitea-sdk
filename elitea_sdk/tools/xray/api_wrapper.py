@@ -16,6 +16,7 @@ from ..utils import get_file_bytes_from_artifact, detect_mime_type
 from ..utils.source_info import join_location, web_host
 from ..utils.available_tools_decorator import extend_with_parent_available_tools
 from ...runtime.utils.utils import IndexerKeywords
+from ..utils.serialization import serialize_tool_result
 from ..utils.tool_groups import tool_group, with_tool_groups
 
 try:
@@ -737,7 +738,7 @@ class XrayApiWrapper(NonCodeIndexerToolkit):
             message += f"\nFile size: {len(file_bytes)} bytes"
             message += f"\nMIME type: {mime_type}"
             if warnings:
-                message += f"\nWarnings: {warnings}"
+                message += f"\nWarnings: {serialize_tool_result(warnings)}"
             
             return message
             

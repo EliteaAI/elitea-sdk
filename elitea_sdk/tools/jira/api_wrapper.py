@@ -2,6 +2,7 @@ import json
 from io import BytesIO
 import logging
 import re
+import sys
 import requests
 import time
 import traceback
@@ -28,6 +29,7 @@ from ..utils.available_tools_decorator import extend_with_parent_available_tools
 from ..utils.content_parser import file_extension_by_chunker, process_content_by_type
 from ..utils.serialization import serialize_tool_result
 from ...configurations.utils import _resolve_api_version
+from ...runtime.langchain.document_loaders.constants import code_extensions
 from ...runtime.utils.utils import IndexerKeywords
 from ..utils.tool_groups import tool_group, with_tool_groups
 from ..utils.source_info import encode_ref, join_location, web_base, web_host, web_url
@@ -1246,9 +1248,8 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                 comments_list.append(
                     {"author": comment['author']['displayName'], "comment": comment['body'], "id": comment['id'],
                      "url": comment['self']})
-            output = f"Done. Comments were found for issue '{issue_key}': {comments_list}"
-            logger.info(output)
-            return output
+            logger.info(f"Found {len(comments_list)} comments for issue '{issue_key}'")
+            return serialize_tool_result(comments_list)
         except Exception as e:
             logger.error(f"Unable to extract any comments from the issue: {format_exc()}")
             return f"Error during the attempt to extract available comments for issue {issue_key}: {_error_summary(e)}"
@@ -1558,10 +1559,22 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                 logger.error(
                     f"Failed to download attachment {attachment['filename']} for issue {jira_issue_key}; skipping.")
                 continue
-            content_docs = process_content_by_type(attachment_content, attachment['filename'], llm=self.llm, fallback_extensions=[".txt", ".png"])
-            attachment_data.append("filename: " + attachment['filename'] + "\ncontent: " + str([doc.page_content for doc in content_docs]))
+            content = self._read_whole_attachment(attachment_content, attachment['filename'])
+            attachment_data.append("filename: " + attachment['filename'] + "\ncontent: " + content)
 
         return "\n\n".join(attachment_data)
+
+    def _read_whole_attachment(self, content: bytes, filename: str) -> str:
+        """Read an attachment as text without the splitting that indexing needs."""
+        extension = f".{filename.rpartition('.')[2].lower()}"
+        if extension in (*code_extensions, ".md"):
+            filename, extension = f"{filename}.txt", ".txt"
+        unsplit = {"max_tokens": sys.maxsize}
+        documents = process_content_by_type(
+            content, filename, llm=self.llm, fallback_extensions=[".txt", ".png"],
+            chunking_config={extension: unsplit, ".txt": unsplit},
+        )
+        return "\n".join(document.page_content for document in documents)
 
     @tool_group('execute')
     def execute_generic_rq(self, method: str, relative_url: str, params: Optional[str] = "", *args):
