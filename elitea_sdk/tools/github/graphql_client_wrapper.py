@@ -5,6 +5,7 @@ from dateutil import parser
 from langchain_core.tools import ToolException
 from pydantic import BaseModel, Field, model_validator
 
+from ..utils.serialization import serialize_tool_result
 from ..utils.tool_groups import tool_group, with_tool_groups
 
 # Remove the import of GraphQLClient
@@ -1508,9 +1509,9 @@ class GraphQLClientWrapper(BaseModel):
         base_message = f"The issue with number '{issue_number}' has been created."
         fields_message = ""
         if missing_fields:
-            fields_message = f"Response on update fields: {str(updated_fields)},\nExcept for the fields: {str(missing_fields)}."
+            fields_message = f"Response on update fields: {serialize_tool_result(updated_fields)},\nExcept for the fields: {serialize_tool_result(missing_fields)}."
         elif updated_fields:
-            fields_message = f"Response on update fields: {str(updated_fields)}."
+            fields_message = f"Response on update fields: {serialize_tool_result(updated_fields)}."
 
         return f"{base_message}\n{fields_message}"
     
@@ -1697,9 +1698,9 @@ class GraphQLClientWrapper(BaseModel):
         base_message = f"The issue with number '{issue_number}' has been updated."
         fields_message = ""
         if missing_fields:
-            fields_message = f"Response on update fields: {str(updated_fields)},\nExcept for the fields: {str(missing_fields)}."
+            fields_message = f"Response on update fields: {serialize_tool_result(updated_fields)},\nExcept for the fields: {serialize_tool_result(missing_fields)}."
         elif updated_fields:
-            fields_message = f"Response on update fields: {str(updated_fields)}."
+            fields_message = f"Response on update fields: {serialize_tool_result(updated_fields)}."
 
         return f"{base_message}\n{fields_message}"
     

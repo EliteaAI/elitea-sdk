@@ -1558,7 +1558,7 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                     f"Failed to download attachment {attachment['filename']} for issue {jira_issue_key}; skipping.")
                 continue
             content_docs = process_content_by_type(attachment_content, attachment['filename'], llm=self.llm, fallback_extensions=[".txt", ".png"])
-            attachment_data.append("filename: " + attachment['filename'] + "\ncontent: " + str([doc.page_content for doc in content_docs]))
+            attachment_data.append("filename: " + attachment['filename'] + "\ncontent: " + "\n".join(doc.page_content for doc in content_docs))
 
         return "\n\n".join(attachment_data)
 

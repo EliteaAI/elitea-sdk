@@ -119,6 +119,18 @@ class TestJira:
 
         assert wrapper.list_comments('PROJ-1') == '[]'
 
+    def test_attachment_content_keeps_its_line_breaks(self):
+        wrapper = _bare(JiraApiWrapper)
+        files = {'1': ('a.txt', b"line one\nit's *two*"), '2': ('b.txt', b'second file')}
+        attachments = [{'attachment_id': key, 'filename': name} for key, (name, _) in files.items()]
+        wrapper._get_client = lambda: SimpleNamespace(get_attachments_ids_from_issue=lambda issue: attachments)
+        wrapper.llm = None
+        wrapper._get_attachment_bytes = lambda attachment_id, filename: files[attachment_id][1]
+
+        result = wrapper.get_attachments_content('PROJ-1')
+
+        assert result == "filename: a.txt\ncontent: line one\nit's *two*\n\nfilename: b.txt\ncontent: second file"
+
 
 class TestQtest:
     def test_search_by_dql_reports_total_and_shown(self, monkeypatch):

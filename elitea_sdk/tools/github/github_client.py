@@ -34,6 +34,7 @@ from ..elitea_base import (
     GrepFileInput,
     ReadMultipleFilesInput,
 )
+from ..utils.serialization import serialize_tool_result
 from ..utils.tool_groups import tool_group, with_tool_groups
 from ..utils import normalize_pem_key
 from ..utils.text_operations import apply_line_slice
@@ -1514,35 +1515,37 @@ class GitHubClient(BaseModel):
             add_to_dict(response_dict, "head", pull.head.ref)
             add_to_dict(response_dict, "base", pull.base.ref)
 
-            comments: List[str] = []
+            comments: List[Dict[str, Any]] = []
             page = 0
             while len(comments) <= 10:
                 comments_page = pull.get_issue_comments().get_page(page)
                 if len(comments_page) == 0:
                     break
                 for comment in comments_page:
-                    comment_str = str({"body": comment.body, "user": comment.user.login})
-                    if total_tokens + get_tokens(comment_str) > max_tokens:
+                    comment_data = {"body": comment.body, "user": comment.user.login}
+                    tokens = get_tokens(serialize_tool_result(comment_data))
+                    if total_tokens + tokens > max_tokens:
                         break
-                    comments.append(comment_str)
-                    total_tokens += get_tokens(comment_str)
+                    comments.append(comment_data)
+                    total_tokens += tokens
                 page += 1
-            add_to_dict(response_dict, "comments", str(comments))
+            response_dict["comments"] = comments
 
-            commits: List[str] = []
+            commits: List[Dict[str, Any]] = []
             page = 0
             while len(commits) <= 10:
                 commits_page = pull.get_commits().get_page(page)
                 if len(commits_page) == 0:
                     break
                 for commit in commits_page:
-                    commit_str = str({"message": commit.commit.message})
-                    if total_tokens + get_tokens(commit_str) > max_tokens:
+                    commit_data = {"message": commit.commit.message}
+                    tokens = get_tokens(serialize_tool_result(commit_data))
+                    if total_tokens + tokens > max_tokens:
                         break
-                    commits.append(commit_str)
-                    total_tokens += get_tokens(commit_str)
+                    commits.append(commit_data)
+                    total_tokens += tokens
                 page += 1
-            add_to_dict(response_dict, "commits", str(commits))
+            response_dict["commits"] = commits
             return response_dict
         except Exception as e:
             raise ToolException(f"Failed to get pull request: {str(e)}") from e
