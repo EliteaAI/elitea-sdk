@@ -1246,9 +1246,8 @@ class JiraApiWrapper(NonCodeIndexerToolkit):
                 comments_list.append(
                     {"author": comment['author']['displayName'], "comment": comment['body'], "id": comment['id'],
                      "url": comment['self']})
-            output = f"Done. Comments were found for issue '{issue_key}': {comments_list}"
-            logger.info(output)
-            return output
+            logger.info(f"Found {len(comments_list)} comments for issue '{issue_key}'")
+            return serialize_tool_result(comments_list)
         except Exception as e:
             logger.error(f"Unable to extract any comments from the issue: {format_exc()}")
             return f"Error during the attempt to extract available comments for issue {issue_key}: {_error_summary(e)}"

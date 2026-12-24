@@ -104,6 +104,21 @@ class TestJira:
         _assert_json_ready(result)
         assert result == links
 
+    def test_list_comments_returns_json_text(self):
+        wrapper = _bare(JiraApiWrapper)
+        comment = {'id': '7', 'self': 'https://example/7', 'author': {'displayName': "Ann O'Neil"}, 'body': 'a *b*'}
+        wrapper._get_client = lambda: SimpleNamespace(issue_get_comments=lambda key: {'comments': [comment]})
+
+        result = wrapper.list_comments('PROJ-1')
+
+        assert json.loads(result) == [{'author': "Ann O'Neil", 'comment': 'a *b*', 'id': '7', 'url': 'https://example/7'}]
+
+    def test_list_comments_without_comments_is_not_blank(self):
+        wrapper = _bare(JiraApiWrapper)
+        wrapper._get_client = lambda: SimpleNamespace(issue_get_comments=lambda key: {'comments': []})
+
+        assert wrapper.list_comments('PROJ-1') == '[]'
+
 
 class TestQtest:
     def test_search_by_dql_reports_total_and_shown(self, monkeypatch):

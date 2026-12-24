@@ -6,6 +6,7 @@ from langchain_core.tools import BaseTool, ToolException
 from pydantic.fields import Field
 from pydantic import create_model, BaseModel
 from .api_wrapper import CarrierAPIWrapper
+from ..utils.serialization import serialize_tool_result
 
 logger = logging.getLogger(__name__)
 
@@ -544,14 +545,16 @@ class CreateBackendTestTool(BaseTool):
             }
 
             response = self.api_wrapper.create_test(data)
+            failure = f"Failed to create the test (HTTP {response.status_code}): {response.text}"
+            if not response.ok:
+                raise ToolException(failure)
             try:
-                info = "Test created successfully"
-                test_info = response.json()
-            except:
-                info = "Failed to create the test"
-                test_info = response.text
-            return f"{info}. {test_info}"
+                return serialize_tool_result({"message": "Test created successfully", "test": response.json()})
+            except ValueError as e:
+                raise ToolException(failure) from e
 
+        except ToolException:
+            raise
         except Exception as e:
             stacktrace = traceback.format_exc()
             logger.error(f"Error while creating test: {stacktrace}")
