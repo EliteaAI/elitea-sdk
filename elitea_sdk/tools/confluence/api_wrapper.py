@@ -357,6 +357,25 @@ class _StyledView:
         return page["body"]["styled_view"]["value"]
 
 
+REMOVED_ENDPOINT = ("Atlassian removed this Confluence REST API v1 endpoint from this site (HTTP 410). "
+                    "The credential and its permissions are not the reason.")
+
+
+def _explain_removed_endpoints(client, api_version: str) -> None:
+    """Say what a 410 of a Cloud site means and what the user can do. The error type and its response stay the same."""
+    raise_for_status = client.raise_for_status
+    advice = ("This action of the toolkit does not support API v2 yet." if api_version == '2' else
+              "In the toolkit settings, set API Version to Auto or 2: pages are then created through v2. "
+              "The other actions of the toolkit do not support v2 yet.")
+
+    def explain(response):
+        if response.status_code == 410 and '/rest/api/' in (response.url or ''):
+            raise HTTPError(f"{REMOVED_ENDPOINT} {advice}", response=response)
+        return raise_for_status(response)
+
+    client.raise_for_status = explain
+
+
 class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
     index_source_type = "confluence"
     index_item_labels = ('page', 'pages')
@@ -457,6 +476,7 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
         for header, value in custom_headers.items():
             client_instance._update_header(header, value)
 
+        _explain_removed_endpoints(client_instance, values['api_version'])
         values['client'] = client_instance
         values['space'] = cls._normalize_space(values.get('space'))
         return super().validate_toolkit(values)
@@ -534,7 +554,8 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
         """
         # normal user flow: put pages in the Space Home, not in the root of the Space
         user_space = self._resolve_space(space, required=True)
-        if self.client.get_page_by_title(space=user_space, title=title) is not None:
+        space_v2 = self._find_space_v2(user_space) if self._uses_v2() else None
+        if self._title_is_taken(user_space, title, space_v2):
             return f"Page with title {title} already exists, please use other title."
 
         logger.info(f"Page will be created within the space {user_space}")
@@ -543,22 +564,14 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
         if parent_id:
             parent_id_filled = parent_id
         else:
-            # Try to get space homepage, but handle cases where it doesn't exist
-            try:
-                space_info = self.client.get_space(user_space)
-                parent_id_filled = space_info.get('homepage', {}).get('id')
-                if not parent_id_filled:
-                    logger.info(f"Space {user_space} has no homepage, creating page at space root level")
-            except Exception as e:
-                logger.warning(f"Could not retrieve space homepage: {e}. Creating page at space root level")
-                parent_id_filled = None
+            parent_id_filled = self._space_homepage_id(user_space, space_v2)
 
         # The upstream atlassian-python-api Confluence.create_page is still v1-only
         # (POST /rest/api/content/), so dispatch to our v2 helper when api_version=='2'.
-        if str(getattr(self, 'api_version', '1') or '1') == '2':
+        if self._uses_v2():
             created_page = self._create_page_v2(
                 space=user_space, title=title, body=body, status=status,
-                parent_id=parent_id_filled, representation=representation,
+                parent_id=parent_id_filled, representation=representation, space_id=space_v2.get('id'),
             )
         else:
             created_page = self.client.create_page(
@@ -602,15 +615,8 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
         if parent_id:
             parent_id_filled = parent_id
         else:
-            # Try to get space homepage, but handle cases where it doesn't exist
-            try:
-                space_info = self.client.get_space(user_space)
-                parent_id_filled = space_info.get('homepage', {}).get('id')
-                if not parent_id_filled:
-                    logger.info(f"Space {user_space} has no homepage, creating pages at space root level")
-            except Exception as e:
-                logger.warning(f"Could not retrieve space homepage: {e}. Creating pages at space root level")
-                parent_id_filled = None
+            parent_id_filled = self._space_homepage_id(
+                user_space, self._find_space_v2(user_space) if self._uses_v2() else None)
         for page_item in json.loads(pages_info):
             for title, body in page_item.items():
                 created_page = self.create_page(title=title, body=body, status=status, parent_id=parent_id_filled,
@@ -619,7 +625,7 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
         return created_pages
 
     def _create_page_v2(self, space: str, title: str, body: str, parent_id: Optional[str],
-                        representation: str, status: str) -> dict:
+                        representation: str, status: str, space_id: Optional[str] = None) -> dict:
         """Create a page via Confluence Cloud REST API v2 (POST /api/v2/pages).
 
         v2 differs from v1 in several ways:
@@ -630,7 +636,7 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
         - Response schema is flatter and lacks ``space.key``/``_links.webui``;
           we adapt it to match v1's shape so downstream callers keep working.
         """
-        space_id = self._resolve_space_id_v2(space)
+        space_id = space_id or self._resolve_space_id_v2(space)
         if not space_id:
             raise ToolException(
                 f"Could not resolve spaceId for space key '{space}' via v2 API. "
@@ -653,21 +659,48 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
         response = self.client.post("api/v2/pages", data=payload)
         return self._adapt_v2_page_response(response, space_key=space, representation=v2_representation)
 
-    def _resolve_space_id_v2(self, space_key: str) -> Optional[str]:
-        """Look up a space's numeric id by key using v2 API (with v1 fallback)."""
+    def _uses_v2(self) -> bool:
+        return str(getattr(self, 'api_version', '1') or '1') == '2'
+
+    def _title_is_taken(self, space: str, title: str, space_v2: Optional[dict]) -> bool:
+        if space_v2 is None:
+            return self.client.get_page_by_title(space=space, title=title) is not None
+        if not space_v2.get('id'):
+            return False   # an unknown space: _create_page_v2 reports it
+        found = self.client.get('api/v2/pages', params={
+            'space-id': space_v2['id'], 'title': title, 'status': 'current', 'limit': 1})
+        return bool((found or {}).get('results'))
+
+    def _space_homepage_id(self, space: str, space_v2: Optional[dict]) -> Optional[str]:
+        """The page new pages go under by default, or None: then they are created at the space root."""
+        try:
+            homepage_id = (space_v2.get('homepageId') if space_v2 is not None
+                           else self.client.get_space(space).get('homepage', {}).get('id'))
+        except Exception as e:
+            logger.warning(f"Could not retrieve space homepage: {e}. Creating at space root level")
+            return None
+        if not homepage_id:
+            logger.info(f"Space {space} has no homepage, creating at space root level")
+        return homepage_id
+
+    def _find_space_v2(self, space_key: str) -> dict:
+        """``id`` and ``homepageId`` of a space by its key (v2, with v1 fallback); empty when it is not found."""
         try:
             result = self.client.get("api/v2/spaces", params={"keys": space_key, "limit": 1})
             results = (result or {}).get("results") or []
             if results:
-                return results[0].get("id")
+                return {'id': results[0].get('id'), 'homepageId': results[0].get('homepageId')}
         except Exception as e:
             logger.warning("v2 space lookup failed for key '%s': %s; falling back to v1", space_key, e)
         try:
-            v1_space = self.client.get_space(space_key)
-            return (v1_space or {}).get("id")
+            v1_space = self.client.get_space(space_key) or {}
+            return {'id': v1_space.get('id'), 'homepageId': (v1_space.get('homepage') or {}).get('id')}
         except Exception as e:
             logger.error("v1 space lookup also failed for key '%s': %s", space_key, e)
-            return None
+            return {}
+
+    def _resolve_space_id_v2(self, space_key: str) -> Optional[str]:
+        return self._find_space_v2(space_key).get('id')
 
     @staticmethod
     def _normalize_v2_representation(representation: Optional[str]) -> str:
@@ -1316,6 +1349,10 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
             )
             response_text = response.text
         response_string = f"HTTP: {method}{relative_url} -> {response.status_code}{response.reason}{response_text}"
+        if response.status_code == 410 and '/rest/api/' in relative_url:
+            response_string += f"\n{REMOVED_ENDPOINT} Use the same resource under /api/v2."
+            if not self._uses_v2():
+                response_string += " In the toolkit settings, set API Version to Auto or 2."
         logger.debug(response_string)
         return response_string
 

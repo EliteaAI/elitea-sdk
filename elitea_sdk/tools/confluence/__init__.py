@@ -93,12 +93,12 @@ class ConfluenceToolkit(BaseToolkit):
             if cloud:
                 # Check if base_url already includes /wiki
                 if normalized_url.endswith('/wiki'):
-                    url = normalized_url + '/rest/api/space'
+                    url = normalized_url + '/rest/api/user/current'
                 else:
-                    url = normalized_url + '/wiki/rest/api/space'
+                    url = normalized_url + '/wiki/rest/api/user/current'
             else:
-                # For self-hosted, append /rest/api/space directly
-                url = normalized_url + '/rest/api/space'
+                # For self-hosted, append /rest/api/user/current directly
+                url = normalized_url + '/rest/api/user/current'
 
             headers = {'Accept': 'application/json'}
             auth = None
@@ -110,7 +110,7 @@ class ConfluenceToolkit(BaseToolkit):
             if confluence_config.get('oauth_app_id'):
                 token = confluence_config.get('access_token') or token
                 if confluence_config.get('cloud_id'):
-                    url = oauth_api_base('confluence', normalized_url, confluence_config.get('cloud_id')) + '/rest/api/space'
+                    url = oauth_api_base('confluence', normalized_url, confluence_config.get('cloud_id')) + '/rest/api/user/current'
             if token:
                 headers['Authorization'] = f'Bearer {token}'
             elif username and api_key:
@@ -131,13 +131,15 @@ class ConfluenceToolkit(BaseToolkit):
                 default=None
             )),
             api_version=(Literal['Auto', '1', '2'], Field(
-                description="REST API version used for all Confluence operations.\n\n"
+                description="REST API version used to create pages and by execute_generic_confluence. "
+                        "The other tools still use v1.\n\n"
                         "• **Auto** (default) — automatically selected based on the Hosting setting "
                         "in the linked credential (Cloud → V2, Server → V1)\n"
                         "• **V2** — Confluence Cloud REST API v2 (`/wiki/api/v2`). Cloud-only; "
                         "uses storage / atlas_doc_format body representation and cursor-based pagination\n"
                         "• **V1** — Legacy Confluence REST API v1 (`/rest/api`). Required for "
-                        "Confluence Server / Data Center; also still supported on Cloud\n\n"
+                        "Confluence Server / Data Center. Do not use it on Cloud: Atlassian is removing it there, and "
+                        "removed endpoints answer HTTP 410\n\n"
                         "⚠️ Confluence does not provide a public API v3. Selecting v2 against a "
                         "Server/Data Center instance will fail.",
                 default="Auto"
