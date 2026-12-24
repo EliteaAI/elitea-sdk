@@ -6,9 +6,11 @@ collection (or a string json.loads accepts).
 """
 
 import json
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import docx
 import pytest
 
 from elitea_sdk.tools.ado.repos.repos_wrapper import ReposApiWrapper
@@ -119,17 +121,41 @@ class TestJira:
 
         assert wrapper.list_comments('PROJ-1') == '[]'
 
-    def test_attachment_content_keeps_its_line_breaks(self):
+    def _attachments_content(self, files):
         wrapper = _bare(JiraApiWrapper)
-        files = {'1': ('a.txt', b"line one\nit's *two*"), '2': ('b.txt', b'second file')}
-        attachments = [{'attachment_id': key, 'filename': name} for key, (name, _) in files.items()]
+        attachments = [{'attachment_id': name, 'filename': name} for name in files]
         wrapper._get_client = lambda: SimpleNamespace(get_attachments_ids_from_issue=lambda issue: attachments)
         wrapper.llm = None
-        wrapper._get_attachment_bytes = lambda attachment_id, filename: files[attachment_id][1]
+        wrapper._get_attachment_bytes = lambda attachment_id, filename: files[filename]
+        return wrapper.get_attachments_content('PROJ-1')
 
-        result = wrapper.get_attachments_content('PROJ-1')
+    def test_attachment_content_keeps_its_line_breaks(self):
+        result = self._attachments_content({'a.txt': b"line one\nit's *two*", 'b.txt': b'second file'})
 
         assert result == "filename: a.txt\ncontent: line one\nit's *two*\n\nfilename: b.txt\ncontent: second file"
+
+    @pytest.mark.parametrize('filename', ['a.txt', 'server.log', 'README.MD', 'a.py', 'a.sql', 'a.yaml', 'noextension'])
+    def test_long_text_attachment_is_returned_unchanged(self, filename):
+        text = '# Title\n\n' + '\n'.join(f'{number} event-{number} user logged in' for number in range(400))
+
+        assert self._attachments_content({filename: text.encode()}) == f'filename: {filename}\ncontent: {text}'
+
+    def test_long_word_attachment_has_no_repeated_lines(self):
+        document = docx.Document()
+        lines = [f'{number} event-{number} user logged in' for number in range(400)]
+        for line in lines:
+            document.add_paragraph(line)
+        buffer = BytesIO()
+        document.save(buffer)
+
+        result = self._attachments_content({'a.docx': buffer.getvalue()})
+
+        assert [line for line in result.splitlines()[1:] if line] == [f'content: {lines[0]}', *lines[1:]]
+
+    def test_unreadable_attachment_does_not_hide_the_others(self):
+        result = self._attachments_content({'broken.docx': b'junk', 'empty.txt': b'', 'a.txt': b'fine'})
+
+        assert result == 'filename: broken.docx\ncontent: junk\n\nfilename: empty.txt\ncontent: \n\nfilename: a.txt\ncontent: fine'
 
 
 class TestQtest:
@@ -206,6 +232,16 @@ class TestZephyr:
 
         _assert_json_ready(result)
         assert result == steps
+
+    def test_added_steps_are_listed_as_json(self):
+        wrapper = _bare(ZephyrV1ApiWrapper)
+        wrapper._client = SimpleNamespace(add_new_test_case_step=lambda *args: SimpleNamespace(text='{}'))
+        steps = [{'step': "it's open", 'data': '', 'result': 'ok'}]
+        message = f'Done. Test issue was update with steps: {json.dumps(steps)}'
+
+        assert wrapper.add_test_case(1, 2, json.dumps({'steps': steps})) == message
+        cases = [{'issue_id': issue_id, 'project_id': 2, 'steps': steps} for issue_id in (1, 3)]
+        assert wrapper.add_test_cases(json.dumps(cases)) == f'{message},\n{message}'
 
 
 class TestZephyrScale:
@@ -357,6 +393,17 @@ class TestXray:
 
         _assert_json_ready(result)
         assert len(result) == 1
+
+    def test_attachment_warnings_are_listed_as_json(self, monkeypatch):
+        warnings = ['Attachment was renamed']
+        response = {'data': {'updateTestStep': {'warnings': warnings}}}
+        monkeypatch.setattr(
+            XrayApiWrapper, '_client', SimpleNamespace(execute=lambda query, variables: response), raising=False,
+        )
+
+        result = _bare(XrayApiWrapper).add_attachment_to_test_step('a1b2c3d4-0000', filedata='log', filename='a.txt')
+
+        assert result.endswith(f'\nWarnings: {json.dumps(warnings)}')
 
     def test_create_test_returns_message_with_payload(self, monkeypatch):
         wrapper = _bare(XrayApiWrapper)
