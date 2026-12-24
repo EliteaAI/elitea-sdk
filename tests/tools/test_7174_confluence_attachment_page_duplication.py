@@ -37,7 +37,6 @@ def make_wrapper(client):
         api_version='1', number_of_retries=1, min_retry_seconds=0, max_retry_seconds=0,
         content_format=ContentFormat.VIEW, labels=[],
     )
-    instance._errors = None
     instance._init_indexing_stats()
     return instance
 

@@ -83,47 +83,47 @@ class TestSearchByTitleCql:
 
     def test_cql_with_special_chars_in_title(self, wrapper):
         """CQL should contain unescaped brackets — the original bug scenario."""
-        wrapper.client.cql.return_value = {"results": []}
+        wrapper.client.get.return_value = {"results": []}
 
         wrapper.search_by_title("[DO_NOT_DELETE] TC-003 Page with label")
 
-        cql_arg = wrapper.client.cql.call_args[0][0]
+        cql_arg = wrapper.client.get.call_args.kwargs['params']['cql']
         assert 'title~"[DO_NOT_DELETE] TC-003 Page with label"' in cql_arg
 
     def test_cql_with_tilde_in_title(self, wrapper):
         """Tilde in query should NOT be escaped."""
-        wrapper.client.cql.return_value = {"results": []}
+        wrapper.client.get.return_value = {"results": []}
 
         wrapper.search_by_title("test~")
 
-        cql_arg = wrapper.client.cql.call_args[0][0]
+        cql_arg = wrapper.client.get.call_args.kwargs['params']['cql']
         assert 'title~"test~"' in cql_arg
 
     def test_cql_with_quotes_in_title(self, wrapper):
         """Quotes in the query must be escaped for CQL safety."""
-        wrapper.client.cql.return_value = {"results": []}
+        wrapper.client.get.return_value = {"results": []}
 
         wrapper.search_by_title('say "hello"')
 
-        cql_arg = wrapper.client.cql.call_args[0][0]
+        cql_arg = wrapper.client.get.call_args.kwargs['params']['cql']
         assert 'title~"say \\"hello\\""' in cql_arg
 
     def test_cql_includes_space_when_set(self, wrapper):
-        wrapper.client.cql.return_value = {"results": []}
+        wrapper.client.get.return_value = {"results": []}
 
         wrapper.search_by_title("test page")
 
-        cql_arg = wrapper.client.cql.call_args[0][0]
+        cql_arg = wrapper.client.get.call_args.kwargs['params']['cql']
         assert 'space="AT"' in cql_arg
         assert 'title~"test page"' in cql_arg
 
     def test_cql_no_space_when_unset(self, wrapper):
         wrapper.space = None
-        wrapper.client.cql.return_value = {"results": []}
+        wrapper.client.get.return_value = {"results": []}
 
         wrapper.search_by_title("test page")
 
-        cql_arg = wrapper.client.cql.call_args[0][0]
+        cql_arg = wrapper.client.get.call_args.kwargs['params']['cql']
         assert 'space=' not in cql_arg
         assert '(type=page) and (title~"test page")' == cql_arg
 

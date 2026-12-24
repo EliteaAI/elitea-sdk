@@ -38,7 +38,6 @@ def wrapper():
         max_retry_seconds=0,
     )
     w.client = MagicMock()
-    w._errors = None
     return w
 
 
@@ -122,7 +121,7 @@ class TestReadPageByIdExpand:
 
     def test_unknown_override_falls_back_to_toolkit_default(self, wrapper):
         wrapper.client.get_page_by_id.return_value = _fake_page("123")
-        # When _resolve_content_format returns None (unknown key), get_pages_by_id falls back to toolkit default.
+        # When _resolve_content_format returns None (unknown key), read_page_by_id falls back to toolkit default.
         # Bypass the schema layer by calling read_page_by_id directly with an unknown value.
         wrapper.read_page_by_id("123", content_format="nonexistent_format")
         kwargs = wrapper.client.get_page_by_id.call_args.kwargs

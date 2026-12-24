@@ -11,6 +11,7 @@ import unicodedata
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from io import BytesIO
+from itertools import islice
 from json import JSONDecodeError
 from pathlib import Path
 from traceback import format_exc
@@ -385,7 +386,6 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
     # Sign in with Atlassian (#7921): where the API lives (Cloud: api.atlassian.com) and the login to renew
     oauth_api_base: Optional[str] = None
     configuration_uuid: Optional[str] = None
-    _errors: Optional[list[str]] = None
     _image_cache: ImageDescriptionCache = PrivateAttr(default_factory=ImageDescriptionCache)
     # The index run and its loader, for the steps that follow the load
     _run_loader: Optional[tuple] = PrivateAttr(default=None)
@@ -876,101 +876,17 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
     @tool_group('read')
     def get_pages_with_label(self, label: str, space: str = None):
         """ Gets pages with specific label in the Confluence space (or in all accessible spaces when none is set)."""
-        return self._get_labeled_page(label, self._resolve_space(space))
+        return self._read_found_pages(self._label_cql(label, space), self.max_pages)
 
     @tool_group('read')
     def list_pages_with_label(self, label: str, space: str = None):
         """ Lists the pages with specific label in the Confluence space (or in all accessible spaces when none is set)."""
-        return [{'id': page['page_id'], 'title': page['page_title']}
-                for page in self._get_labeled_page(label, self._resolve_space(space))]
+        return [{'id': page['id'], 'title': page['title']}
+                for page in islice(self._find_pages(self._label_cql(label, space)), self.max_pages)]
 
-    def _get_pages_by_label(self, label: str, space: Optional[str], start: int) -> list:
-        if not space:
-            return self.client.get_all_pages_by_label(label, start=start, limit=self.limit)
-        # get_all_pages_by_label cannot filter by space, so query the label within the space directly
-        cql = f'type=page AND label="{self._escape_cql_query(label)}" AND space="{self._escape_cql_query(space)}"'
-        results = self.client.cql(cql, start=start, limit=self.limit).get("results", [])
-        return [result['content'] for result in results if result.get('content')]
-
-    def _get_labeled_page(self, label: str, space: Optional[str] = None):
-        """Gets pages with specific label in the Confluence space.
-
-        Uses pagination with deduplication to handle cases where:
-        - The API returns exactly 'limit' pages (avoids infinite loop)
-        - Duplicate page IDs appear across pagination boundaries
-        - The actual page count equals or is less than max_pages
-        """
-
-        start = 0
-        pages_info: List[Dict[str, Any]] = []
-        seen_ids: set[str] = set()
-
-        # Calculate maximum iterations to prevent infinite loops
-        # Add 1 to handle edge cases where division doesn't account for partial pages
-        max_iterations = (self.max_pages + self.limit - 1) // self.limit + 1
-        iteration = 0
-
-        # Use a while-loop driven by unique pages collected and
-        # presence of additional results instead of a fixed number
-        # of iterations based purely on max_pages/limit.
-        while len(pages_info) < (self.max_pages or 0) and iteration < max_iterations:
-            pages = self._get_pages_by_label(label, space, start)
-            if not pages:
-                break
-
-            # Collect only ids we haven't processed yet to avoid
-            # calling get_page_by_id multiple times for the same
-            # Confluence page.
-            new_ids: List[str] = []
-            for p in pages:
-                page_id = p["id"] if isinstance(p, dict) else getattr(p, "id", None)
-                if page_id is None:
-                    continue
-                if page_id in seen_ids:
-                    continue
-                seen_ids.add(page_id)
-                new_ids.append(page_id)
-
-            # Break if no new unique pages were found - prevents infinite loop
-            # when API returns duplicate pages or all pages have been processed
-            if not new_ids:
-                break
-
-            if new_ids:
-                for page in self.get_pages_by_id(new_ids, skip_out_of_space=True):
-                    meta = getattr(page, "metadata", {}) or {}
-                    page_id = meta.get("id")
-                    page_title = meta.get("title")
-                    page_url = meta.get("source")
-                    content = getattr(page, "page_content", None)
-
-                    if page_id is None:
-                        continue
-
-                    pages_info.append(
-                        {
-                            "page_id": page_id,
-                            "page_title": page_title,
-                            "page_url": page_url,
-                            "content": content,
-                        }
-                    )
-
-                    # Respect max_pages on unique pages collected.
-                    if len(pages_info) >= (self.max_pages or 0):
-                        break
-
-            # Break if we've collected enough pages after processing new_ids
-            if len(pages_info) >= (self.max_pages or 0):
-                break
-
-            # Advance the offset by the requested page size.
-            start += self.limit
-            iteration += 1
-
-        # Slice as an extra safety net in case of any race conditions
-        # around the max_pages guard in the loop above.
-        return pages_info[: (self.max_pages or len(pages_info))]
+    def _label_cql(self, label: str, space: Optional[str]) -> str:
+        """CQL for a label that stays inside the allowed space."""
+        return f'({self._space_cql(self._resolve_space(space))}) and (label="{self._escape_cql_query(label)}")'
 
     def is_public_page(self, page: dict) -> bool:
         """Check if a page is publicly accessible."""
@@ -984,55 +900,85 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
                 and not restrictions["read"]["restrictions"]["group"]["results"]
         )
 
-    def get_pages_by_id(self, page_ids: List[str], skip_images: bool = False, content_format: Optional[Any] = None,
-                        skip_out_of_space: bool = False):
-        """ Gets pages by id in the Confluence space.
+    def _find_pages(self, cql: str) -> Iterator[dict]:
+        """Pages that match `cql`, without contents."""
+        seen_ids: set = set()
+        url, params = 'rest/api/content/search', {'cql': cql, 'limit': self.limit, 'expand': 'space'}
+        for _ in range(self._max_batches()):
+            response = self.client.get(url, params=params)
+            new_pages = {page['id']: page for page in response.get('results', []) if page['id'] not in seen_ids}
+            seen_ids.update(new_pages)
+            yield from filter(self._is_in_space, new_pages.values())
+            url, params = response.get('_links', {}).get('next'), None
+            if not (new_pages and url):
+                return
 
-        Pages outside the toolkit space raise, or are dropped when skip_out_of_space is set (search results).
-        """
-        effective_format = content_format or self.content_format
-        for page_id in page_ids:
-            get_page = retry(
-                reraise=True,
-                stop=stop_after_attempt(
-                    self.number_of_retries  # type: ignore[arg-type]
-                ),
-                wait=wait_exponential(
-                    multiplier=1,  # type: ignore[arg-type]
-                    min=self.min_retry_seconds,  # type: ignore[arg-type]
-                    max=self.max_retry_seconds,  # type: ignore[arg-type]
-                ),
-                before_sleep=before_sleep_log(logger, logging.WARNING),
-            )(self.client.get_page_by_id)
+    def _max_batches(self) -> int:
+        """Batches needed to list max_pages."""
+        return (self.max_pages + self.limit - 1) // self.limit
+
+    def _is_in_space(self, page: dict) -> bool:
+        """Search results outside the toolkit space are skipped instead of failing the search."""
+        try:
+            self._check_page_space(page['id'], page)
+        except ToolException:
+            logger.warning(f"Skipping page {page['id']}: outside toolkit space '{self.space}'")
+            return False
+        return True
+
+    def _read_found_pages(self, cql: str, wanted: int, skip_images: bool = False) -> List[dict]:
+        """Up to `wanted` pages that match `cql`. One that cannot be read has an `error`; 400 s limits reading after that."""
+        found: List[dict] = []
+        errors: List[Exception] = []
+        started = time.monotonic()
+        for listed in islice(self._find_pages(cql), wanted):
+            entry = {'content': '', 'page_id': listed['id'], 'page_title': listed['title'],
+                     'page_url': self._build_page_url(listed['_links']['webui'])}
+            if errors and time.monotonic() - started > 400:
+                entry['error'] = 'Not read, because reading the other pages took too long'
+                found.append(entry)
+                continue
             try:
-                page = get_page(
-                    page_id=page_id, expand=f"{effective_format.value},version,space"
-                )
-            except (ApiError, HTTPError) as e:
-                logger.error(f"Error fetching page with ID {page_id}: {e}")
-                page_content_temp = f"Confluence API Error: cannot fetch the page with ID {page_id}: {e}"
-                # store errors
-                if self._errors is None:
-                    self._errors = []
-                self._errors.append(page_content_temp)
-                return Document(page_content=page_content_temp,
-                                metadata={})
-            try:
-                self._check_page_space(page_id, page)
-            except ToolException:
-                if skip_out_of_space:
-                    logger.warning(f"Skipping page {page_id}: outside toolkit space '{self.space}'")
-                    continue
+                page = self._read_page(listed['id'], self.content_format)
+            except (ApiError, requests.RequestException) as error:
+                logger.error(f"Error fetching page with ID {listed['id']}: {error}")
+                errors.append(error)
+                entry['error'] = f'Could not read this page: {error}'
+                found.append(entry)
+                continue
+            if not self._is_in_space(page):
+                continue
+            entry['content'] = self.process_page(page, skip_images).page_content
+            found.append(entry)
+        if errors and all('error' in entry for entry in found):
+            raise ToolException(f'Found {len(found)} pages but could not read any: {errors[-1]}') from errors[-1]
+        return found
+
+    def _read_page(self, page_id: str, content_format: Any) -> dict:
+        """One page with its contents, retried as configured."""
+        return retry(
+            reraise=True,
+            stop=stop_after_attempt(self.number_of_retries),  # type: ignore[arg-type]
+            wait=wait_exponential(
+                multiplier=1,
+                min=self.min_retry_seconds,  # type: ignore[arg-type]
+                max=self.max_retry_seconds,  # type: ignore[arg-type]
+            ),
+            before_sleep=before_sleep_log(logger, logging.WARNING),
+        )(self._fetch_page)(page_id, f'{content_format.value},version,space')
+
+    def _fetch_page(self, page_id: str, expand: str) -> dict:
+        """New Cloud sites answer 410 to a direct read, but still return the page through search."""
+        try:
+            return self.client.get_page_by_id(page_id=page_id, expand=expand)
+        except HTTPError as error:
+            if getattr(error.response, 'status_code', None) != 410:
                 raise
-            # TODO: update on toolkit advanced settings level as a separate feature
-            # if not self.include_restricted_content and not self.is_public_page(page):
-            #     continue
-            yield self.process_page(page, skip_images, content_format=effective_format)
-
-    def _log_errors(self):
-        """ Log errors encountered during toolkit execution. """
-        if self._errors:
-            logger.info(f"Errors encountered during toolkit execution: {self._errors}")
+            pages = self.client.get('rest/api/content/search', params={
+                'cql': f'id="{self._escape_cql_query(page_id)}"', 'expand': expand}).get('results')
+            if not pages:
+                raise
+            return pages[0]
 
     def _resolve_content_format(self, content_format: Optional[str]):
         """Map a string content_format override to a ContentFormat-compatible object, or None to fall back to toolkit default.
@@ -1068,12 +1014,14 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
           * 'atlas_doc_format' — ADF JSON document (Confluence Cloud only; returned verbatim).
         """
         format_override = self._resolve_content_format(content_format)
-        result = list(self.get_pages_by_id([page_id], skip_images, content_format=format_override))
-        if not result:
-            return f"Pages not found. Errors: {self._errors}" if self._errors \
-                else "Pages not found or you do not have access to them."
-        return result[0].page_content
-        # return self._strip_base64_images(result[0].page_content) if skip_images else result[0].page_content
+        effective_format = format_override or self.content_format
+        try:
+            page = self._read_page(page_id, effective_format)
+        except (ApiError, HTTPError) as e:
+            logger.error(f"Error fetching page with ID {page_id}: {e}")
+            return f"Pages not found. Errors: ['Confluence API Error: cannot fetch the page with ID {page_id}: {e}']"
+        self._check_page_space(page_id, page)
+        return self.process_page(page, skip_images, content_format=effective_format).page_content
 
     @tool_group('read')
     def get_page_id_by_title(self, title: str, type: str = "page", space: str = None):
@@ -1092,34 +1040,8 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
         return re.sub(base64_md_pattern, "[Image Removed]", content)
 
     def _process_search(self, cql, skip_images: bool = False):
-        start = 0
-        pages_info = []
-        seen_ids: set = set()  # Track seen page IDs to avoid duplicates
-        for _ in range((self.max_pages + self.limit - 1) // self.limit):
-            pages = self.client.cql(cql, start=start, limit=self.limit).get("results", [])
-            if not pages:
-                break
-            # Deduplicate page IDs before processing
-            page_ids = []
-            for page in pages:
-                page_id = page['content']['id']
-                if page_id not in seen_ids:
-                    seen_ids.add(page_id)
-                    page_ids.append(page_id)
-            # Break if no new unique pages were found - prevents processing
-            # when all returned pages are duplicates
-            if not page_ids:
-                break
-            for page in self.get_pages_by_id(page_ids, skip_images, skip_out_of_space=True):
-                page_info = {
-                    'content': page.page_content,
-                    'page_id': page.metadata['id'],
-                    'page_title': page.metadata['title'],
-                    'page_url': page.metadata['source']
-                }
-                pages_info.append(page_info)
-            start += self.limit
-        return pages_info if pages_info else f"Unable to find anything using query {cql}. Check space or query."
+        return self._read_found_pages(cql, self._max_batches() * self.limit, skip_images) or \
+            f"Unable to find anything using query {cql}. Check space or query."
 
     @tool_group('read')
     def search_pages(self, query: str, skip_images: bool = False, space: str = None):
@@ -1128,6 +1050,7 @@ class ConfluenceAPIWrapper(NonCodeIndexerToolkit):
         if not query:
             raise ToolException("Search query text is empty. Query parameter is required for Confluence search.")
 
+        query = self._escape_cql_query(query)
         cql = f'({self._space_cql(self._resolve_space(space))}) and (title~"{query}" or text~"{query}")'
         return self._process_search(cql, skip_images)
 
