@@ -12,6 +12,10 @@ __version__ = "0.3.142"
 __all__ = ["runtime", "tools", "community"]
 
 import importlib
+import os
+
+# unstructured>=0.26 sends usage telemetry unless opted out.
+os.environ.setdefault("SCARF_NO_ANALYTICS", "true")
 
 # Route TLS verification through the OS trust store (DLP / TLS-interception support).
 # Must run before any HTTP client builds its SSLContext. Best-effort and idempotent;

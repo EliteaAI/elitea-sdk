@@ -31,7 +31,7 @@ PATCHED_FLOORS = {
     "statsmodels": "0.14.5",
     "pdfminer-six": "20251230",
     "pdf2image": "1.17.0",
-    "pypdf": "6.21.4",
+    "pypdf": "7.2.0",
     "gitpython": "3.2.1",
     "dulwich": "1.2.9",
     "langgraph-checkpoint": "4.3.0",
