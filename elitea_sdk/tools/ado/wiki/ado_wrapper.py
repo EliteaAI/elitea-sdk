@@ -177,6 +177,14 @@ class GetPageInput(BaseModel):
         return values
 
 
+GetPageRevisionsInput = create_model(
+    "GetPageRevisionsInput",
+    wiki_identified=(Optional[str], Field(default=None, description="Wiki ID or wiki name. If not provided, uses the default wiki identifier from toolkit configuration.")),
+    page_path=(Optional[str], Field(default=None, description="Wiki page path (e.g., '/MB_Heading/MB_2'). Required if page_id is not given.")),
+    page_id=(Optional[int], Field(default=None, description="Wiki page ID. Takes precedence over page_path.")),
+    top=(int, Field(default=10, ge=1, le=100, description="Maximum number of revisions to return, newest first. Use 1 for the last change only.")),
+)
+
 DeletePageByPathInput = create_model(
     "DeletePageByPathInput",
     wiki_identified=(Optional[str], Field(default=None, description="Wiki ID or wiki name. If not provided, uses the default wiki identifier from toolkit configuration.")),
@@ -512,7 +520,7 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
             error_msg = str(e).lower()
 
             # Page not found errors
-            if "404" in error_msg or "not found" in error_msg or "does not exist" in error_msg:
+            if any(text in error_msg for text in ("404", "not found", "could not be found", "does not exist")):
                 identifier = f"ID {page_id}" if page_id else f"path '{page_path}'"
                 wiki_id = wiki_identified or self.default_wiki_identifier or "unknown"
                 logger.error(f"Page {identifier} not found in wiki '{wiki_id}': {str(e)}")
@@ -574,6 +582,37 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
             # Generic errors
             logger.error(f"Unexpected error during wiki page retrieval: {str(e)}")
             raise ToolException(f"Unexpected error during wiki page retrieval: {str(e)}")
+
+    @tool_group('read')
+    def get_wiki_page_revisions(self, wiki_identified: Optional[str] = None, page_path: Optional[str] = None,
+                                page_id: Optional[int] = None, top: int = 10):
+        """Get who changed a wiki page and when: its revisions, newest first, as "View revisions" shows them.
+
+        Each revision has version (commit ID), author, email, date and message. Use top=1 to get only the last change.
+        The history follows the page's current path, so it may stop where the page was renamed or moved.
+        """
+        wiki_id = self._resolve_wiki_identifier(wiki_identified)
+        page = self.get_wiki_page(wiki_id, page_path=page_path, page_id=page_id, recursion_level="none")["page"]
+        repos_wrapper = self._get_repos_wrapper(wiki_id)
+        try:
+            if repos_wrapper is None:
+                raise ToolException(self._repos_wrapper_error(wiki_id))
+            commits = repos_wrapper._get_commits(page["git_item_path"], repos_wrapper.active_branch, top)
+        except ToolException as e:
+            raise ToolException(
+                f"Could not read the revisions of page '{page['path']}': {e}. "
+                "Reading page revisions needs the Code (Read) scope as well as Wiki (Read)."
+            ) from e
+        return {
+            "page": {key: page[key] for key in ("id", "path", "git_item_path")},
+            "revisions": [{
+                "version": commit.commit_id,
+                "author": commit.author.name,
+                "email": commit.author.email,
+                "date": commit.author.date.isoformat() if commit.author.date else None,
+                "message": commit.comment,
+            } for commit in commits],
+        }
 
     def _get_repos_wrapper(self, wiki_identified: str) -> Optional["ReposApiWrapper"]:
         """Return a ReposApiWrapper bound to the branch the given wiki is published from.
@@ -1552,6 +1591,12 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
                 "description": (self.get_wiki_page.__doc__ or "") + default_wiki_info,
                 "args_schema": GetPageInput,
                 "ref": self.get_wiki_page,
+            },
+            {
+                "name": "get_wiki_page_revisions",
+                "description": (self.get_wiki_page_revisions.__doc__ or "") + default_wiki_info,
+                "args_schema": GetPageRevisionsInput,
+                "ref": self.get_wiki_page_revisions,
             },
             {
                 "name": "get_wiki_page_by_path",
