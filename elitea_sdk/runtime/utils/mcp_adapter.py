@@ -147,8 +147,6 @@ class UnifiedMcpClient:
         self._detected_transport = None
         self._resolved_url = None
 
-        logger.info(f"[Unified MCP] Created client (transport={transport}, ssl_verify={ssl_verify})")
-
     async def __aenter__(self):
         """Async context manager entry."""
         await self._connect()
