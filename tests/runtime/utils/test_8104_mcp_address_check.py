@@ -80,21 +80,26 @@ def test_a_redirect_to_an_internal_host_is_refused(rig):
     assert asyncio.run(run()) == [302]
 
 
-def test_a_name_that_changes_its_address_after_the_check_is_not_reached(rig, monkeypatch):
-    port = int(rig.base_url.rsplit(":", 1)[1])
-    answers = iter(["8.8.8.8", "127.0.0.1"])
+def test_a_name_is_looked_up_once_and_that_address_is_used(monkeypatch):
+    answers, tried = iter(["8.8.8.8", "127.0.0.1"]), []
 
     async def getaddrinfo(self, host, *args, **kwargs):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (next(answers), 0))]
+
+    class Backend(mcp_address_check.httpcore.AsyncNetworkBackend):
+        async def connect_tcp(self, host, port, **kwargs):
+            tried.append(host)
+            raise mcp_address_check.httpcore.ConnectError("stop here")
 
     monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", getaddrinfo)
 
     async def run():
         async with _client([]) as client:
-            with pytest.raises(McpEndpointError):
-                await client.get(f"http://rebind.example.com:{port}/mcp/")
+            client._transport._pool._network_backend._backend = Backend()
+            with pytest.raises(httpx.ConnectError, match="stop here"):
+                await client.get("http://rebind.example.com/mcp")
     asyncio.run(run())
-    assert rig.requests == []
+    assert tried == ["8.8.8.8"] and next(answers) == "127.0.0.1"
 
 
 def test_the_connection_goes_to_the_checked_address_and_tries_the_next_one():
@@ -125,3 +130,78 @@ def test_an_unknown_host_fails_as_a_connection_error():
             await client.get("http://no-such-host.invalid/mcp")
     with pytest.raises(httpx.ConnectError, match="Could not resolve"):
         asyncio.run(run())
+
+
+class Proxy:
+    """An HTTP proxy that notes the tunnels asked for; every tunnel leads to the rig."""
+
+    def __init__(self, rig, status=b"200 OK"):
+        self.targets, self.headers, self.port, self.status = [], [], int(rig.base_url.rsplit(":", 1)[1]), status
+
+    async def __aenter__(self):
+        self.server = await asyncio.start_server(self.serve, "127.0.0.1", 0)
+        self.url = f"http://user:pass@127.0.0.1:{self.server.sockets[0].getsockname()[1]}"
+        return self
+
+    async def __aexit__(self, *exc):
+        self.server.close()
+
+    async def serve(self, reader, writer):
+        head = (await reader.readuntil(b"\r\n\r\n")).decode()
+        self.targets.append(" ".join(head.split()[:2]))
+        self.headers.append(head.lower())
+        writer.write(b"HTTP/1.1 " + self.status + b"\r\n\r\n")
+        if not self.status.startswith(b"200"):
+            return writer.close()
+        onward, back = await asyncio.open_connection("127.0.0.1", self.port)
+
+        async def pipe(source, sink):
+            while data := await source.read(65536):
+                sink.write(data)
+            sink.close()
+        await asyncio.gather(pipe(reader, back), pipe(onward, writer))
+
+
+def _through_proxy(rig, monkeypatch, url, internal_hosts=(), answers=("8.8.8.8",), status=b"200 OK"):
+    async def run():
+        async with Proxy(rig, status) as proxy:
+            monkeypatch.setenv("HTTP_PROXY", proxy.url)
+            async with _client(internal_hosts) as client:
+                async def addresses(host):
+                    return list(answers)
+                if answers:
+                    monkeypatch.setattr(mcp_address_check, "_public_addresses", addresses)
+                try:
+                    return (await client.get(url)).status_code, proxy
+                except (McpEndpointError, httpx.ProxyError) as error:
+                    return error, proxy
+    return asyncio.run(run())
+
+
+def test_a_proxy_gets_the_checked_address_and_its_own_login(rig, monkeypatch):
+    status, proxy = _through_proxy(rig, monkeypatch, "http://mcp.example.com/html/mcp")
+    assert (status, proxy.targets) == (200, ["CONNECT 8.8.8.8:80"])
+    assert "proxy-authorization: basic dxnlcjpwyxnz" in proxy.headers[0]
+
+
+def test_an_internal_name_does_not_reach_the_proxy(rig, monkeypatch):
+    error, proxy = _through_proxy(rig, monkeypatch, "http://localhost/html/mcp", answers=())
+    assert "is internal" in str(error) and proxy.targets == []
+
+
+def test_an_allowed_internal_host_goes_to_the_proxy_by_name(rig, monkeypatch):
+    status, proxy = _through_proxy(rig, monkeypatch, "http://mcp.corp:8080/html/mcp", ["mcp.corp"])
+    assert (status, proxy.targets) == (200, ["CONNECT mcp.corp:8080"])
+
+
+def test_a_proxy_that_refuses_is_said_after_every_address_was_tried(rig, monkeypatch):
+    error, proxy = _through_proxy(rig, monkeypatch, "http://mcp.example.com/", answers=("8.8.8.8", "2606:4700::1"),
+                                  status=b"403 Forbidden")
+    assert "refused the connection (403)" in str(error)
+    assert proxy.targets == ["CONNECT 8.8.8.8:80", "CONNECT [2606:4700::1]:80"]
+
+
+def test_a_proxy_that_cannot_be_pinned_is_refused():
+    client = httpx.AsyncClient(mounts={"all://": httpx.AsyncHTTPTransport()})
+    with pytest.raises(McpEndpointError, match="SOCKS"):
+        connect_to_public_addresses_only(client, [])
