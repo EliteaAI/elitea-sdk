@@ -24,6 +24,7 @@ from ..tool_outcome import (
     outcome_sink,
     record_outcome,
     retriable_for,
+    RUN_FAILURE_NOTICE_KEY,
     run_failure_message,
     toolkit_identity,
 )
@@ -463,6 +464,13 @@ alita_state = elitea_state.copy()
             result = self._invoke_node(state, config, **kwargs)
         return self._with_outcome(result, sink)
 
+    @staticmethod
+    def _ended_in_failure(child_result: dict) -> bool:
+        """True when Application tagged the nested run as failed."""
+        last = (child_result.get('messages') or [None])[-1]
+        meta = last.get('response_metadata') if isinstance(last, dict) else getattr(last, 'response_metadata', None)
+        return bool((meta or {}).get(RUN_FAILURE_NOTICE_KEY))
+
     def _outcome_for(self, result: dict, sink: list) -> ToolOutcome:
         """The typed outcome of the call that produced ``result``."""
         tool_name = getattr(self.tool, 'name', None)
@@ -668,8 +676,10 @@ alita_state = elitea_state.copy()
                 # this, a child pipeline that ends on a failed tool call reports SUCCESS here.
                 # Isolated in its own try: a malformed child payload must not be misread by
                 # the outer `except Exception` as THIS node's own call having failed.
+                # Only for a child that failed: an error it handled itself is not a failure of this node.
                 child_outcome = tool_result.get(LAST_TOOL_OUTCOME_KEY)
-                if isinstance(child_outcome, dict) and child_outcome.get('status') == ToolResultStatus.ERROR.value:
+                if (self._ended_in_failure(tool_result) and isinstance(child_outcome, dict)
+                        and child_outcome.get('status') == ToolResultStatus.ERROR.value):
                     try:
                         # The child shares this run's error holder and already noted what fails the run
                         record_outcome(ToolOutcome(**child_outcome), fails_run=False)

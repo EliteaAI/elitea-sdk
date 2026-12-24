@@ -3,7 +3,8 @@ from unittest.mock import patch
 
 import pytest
 import yaml
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.memory import MemorySaver
 
@@ -99,12 +100,42 @@ def test_retry_loop_that_succeeds_does_not_fail_the_run():
     assert "error" not in holder
 
 
-def test_nested_pipeline_relays_the_error():
-    child = Application(name="child_app", description="child", application=_graph([FAILED], on_error="handler"),
-                        client=None, is_subgraph=True,
-                        metadata={"toolkit_type": "application", "toolkit_name": "tk", "tool_name": "child_app"})
-    result, holder = _invoke(_graph([OK], tools=[child], node_type="child", on_error="handler"))
+def _child(graph):
+    return Application(name="child_app", description="child", application=graph, client=None, is_subgraph=True,
+                       metadata={"toolkit_type": "application", "toolkit_name": "tk", "tool_name": "child_app"})
+
+
+def _run_parent_of(child_graph):
+    return _invoke(_graph([OK], tools=[_child(child_graph)], node_type="child", on_error="handler"))[0]
+
+
+def _failing_tool():
+    def fail(task):
+        raise RuntimeError("no connection")
+    return StructuredTool.from_function(
+        func=fail, name="child_app", description="fails",
+        metadata={"toolkit_type": "jira", "toolkit_name": "tk", "tool_name": "child_app"})
+
+
+def test_a_child_that_ends_on_a_failed_tool_fails_the_parent_node():
+    result = _run_parent_of(_graph([OK], tools=[_failing_tool()], node_type="child"))
 
     assert result["last_tool_outcome"]["status"] == "error"
+    assert "no connection" in result["last_tool_outcome"]["message"]
     assert result["landed"] == "error-branch"
-    assert "error" not in holder
+
+
+def test_a_code_error_the_child_handled_does_not_fail_the_parent_node():
+    result = _run_parent_of(_graph([FAILED], on_error="handler"))
+
+    assert result["last_tool_outcome"]["status"] == "success"
+    assert result["landed"] == "ok-branch"
+
+
+def test_a_tool_error_the_child_answered_does_not_fail_the_parent_node():
+    response = {"messages": [HumanMessage(content="go"), AIMessage(content="Used the cached data instead")],
+                "last_tool_outcome": {"status": "error", "message": "no connection"}}
+    result = _run_parent_of(RunnableLambda(lambda *_a, **_k: response))
+
+    assert result["last_tool_outcome"]["status"] == "success"
+    assert result["landed"] == "ok-branch"
