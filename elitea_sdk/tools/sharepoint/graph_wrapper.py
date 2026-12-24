@@ -244,7 +244,7 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
             path = path.replace("{site_id}", self._resolve_site_id())
         if "{drive_id}" in path:
             path = path.replace("{drive_id}", self._resolve_drive_id())
-        check_site_scope(path, params, body, self._resolve_site_id(), {d.get('id') for d in self._list_drives()})
+        check_site_scope(path, params, body, self._resolve_site_id(), self._site_drive_ids())
         url = f"{_GRAPH_BASE}{path}"
 
         def send():
@@ -260,6 +260,9 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
             logging.error("Graph API HTTP %s for %s: %s", resp.status_code, resp.url, resp.text[:self._GRAPH_ERROR_CHARS])
             raise ToolException(f"Graph {method} {path} failed with HTTP {resp.status_code}: "
                                 f"{resp.text[:self._GRAPH_ERROR_CHARS]}")
+        if method != "GET":
+            # The call may have created, renamed or deleted a library: upload_file would pick the wrong one
+            self.__drives_cache = None
         if not resp.content:
             return {"status": resp.status_code}
         if len(resp.text) > self._GRAPH_MAX_CHARS:
@@ -380,6 +383,17 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
             len(self.__drives_cache),
             [d.get('name', '?') for d in self.__drives_cache])
         return self.__drives_cache
+
+    def _site_drive_ids(self) -> set:
+        """Ids of every document library on the site now, system ones included; not cached, as a run can add one."""
+        ids = {self._resolve_drive_id()}
+        url: Optional[str] = f"{_GRAPH_BASE}/sites/{self._resolve_site_id()}/drives"
+        params: Optional[dict] = {"$select": "id,system"}
+        while url:
+            data = self._get(url, params=params, retry_throttled=True)
+            ids.update(drive["id"] for drive in data.get("value", []))
+            url, params = data.get("@odata.nextLink"), None
+        return ids
 
     def _resolve_drive_and_folder(self, folder_path: str, probe: bool = True) -> List[Tuple[str, str]]:
         """Resolve a server-relative *folder_path* to a list of ``(drive_id, drive_relative_folder)`` pairs.

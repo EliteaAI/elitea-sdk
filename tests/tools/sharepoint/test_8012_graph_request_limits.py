@@ -16,7 +16,7 @@ def _call(method, path, **kwargs):
     wrapper = SharepointGraphWrapper("https://t.sharepoint.com/sites/S", "tok", [])
     wrapper._resolve_site_id = lambda: SITE
     wrapper._resolve_drive_id = lambda: "b!Main"
-    wrapper._list_drives = lambda: [{"id": "b!Main"}, {"id": "b!Second"}]
+    wrapper._site_drive_ids = lambda: {"b!Main", "b!Second"}
     answer = MagicMock(status_code=200, ok=True, content=b"{}", text="{}")
     with patch("requests.request", return_value=answer) as sent:
         try:
@@ -91,6 +91,72 @@ def test_a_body_that_names_another_place_is_refused(body):
 
 def test_list_fields_may_have_any_name():
     assert _call("PATCH", "/sites/{site_id}/lists/L/items/1/fields", body={"driveId": "x", "siteId": "y"})
+
+
+class _Graph:
+    """Graph over HTTP for one site: a POST to /lists adds a library, and /drives has one library per page."""
+
+    def __init__(self):
+        self.libraries = {"b!Main": "Shared Documents", "b!System": "Style Library"}
+        self.sent = []
+
+    def send(self, method, url, params=None, **_):
+        path = url.removeprefix("https://graph.microsoft.com/v1.0")
+        self.sent.append((method, path))
+        if method == "POST":
+            self.libraries["b!New"] = "Reports"
+            return self._answer({"id": "L"})
+        if path.startswith(f"/sites/{SITE}/drives"):
+            ids = [i for i in self.libraries if i != "b!System" or "system" in str(params) or "skip" in path]
+            page = int(path.partition("skip=")[2] or 0)
+            answer = {"value": [{"id": ids[page], "webUrl": f"https://t.sharepoint.com/sites/S/{self.libraries[ids[page]]}"}]}
+            if page + 1 < len(ids):
+                answer["@odata.nextLink"] = f"{url.partition('?')[0]}?skip={page + 1}"
+            return self._answer(answer)
+        return self._answer({"id": "b!Main"} if path.endswith("/drive") else {"value": []})
+
+    @staticmethod
+    def _answer(data):
+        return MagicMock(status_code=200, ok=True, content=b"{}", text="{}", json=lambda: data)
+
+
+@pytest.fixture
+def site():
+    graph = _Graph()
+    wrapper = SharepointGraphWrapper("https://t.sharepoint.com/sites/S", "tok", [])
+    wrapper._resolve_site_id = lambda: SITE
+    wrapper._upload_small_file = MagicMock(return_value={})
+    with patch("requests.request", side_effect=graph.send), \
+            patch("requests.get", side_effect=lambda url, **kw: graph.send("GET", url, **kw)):
+        yield wrapper, graph
+
+
+def test_a_library_created_in_the_run_can_be_used(site):
+    wrapper, graph = site
+    wrapper.graph_request("POST", "/sites/{site_id}/lists", body={"displayName": "Reports"})
+    wrapper.graph_request("GET", "/drives/b!New/root/children")
+    assert graph.sent[-1] == ("GET", "/drives/b!New/root/children")
+
+
+@pytest.mark.parametrize("listed_before", [False, True])
+def test_an_upload_goes_to_the_library_created_in_the_run(site, listed_before):
+    wrapper, graph = site
+    if listed_before:
+        wrapper._resolve_drive_and_folder("/sites/S/Shared Documents")
+    # _list_drives reads one page, so the new library has to be on the first
+    del graph.libraries["b!System"]
+    wrapper.graph_request("POST", "/sites/{site_id}/lists", body={"displayName": "Reports"})
+    graph.libraries = dict(reversed(graph.libraries.items()))
+    wrapper.upload_file("/sites/S/Reports", filedata="x", filename="a.txt")
+    assert wrapper._upload_small_file.call_args.args[:2] == ("b!New", "a.txt")
+
+
+def test_a_system_library_on_a_later_page_is_allowed_and_another_site_is_not(site):
+    wrapper, graph = site
+    wrapper.graph_request("GET", "/drives/b!System/root/children")
+    with pytest.raises(ToolException, match="only on this toolkit"):
+        wrapper.graph_request("GET", "/drives/b!Other/root/children")
+    assert ("GET", "/drives/b!Other/root/children") not in graph.sent
 
 
 def _tool_names(selected_tools):
