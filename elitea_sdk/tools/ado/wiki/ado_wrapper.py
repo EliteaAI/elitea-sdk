@@ -1052,24 +1052,25 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
 
             page_iter = _without_attachment_pages()
 
+            matched = False
+
             def _submit_next():
-                try:
-                    page_idx, page = next(page_iter)
-                except StopIteration:
-                    return False
-                # Filter-first: don't spend an HTTP GET on pages that path_contains excludes.
-                if needle and needle not in page.path.lower().replace("-", " "):
-                    self.get_indexing_stats().total_fetched += 1
-                    logger.debug(
-                        f"[ADO wiki index] Page #{page_idx} skipped by path_contains filter: "
-                        f"'{page.path}' (id={page.id})"
-                    )
-                    self._track_skipped_document(page.path, reason="filtered")
-                    # Re-submit so we still fill the pool with a real fetch.
-                    return _submit_next()
-                fut = executor.submit(fetch_page_content, page)
-                futures_queue.append((page_idx, page.path, page.id, fut))
-                return True
+                nonlocal matched
+                for page_idx, page in page_iter:
+                    # Filter-first: don't spend an HTTP GET on pages that path_contains excludes.
+                    if needle and needle not in page.path.lower().replace("-", " "):
+                        self.get_indexing_stats().total_fetched += 1
+                        logger.debug(
+                            f"[ADO wiki index] Page #{page_idx} skipped by path_contains filter: "
+                            f"'{page.path}' (id={page.id})"
+                        )
+                        self._track_skipped_document(page.path, reason="filtered")
+                        continue
+                    matched = True
+                    fut = executor.submit(fetch_page_content, page)
+                    futures_queue.append((page_idx, page.path, page.id, fut))
+                    return True
+                return False
 
             def _prime_pool():
                 for _ in range(self._index_workers):
@@ -1142,6 +1143,9 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
                     yield Document(page_content='', metadata=metadata)
                 else:
                     yield Document(page_content=content or "", metadata=metadata)
+            if needle and not matched:
+                self.get_indexing_stats().add_source_warning(
+                    f"No page path contains '{path_contains}'. Check the path_contains filter")
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 

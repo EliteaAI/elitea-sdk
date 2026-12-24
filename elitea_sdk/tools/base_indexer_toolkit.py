@@ -1689,6 +1689,7 @@ class BaseIndexerToolkit(VectorStoreWrapperBase):
         except Exception as e:
             # Do maximum effort at least send custom event for supposed changed status
             self._stop_run_heartbeat()
+            logger.exception(f"Indexing failed for index '{index_name}'")
             msg = str(e)
             # A spent quota refuses the same first files every time, so a corpus larger than
             # one quota window only finishes if the rows are kept. Parking is worth it only
@@ -2158,6 +2159,9 @@ class BaseIndexerToolkit(VectorStoreWrapperBase):
             # non-staging clean run has already wiped it before loading.
             message += " Previously indexed data remains available for search."
             self._discard_index_run(index_name)
+        stats = self.get_indexing_stats()
+        if stats and stats.source_warnings:
+            message += " " + ". ".join(stats.source_warnings) + "."
         report = build_error_report(
             message,
             item_labels=self.index_item_labels,
