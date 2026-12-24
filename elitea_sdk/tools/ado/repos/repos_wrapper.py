@@ -4,6 +4,7 @@ from bisect import bisect_right
 from codecs import getincrementaldecoder
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from copy import copy
 from datetime import datetime
 from enum import Enum
 from fnmatch import fnmatch
@@ -647,7 +648,7 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
     # Repositories of the configured project the toolkit may use; empty means any of them
     repositories: List[str] = []
 
-    # Repository currently bound to the call in flight, plus its resolved branches
+    # The repository bound up front, plus its resolved branches; run() binds the one of each call on a copy
     repository_id: Optional[str] = None
     searchable_repository_name: Optional[str] = None
     base_branch: Optional[str] = None
@@ -848,26 +849,16 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
             repository_id = kwargs.get("repository_id")
         else:
             repository_id = kwargs.pop("repository_id", None)
-        with self._project_scope(project):
-            if mode in self._repo_agnostic_tools:
+        if mode in self._repo_agnostic_tools:
+            with self._project_scope(project):
                 return super().run(mode, *args, **kwargs)
 
-            previous = (
-                self.repository_id,
-                self.searchable_repository_name,
-                self.base_branch,
-                self.active_branch,
-            )
-            self._bind_repository(repository_id)
-            try:
-                return super().run(mode, *args, **kwargs)
-            finally:
-                (
-                    self.repository_id,
-                    self.searchable_repository_name,
-                    self.base_branch,
-                    self.active_branch,
-                ) = previous
+        # Parallel calls share this wrapper, so each binds its repository and branch on its own shallow copy (#8098).
+        # The per-repository state and the caches stay shared: set_active_branch must hold for later calls.
+        call = copy(self)
+        with call._project_scope(project):
+            call._bind_repository(repository_id)
+            return super(ReposApiWrapper, call).run(mode, *args, **kwargs)
 
     def _index_target_metadata(self, target: Dict[str, str]) -> Dict[str, str]:
         repository = self.searchable_repository_name or self.repository_id
