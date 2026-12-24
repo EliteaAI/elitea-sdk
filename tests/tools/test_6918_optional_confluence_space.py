@@ -20,7 +20,6 @@ def make_wrapper(space=None, **fields):
         number_of_retries=1, min_retry_seconds=0, max_retry_seconds=0,
         content_format=ContentFormat.VIEW, labels=[], **fields,
     )
-    instance._errors = None
     return instance
 
 
@@ -209,9 +208,11 @@ class TestTitleLookups:
 
 class TestSearch:
     def _cql(self, wrapper, method, **kwargs):
-        wrapper.client.cql.return_value = {'results': []}
+        wrapper.client.cql.return_value = wrapper.client.get.return_value = {'results': []}
         getattr(wrapper, method)(**kwargs)
-        return wrapper.client.cql.call_args.args[0]
+        if method == 'site_search':
+            return wrapper.client.cql.call_args.args[0]
+        return wrapper.client.get.call_args.kwargs['params']['cql']
 
     @pytest.mark.parametrize('method', ['search_pages', 'search_by_title', 'site_search'])
     def test_unrestricted_without_space_searches_everywhere(self, method):
@@ -236,8 +237,7 @@ class TestSearch:
 
     def test_out_of_space_results_are_dropped(self):
         wrapper = make_wrapper('T')
-        wrapper.client.cql.side_effect = [{'results': [{'content': {'id': '1'}}]}, {'results': []}]
-        wrapper.client.get_page_by_id.return_value = page_in('OTHER')
+        wrapper.client.get.return_value = {'results': [page_in('OTHER')]}
         result = wrapper.search_pages(query='q')
         assert isinstance(result, str) and 'Unable to find' in result
 
@@ -245,17 +245,17 @@ class TestSearch:
 class TestLabels:
     def test_label_with_space_uses_scoped_cql(self):
         wrapper = make_wrapper('T')
-        wrapper.client.cql.return_value = {'results': []}
+        wrapper.client.get.return_value = {'results': []}
         wrapper.get_pages_with_label('lbl')
-        cql = wrapper.client.cql.call_args.args[0]
+        cql = wrapper.client.get.call_args.kwargs['params']['cql']
         assert 'label="lbl"' in cql and 'space="T"' in cql
-        wrapper.client.get_all_pages_by_label.assert_not_called()
 
     def test_label_without_space_uses_all_spaces(self):
         wrapper = make_wrapper(None)
-        wrapper.client.get_all_pages_by_label.return_value = []
+        wrapper.client.get.return_value = {'results': []}
         wrapper.get_pages_with_label('lbl')
-        wrapper.client.get_all_pages_by_label.assert_called_once()
+        cql = wrapper.client.get.call_args.kwargs['params']['cql']
+        assert 'label="lbl"' in cql and 'space' not in cql
 
 
 class TestGenericRest:
