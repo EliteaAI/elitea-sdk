@@ -13,6 +13,7 @@ from elitea_sdk.tools.ado.work_item import AzureDevOpsWorkItemsToolkit
 from elitea_sdk.tools.ado.repos import AzureDevOpsReposToolkit
 from elitea_sdk.tools.ado.wiki import AzureDevOpsWikiToolkit
 from elitea_sdk.tools.ado.test_plan import AzureDevOpsPlansToolkit
+from elitea_sdk.tools.ado.tfvc import AzureDevOpsTfvcToolkit
 
 
 class TestAdoConfigurationSchema:
@@ -45,6 +46,7 @@ class TestToolkitSchemaHasProject:
         (AzureDevOpsReposToolkit, True),
         (AzureDevOpsWikiToolkit, True),
         (AzureDevOpsPlansToolkit, True),
+        (AzureDevOpsTfvcToolkit, True),
     ])
     def test_toolkit_schema_has_project_field(self, toolkit_class, expected_project):
         """Each ADO toolkit should have project field in its config schema."""
