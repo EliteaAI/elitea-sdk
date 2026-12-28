@@ -125,7 +125,7 @@ tools = [
     "dulwich==1.2.22",
     "paramiko>=3.5.1,<4",
     "pygithub==2.11.0",
-    "python-gitlab==4.5.0",
+    "python-gitlab==8.6.0",
     "gitpython==3.2.1",
     "atlassian-python-api~=4.0.7",
     "jira==3.10.5",
