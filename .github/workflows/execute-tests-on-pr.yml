@@ -21,6 +21,35 @@ env:
   AGENT_MATRIX_FILE: '.elitea/tests/test_pipelines/test_matrix.json'
 
 jobs:
+  # The test-fixer agent pushes its fixes with GIT_TOOL_ACCESS_TOKEN, which
+  # would start this workflow again and loop. Skip only those commits (their
+  # message is always "fix(tests): [<suite>] Fix ..."), so every other push,
+  # whoever makes it, is verified.
+  gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: Skip commits pushed by the test-fixer agent
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          subject=$(gh api "repos/${{ github.repository }}/commits/${HEAD_SHA}" --jq '.commit.message' | head -n 1)
+          if [[ "$subject" == "fix(tests): ["*"] Fix "* ]]; then
+            echo "::notice::Head commit was pushed by the test-fixer agent, skipping: $subject"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
   configure-matrix:
     runs-on: ubuntu-latest
     permissions:
@@ -29,7 +58,8 @@ jobs:
       pull-requests: read
     # Dependabot runs get no repository secrets, so the analyzer agent cannot
     # reach Elitea; those PRs are still covered by the unit-tests job.
-    if: github.actor != 'breilian' && github.actor != 'dependabot[bot]'
+    needs: [gate]
+    if: needs.gate.outputs.skip != 'true' && github.actor != 'dependabot[bot]'
     outputs:
       test_matrix: ${{ steps.set-matrix.outputs.test_matrix }}
       has-tests: ${{ steps.set-matrix.outputs.has-tests }}
@@ -192,8 +222,9 @@ jobs:
     secrets: inherit
 
   unit-tests:
+    needs: [gate]
     runs-on: ubuntu-latest
-    if: github.actor != 'breilian'
+    if: needs.gate.outputs.skip != 'true'
     permissions:
       contents: read
       packages: read
