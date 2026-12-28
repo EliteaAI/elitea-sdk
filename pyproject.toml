@@ -86,7 +86,7 @@ runtime = [
     "websocket-client==1.9.2",
     "sse-starlette==3.0.3",
     "unstructured-client==0.42.12",
-    "anthropic==0.120.2",
+    "anthropic==2.25.0",
     "chromadb>=1.0.20,<2.0.0",
     "pgvector==0.3.6",
     "unstructured[local-inference]==0.27.40",
