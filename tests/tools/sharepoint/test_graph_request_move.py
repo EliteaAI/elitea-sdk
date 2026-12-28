@@ -10,6 +10,7 @@ def _w():
     w = SharepointGraphWrapper("https://t.sharepoint.com/sites/S", "tok", [])
     w._resolve_site_id = lambda: "SITE"
     w._resolve_drive_id = lambda: "DRIVE"
+    w._site_drive_ids = lambda: {"DRIVE", "b!Second"}
     return w
 
 

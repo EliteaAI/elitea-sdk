@@ -43,6 +43,7 @@ import logging
 import os
 import threading
 from typing import List, Optional, Dict, Any
+from urllib.parse import urlparse
 
 import yaml
 from langchain_core.tools import BaseToolkit, BaseTool, ToolException
@@ -50,13 +51,18 @@ from pydantic import BaseModel, Field
 
 from ..utils.mcp_oauth import substitute_mcp_placeholders
 from ..utils.mcp_oauth import (
+    McpAuthorizationRequired,
     canonical_resource,
     drop_unusable_authorization,
+    find_authorization_header,
+    is_unresolved_mcp_placeholder,
     mcp_alternate_resource,
     merge_oauth_authorization,
     normalize_mcp_url,
+    saved_login_token,
 )
 from ..utils.failure_signals import mcp_is_error, log_shadow_failure
+from ...configurations.mcp_login import saved_login_field
 
 logger = logging.getLogger(__name__)
 
@@ -670,14 +676,18 @@ class McpConfigToolkit(BaseToolkit):
         # URL keys are endpoint-specific and are also where runtime places a
         # validated family-token retry. Prefer them over historical name aliases
         # so an expired or rejected alias cannot shadow a usable target token.
-        lookup_candidates = [
-            canonical_url,
-            url,
-            atlassian_alt_url,
+        # A name never matches a token kept by URL: that one belongs to the server in its key.
+        name_candidates = [
             server_name,
             toolkit_name,
             f"mcp_{server_name}" if server_name else None,
             f"mcp_{toolkit_name}" if toolkit_name else None,
+        ]
+        lookup_candidates = [
+            canonical_url,
+            url,
+            atlassian_alt_url,
+            *(name for name in name_candidates if name and "://" not in name),
         ]
         lookup_candidates = [candidate for candidate in lookup_candidates if isinstance(candidate, str) and candidate]
 
@@ -711,7 +721,8 @@ class McpConfigToolkit(BaseToolkit):
             for key in token_keys:
                 candidate_token = mcp_tokens[key]
                 if (
-                    (key.endswith(server_name) or key.endswith(toolkit_name or ''))
+                    "://" not in key
+                    and (key.endswith(server_name) or key.endswith(toolkit_name or ''))
                     and has_access_token(candidate_token)
                 ):
                     token_data = candidate_token
@@ -742,6 +753,7 @@ class McpConfigToolkit(BaseToolkit):
             # Extract session_id for session-based auth (e.g. Atlassian MCP)
             session_id = token_data.get('session_id') if isinstance(token_data, dict) else None
 
+        configured_headers = headers
         headers, oauth_token_injected = merge_oauth_authorization(headers, access_token, token_type)
 
         # Internal Elitea MCP servers authenticate with the caller's personal token. When the
@@ -764,26 +776,34 @@ class McpConfigToolkit(BaseToolkit):
         logger.debug(f"[MCP Config] Connecting to HTTP server {server_name} at {connection_url} (ssl_verify={ssl_verify})")
 
 
-        # Use existing McpToolkit for HTTP servers
-        mcp_toolkit = McpToolkit.get_toolkit(
-            url=connection_url,
-            headers=headers,
-            timeout=timeout,
-            ssl_verify=ssl_verify,
-            selected_tools=selected_tools or [],
-            toolkit_name=toolkit_name,
-            toolkit_type=toolkit_type or f"mcp_{server_name}",
-            client=client,
-            session_id=session_id,
-            # Prebuilt toolkits have no Cache TTL control in their forms, so caching on this
-            # path is opt-in only. Auto-injected internal Elitea toolkits are `type: 'mcp'` and
-            # never reach here: they cache for their baked TTL (followups.md, internal-MCP work).
-            enable_caching=user_config.get('enable_caching', server_config.get('enable_caching', False)),
-            cache_ttl=user_config.get('cache_ttl', server_config.get('cache_ttl', 300)),
-            _oauth_token_injected=oauth_token_injected,
-        )
+        def load_tools(headers, session_id, oauth_token_injected):
+            return McpToolkit.get_toolkit(
+                url=connection_url,
+                headers=headers,
+                timeout=timeout,
+                ssl_verify=ssl_verify,
+                selected_tools=selected_tools or [],
+                toolkit_name=toolkit_name,
+                toolkit_type=toolkit_type or f"mcp_{server_name}",
+                client=client,
+                session_id=session_id,
+                # Prebuilt toolkits have no Cache TTL control in their forms, so caching on this
+                # path is opt-in only. Auto-injected internal Elitea toolkits are `type: 'mcp'` and
+                # never reach here: they cache for their baked TTL (followups.md, internal-MCP work).
+                enable_caching=user_config.get('enable_caching', server_config.get('enable_caching', False)),
+                cache_ttl=user_config.get('cache_ttl', server_config.get('cache_ttl', 300)),
+                _oauth_token_injected=oauth_token_injected,
+            ).get_tools()
 
-        tools = mcp_toolkit.get_tools()
+        try:
+            tools = load_tools(headers, session_id, oauth_token_injected)
+        except McpAuthorizationRequired:
+            saved_token = saved_login_token(token_data, url) if oauth_token_injected else None
+            if not saved_token:
+                raise
+            logger.info("[MCP Config] Browser token rejected; trying the saved login for %s", server_name)
+            headers, _ = merge_oauth_authorization(configured_headers, saved_token)
+            tools = load_tools(headers, None, True)
 
         # Apply excluded_tools filter
         if excluded_tools:
@@ -1035,6 +1055,21 @@ def _create_check_connection_for_http(server_name: str, server_config: Dict[str,
     return check_connection
 
 
+def supports_saved_login(config: Dict[str, Any]) -> bool:
+    """An http server with a fixed URL and no Authorization header in the admin config can sign in with a saved login."""
+    url = str(config.get('url') or '')
+    parsed = urlparse(url)
+    return (
+        config.get('type', 'stdio') == 'http'
+        and config.get('refresh_supported', True) is not False
+        and bool(parsed.netloc)
+        and not is_unresolved_mcp_placeholder(url)
+        # The form shows this URL, and a key can sit in its query or user part
+        and not parsed.query and '@' not in parsed.netloc
+        and find_authorization_header(config.get('headers')) is None
+    )
+
+
 def get_mcp_config_toolkit_schemas() -> List[BaseModel]:
     """
     Get toolkit configuration schemas for all configured MCP servers.
@@ -1124,6 +1159,14 @@ def get_mcp_config_toolkit_schemas() -> List[BaseModel]:
             field_type, field_info = _create_pydantic_field(param_name, param_config)
             field_definitions[param_name] = (field_type, field_info)
 
+        saved_login_metadata = {}
+        if supports_saved_login(config):
+            field_definitions['mcp_login_configuration'] = saved_login_field()
+            # The form compares the login with the server and fills the URL into a new one
+            saved_login_metadata['mcp_server_url'] = config['url']
+        elif config.get('refresh_supported', True) is False:
+            saved_login_metadata['refresh_supported'] = False
+
         # Determine categories based on server type
         # Use 'mcp' as the UI category for visibility in toolkits page
         # Keep MCP-specific info in extra_categories for search/filtering
@@ -1152,6 +1195,7 @@ def get_mcp_config_toolkit_schemas() -> List[BaseModel]:
                         # Custom metadata for MCP config
                         'mcp_server_type': server_type,
                         'mcp_server_name': server_name,
+                        **saved_login_metadata,
                         'stateful': config.get('stateful', False),
                         # Tool discovery results - enables UI to show available tools
                         'tools': discovered_tools,

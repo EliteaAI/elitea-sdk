@@ -36,6 +36,11 @@ SHAREPOINT_INDEX_READ_TOOLS = frozenset(
     ('list_indexes', 'search_index', 'stepback_search_index', 'stepback_summary_index'))
 
 
+# Left out of a new toolkit and of one that selects no tools, which otherwise gets every tool (#8012): graph_request
+# can delete and share files, so somebody has to switch it on.
+SHAREPOINT_OPT_IN_TOOLS = ('graph_request',)
+
+
 def _selects_only_index_read_tools(selected_tools) -> bool:
     """True for a non-empty list made only of index read tool names (an empty list means every tool)."""
     return (isinstance(selected_tools, list) and bool(selected_tools)
@@ -141,7 +146,8 @@ class SharepointToolkit(BaseToolkit):
         return create_model(
             name,
             sharepoint_configuration=(SharepointConfiguration, Field(description=get_credentials_tooltip("SharePoint"), json_schema_extra={'configuration_types': ['sharepoint']})),
-            selected_tools=(List[Literal[tuple(selected_tools)]], Field(default=[], json_schema_extra={'args_schemas': selected_tools, 'tool_groups': tool_groups})),
+            selected_tools=(List[Literal[tuple(selected_tools)]], Field(default=[], json_schema_extra={
+                'args_schemas': selected_tools, 'tool_groups': tool_groups, 'opt_in_tools': list(SHAREPOINT_OPT_IN_TOOLS)})),
             site_url=(str, Field(description="SharePoint Site URL, e.g. https://tenant.sharepoint.com/sites/site-name")),
             site_path=(Optional[str], Field(
                 default=None,
@@ -272,6 +278,8 @@ class SharepointToolkit(BaseToolkit):
             if selected_tools:
                 if tool["name"] not in selected_tools:
                     continue
+            elif tool["name"] in SHAREPOINT_OPT_IN_TOOLS:
+                continue
             description = _tool_description(f"Sharepoint {sharepoint_api_wrapper.site_url}\n{saved_login_notice}",
                                             tool['description'] or "",
                                             f"\nToolkit: {toolkit_name}" if toolkit_name else "")

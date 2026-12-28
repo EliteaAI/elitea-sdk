@@ -43,6 +43,7 @@ from ..utils.mcp_oauth import (
     has_configured_authorization,
     merge_oauth_authorization,
     normalize_mcp_url,
+    saved_login_token,
 )
 from ...tools.utils import clean_string
 from ..utils.utils import safe_config_summary, mask_secret
@@ -1029,7 +1030,7 @@ def get_tools(tools_list: list, elitea_client=None, llm=None, memory_store: Base
                         **settings).get_tools()
                 except McpAuthorizationRequired as auth_err:
                     _annotate_mcp_auth_error(auth_err, tool)
-                    fallback_token = token_data.get('fallback_access_token') if isinstance(token_data, dict) else None
+                    fallback_token = saved_login_token(token_data, url)
                     if fallback_token and not has_configured_authorization(headers):
                         # The browser token was rejected; the team's saved login (added by Main) gets one try
                         fallback_settings = dict(settings)

@@ -985,7 +985,8 @@ class Application(BaseTool):
             excluded_keys = {'messages', 'output', 'input', 'chat_history', 'state_types',
                            'thread_id', 'execution_finished',
                            'hitl_decisions', 'hitl_interrupt',
-                           'tool_outcomes', 'last_tool_outcome',
+                           # last_tool_outcome stays: the parent node reads it to learn why the child failed
+                           'tool_outcomes',
                            ELITEA_RS, PRINTER_NODE_RS}
             for key, value in response.items():
                 if key not in excluded_keys:

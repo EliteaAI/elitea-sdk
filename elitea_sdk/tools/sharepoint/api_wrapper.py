@@ -455,7 +455,8 @@ GraphRequest = create_model(
     "GraphRequest",
     method=(str, Field(description="HTTP method: GET, POST, PATCH, PUT or DELETE.")),
     path=(str, Field(description=(
-        "Microsoft Graph v1.0 path starting with '/', e.g. '/drives/{drive_id}/items/{item_id}'. "
+        "Microsoft Graph v1.0 path on this toolkit's site, e.g. '/drives/{drive_id}/items/{item_id}' or "
+        "'/sites/{site_id}/lists'. "
         "'{site_id}' and '{drive_id}' are filled in for the toolkit site. "
         "Example move: PATCH '/drives/{drive_id}/items/<item-id>' with body "
         "{\"parentReference\": {\"id\": \"<target-folder-id>\"}}."))),
@@ -1135,7 +1136,9 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
     @tool_group('execute')
     def graph_request(self, method: str, path: str, params: Optional[dict] = None,
                       body: Optional[dict] = None):
-        """Call any Microsoft Graph v1.0 endpoint (move/rename/copy/delete files, permissions, etc.).
+        """Call a Microsoft Graph v1.0 endpoint of this SharePoint site (move/rename/copy/delete files, lists, etc.).
+
+        Other sites, OneDrive, mail and user data are refused: paths start with '/sites/{site_id}' or '/drives/{drive_id}'.
 
         Requires a credential with a Microsoft sign-in (OAuth); it does not work with app credentials.
         Limited to what the credential's OAuth scopes allow, and can delete data. Prefer dedicated tools

@@ -59,7 +59,7 @@ nodes:
           This tool extracts text content from attachments on a Jira issue.
           IMPORTANT: Only text-parsable attachments (e.g. .txt, .md, .csv) will have non-empty content.
           Binary files such as images (.png, .jpg, .gif) are NOT parsable without an LLM and will have
-          empty content arrays (e.g. content: ['']). This is correct and expected behavior.
+          empty content (e.g. nothing after "content:"). This is correct and expected behavior.
 
           Perform the following checks:
           1. Confirm the tool executed successfully — result is not an error message.

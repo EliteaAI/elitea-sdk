@@ -7,6 +7,7 @@ from pydantic.fields import PrivateAttr
 
 from .Zephyr import Zephyr
 from ..elitea_base import BaseToolApiWrapper
+from ..utils.serialization import serialize_tool_result
 from ..utils.tool_groups import tool_group, with_tool_groups
 
 logger = logging.getLogger(__name__)
@@ -106,7 +107,7 @@ class ZephyrV1ApiWrapper(BaseToolApiWrapper):
             logger.info(f"Addition step: {step}")
             self.add_new_test_case_step(issue_id=issue_id, project_id=project_id, step=step["step"],
                                         data=step["data"], result=step["result"])
-        return f"Done. Test issue was update with steps: {steps}"
+        return f"Done. Test issue was update with steps: {serialize_tool_result(steps)}"
 
     @with_tool_groups
     def get_available_tools(self):

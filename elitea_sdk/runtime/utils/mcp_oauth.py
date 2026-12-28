@@ -622,6 +622,17 @@ def canonical_resource(server_url: str) -> str:
     return resource
 
 
+def saved_login_token(token_data: Any, server_url: Optional[str]) -> Optional[str]:
+    """The saved login's token Main added next to a rejected browser token, only for the server it was made for."""
+    if not isinstance(token_data, dict) or not server_url:
+        return None
+    # Named when the browser token is kept under a toolkit type: a name alone does not prove the server
+    login_url = token_data.get("fallback_server_url")
+    if login_url and canonical_resource(login_url) != canonical_resource(server_url):
+        return None
+    return token_data.get("fallback_access_token")
+
+
 def substitute_mcp_placeholders(value: Any, user_config: Dict[str, Any]) -> Any:
     """
     Substitute {param} placeholders in MCP config values with values from user_config.

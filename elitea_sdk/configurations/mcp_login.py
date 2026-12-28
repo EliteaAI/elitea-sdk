@@ -18,8 +18,10 @@ class McpLoginConfiguration(BaseModel):
         }
     )
     url: str = Field(description="MCP server URL this login is for, e.g. https://api.githubcopilot.com/mcp/")
-    client_id: Optional[str] = Field(default=None, description="OAuth client ID (empty: registered automatically)")
-    client_secret: Optional[SecretStr] = Field(default=None, description="OAuth client secret, if the client has one")
+    client_id: Optional[str] = Field(default=None, description=(
+        "Usually left empty. Fill in only if Login asks for a Client ID, or to use your own OAuth app."))
+    client_secret: Optional[SecretStr] = Field(default=None, description=(
+        "Only for your own Client ID, if your app has a secret. Enter it here, not in the sign-in window."))
     scopes: Optional[str] = Field(default=None, description="Space-separated scopes to request (optional)")
     # Everything below is set by the Login button, never typed by the user
     token_endpoint: Optional[str] = Field(default=None, json_schema_extra={"hidden": True})
@@ -38,3 +40,18 @@ class McpLoginConfiguration(BaseModel):
         if not url.startswith(("https://", "http://")):
             return "MCP server URL must start with http:// or https://"
         return None
+
+
+def saved_login_field() -> tuple:
+    """The saved-login field of every MCP toolkit that can sign in with OAuth."""
+    return (
+        Optional[McpLoginConfiguration],
+        Field(
+            default=None,
+            description="Saved login (used by chats, schedules and webhooks)",
+            json_schema_extra={
+                'configuration_types': ['mcp_login'],
+                'tooltip': 'A project admin signs in once; runs with no browser session use this login',
+            },
+        ),
+    )
