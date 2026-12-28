@@ -2117,7 +2117,7 @@ class ReposApiWrapper(AdoProjectScope, CodeIndexerToolkit):
                 {
                     "sha": commit.commit_id,
                     "author": commit.author.name,
-                    "createdAt": str(commits[0].author.date),
+                    "createdAt": str(commit.author.date),
                     "message": commit.comment,
                     "url": commit.remote_url,
                 }
