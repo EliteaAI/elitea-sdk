@@ -238,11 +238,9 @@ class TestCreatePageV2:
     def test_create_page_routes_v2_for_api_version_2(self):
         """create_page must dispatch to the v2 path when api_version='2'."""
         w = _make_wrapper('2')
-        # Page-existence pre-check + space-homepage lookup
-        w.client.get_page_by_title.return_value = None
-        w.client.get_space.return_value = {'homepage': {'id': '1'}}
-        # v2 space-id lookup + page POST
-        w.client.get.return_value = {'results': [{'id': '987654'}]}
+        # space lookup, then the title check, then the page POST
+        w.client.get.side_effect = lambda path, params=None: {
+            'results': [{'id': '987654', 'homepageId': '1'}] if path == 'api/v2/spaces' else []}
         w.client.post.return_value = {
             'id': '111', 'title': 't', 'status': 'current',
             'spaceId': '987654',
