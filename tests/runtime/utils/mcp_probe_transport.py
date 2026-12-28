@@ -22,7 +22,7 @@ class RecordingTransport(httpx.AsyncBaseTransport):
 def patch_probe_transport(monkeypatch, handler):
     transport = RecordingTransport(handler)
 
-    def build_factory(ssl_verify, limit, trip):
+    def build_factory(ssl_verify, limit, trip, internal_hosts=None):
         transport.size_trips.append(trip)
         transport.ssl_verify_flags.append(ssl_verify)
 

@@ -2,7 +2,7 @@ import asyncio
 import logging
 import uuid
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Dict, Optional
+from typing import Awaitable, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
@@ -210,6 +210,7 @@ class TransportNegotiator:
         configured_auth: bool,
         requested_transport: str,
         on_unauthorized: UnauthorizedHandler,
+        internal_hosts: Optional[List[str]] = None,
     ):
         self.url = url
         self.headers = headers
@@ -217,6 +218,7 @@ class TransportNegotiator:
         self.configured_auth = configured_auth
         self.requested_transport = requested_transport
         self.on_unauthorized = on_unauthorized
+        self.internal_hosts = internal_hosts
 
     async def negotiate(self) -> Optional[TransportDecision]:
         async with self._probe_client() as client:
@@ -226,7 +228,7 @@ class TransportNegotiator:
             return await self._decide(client, url, responses)
 
     def _probe_client(self) -> httpx.AsyncClient:
-        factory = build_httpx_client_factory(self.ssl_verify, None, SizeTrip())
+        factory = build_httpx_client_factory(self.ssl_verify, None, SizeTrip(), self.internal_hosts)
         return factory(timeout=httpx.Timeout(PROBE_TIMEOUT_SECONDS))
 
     async def _post_initialize(self, client: httpx.AsyncClient):
@@ -243,7 +245,8 @@ class TransportNegotiator:
                 logger.warning(f"[MCP negotiation] POST {log_url(url)} redirected to the login page {log_url(location)}")
                 raise McpEndpointError(login_redirect_message(display_path(location),
                                                               describe_exchange("POST", url, responses)))
-            logger.info(f"[MCP negotiation] Following same-origin redirect {response.status_code} {url} -> {location}")
+            logger.info(f"[MCP negotiation] Following same-origin redirect {response.status_code} "
+                        f"{log_url(url)} -> {log_url(location)}")
             url = location
         raise McpEndpointError(sso_redirect_message(response.status_code, url))
 
@@ -294,7 +297,7 @@ class TransportNegotiator:
             return await asyncio.wait_for(self._read_first_event(client, url),
                                           timeout=LEGACY_SSE_PROBE_TIMEOUT_SECONDS)
         except (httpx.TransportError, asyncio.TimeoutError) as error:
-            logger.info(f"[MCP negotiation] Legacy SSE probe of {url} gave no endpoint ({type(error).__name__})")
+            logger.info(f"[MCP negotiation] Legacy SSE probe of {log_url(url)} gave no endpoint ({type(error).__name__})")
             return NO_LEGACY_SSE
 
     async def _read_first_event(self, client: httpx.AsyncClient, url: str) -> LegacySseProbe:

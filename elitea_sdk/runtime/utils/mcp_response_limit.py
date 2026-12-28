@@ -2,9 +2,11 @@
 
 import inspect
 import logging
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 import httpx
+
+from .mcp_address_check import connect_to_public_addresses_only
 
 logger = logging.getLogger(__name__)
 
@@ -153,8 +155,10 @@ def _origin(url) -> str:
     return f'{url.scheme}://{url.host}{port}'
 
 
-def build_httpx_client_factory(ssl_verify: bool, limit: Optional[int], trip: SizeTrip):
-    """Factory matching mcp's McpHttpClientFactory; limit=None means no bounding at all."""
+def build_httpx_client_factory(ssl_verify: bool, limit: Optional[int], trip: SizeTrip,
+                               internal_hosts: Optional[List[str]] = None):
+    """Factory matching mcp's McpHttpClientFactory; limit=None means no bounding at all.
+    internal_hosts: see connect_to_public_addresses_only; None means addresses are not checked."""
 
     def factory(headers=None, timeout=None, auth=None):
         kwargs = {
@@ -167,8 +171,10 @@ def build_httpx_client_factory(ssl_verify: bool, limit: Optional[int], trip: Siz
         if not ssl_verify:
             kwargs['verify'] = False
         if limit is None or not _SEAM_OK:
-            return httpx.AsyncClient(**kwargs)
-        return BoundedAsyncClient(response_limit_bytes=limit, size_trip=trip, **kwargs)
+            client = httpx.AsyncClient(**kwargs)
+        else:
+            client = BoundedAsyncClient(response_limit_bytes=limit, size_trip=trip, **kwargs)
+        return client if internal_hosts is None else connect_to_public_addresses_only(client, internal_hosts)
 
     return factory
 
