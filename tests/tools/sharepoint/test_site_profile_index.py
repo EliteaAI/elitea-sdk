@@ -515,3 +515,199 @@ class TestSearchFilter:
             built = toolkit._build_collection_filter(dict(condition), "idx")
 
         assert built["$and"][0] == {**condition, "collection": {"$eq": "idx"}}
+
+
+def page_of(slug):
+    return f"https://{EPAM_POLICY.short_host}/pages/policies/{slug}"
+
+
+NO_VALUE = object()
+# Graph gives a hyperlink column as an object; a text value counts too
+PAGE_NAMES = {"Quality.pdf": {"Url": page_of("quality"), "Description": "Quality"},
+              "Governance.pdf": page_of("governance")}
+LIBRARY_LISTS = ["EPAM Regulations"]
+
+
+class PageNameBackend(LiveBackend):
+    """The live portal whose library list also has the column with the portal page address of a file."""
+
+    def __init__(self, page_names=None):
+        super().__init__()
+        self.page_names = PAGE_NAMES if page_names is None else page_names
+        self.item_reads = 0
+
+    def list_items(self, list_id, budget):
+        self.item_reads += 1
+        items = super().list_items(list_id, budget)
+        for item in items:
+            value = self.page_names.get(item["fields"]["FileLeafRef"], NO_VALUE)
+            if value is not NO_VALUE:
+                item["fields"]["PageName"] = value
+        return items
+
+
+class TwiceListedBackend(PageNameBackend):
+    """Quality.pdf matches two list items, so no item can be taken for it."""
+
+    def list_items(self, list_id, budget):
+        items = super().list_items(list_id, budget)
+        return items + [{**item, "id": f"{item['id']}-copy"} for item in items
+                        if item["fields"]["FileLeafRef"] == "Quality.pdf"]
+
+
+def library_reading_toolkit(backend, site=SITE):
+    toolkit = portal_toolkit(backend, site=site)
+    # the test helper stubs the join of the user's lists; these tests read them for real
+    toolkit._library_join_context = SharepointApiWrapper._library_join_context.__get__(toolkit)
+    return toolkit
+
+
+def relations_after(backend, links, **settings):
+    """The toolkit and the relations of a run whose PDF files hold these links in their related section."""
+    toolkit = portal_toolkit(backend)
+    run(toolkit, related_sections=None, **settings)
+    relation_run = toolkit._relation_run
+    relation_run.pdf_links = {item_id: [link if isinstance(link, tuple) else (link, "") for link in found]
+                              for item_id, found in links.items()}
+    toolkit._join_relations(relation_run, None)
+    return toolkit, relation_run.related
+
+
+def related_after(backend, links, **settings):
+    return relations_after(backend, links, **settings)[1]
+
+
+def listed(backend, site=SITE):
+    toolkit = library_reading_toolkit(backend, site)
+    return {row["id"]: row for row in toolkit.get_files_list(library_lists=LIBRARY_LISTS)}
+
+
+def test_a_related_link_with_a_page_address_relates_two_files():
+    related = related_after(PageNameBackend(), {
+        "d-b": [page_of("governance"), page_of("quality")],
+        "d-o": [f"{page_of('QUALITY')}/?web=1#top"],
+    })
+
+    # Governance.pdf has no known area, and the link of Quality.pdf to its own page is dropped
+    assert related == {"d-b": ["d-c"], "d-o": ["d-b"]}
+
+
+def test_a_page_address_of_two_files_relates_neither_even_when_the_link_text_is_a_file_name():
+    shared = {name: {"Url": page_of("shared")} for name in ("Quality.pdf", "Governance.pdf")}
+
+    toolkit, related = relations_after(PageNameBackend(shared),
+                                       {"d-o": [(page_of("shared"), "Privacy And Security.docx")]})
+
+    assert related == {}
+    assert [line for line in toolkit._indexing_stats.related_links_unmatched if "(ambiguous)" in line]
+
+
+@pytest.mark.parametrize("bad", [
+    NO_VALUE,
+    None,
+    "",
+    7,
+    [page_of("quality")],
+    {"Description": "Quality"},
+    {"Url": None},
+    "http://policy.epam.com/pages/policies/quality",
+    "https://epam.sharepoint.com/pages/policies/quality",
+])
+def test_a_bad_page_column_gives_no_page_match(bad):
+    link = bad if isinstance(bad, str) and bad else page_of("quality")
+    backend = PageNameBackend({"Quality.pdf": bad, "Governance.pdf": page_of("governance")})
+
+    related = related_after(backend, {"d-o": [link, page_of("governance")]})
+
+    assert related == {"d-o": ["d-c"]}
+
+
+def test_a_file_that_two_list_items_match_gets_no_page_address():
+    related = related_after(TwiceListedBackend(), {"d-o": [page_of("quality"), page_of("governance")]})
+    rows = listed(TwiceListedBackend())
+
+    assert related == {"d-o": ["d-c"]}
+    assert "portal_page_url" not in rows["d-b"]
+
+
+def test_a_failed_read_of_the_area_column_finishes_the_run_with_no_page_match():
+    backend = PageNameBackend()
+    backend.list_error = RuntimeError("the list failed")
+
+    assert related_after(backend, {"d-o": [page_of("quality")]}) == {}
+
+
+def test_a_profile_that_is_off_gives_no_page_match():
+    backend = PageNameBackend()
+
+    assert related_after(backend, {"d-o": [page_of("quality")]}, site_profile="off", include_site_pages=True) == {}
+    assert backend.list_reads == []
+
+
+def test_the_page_column_gives_the_address():
+    names = {"Quality.pdf": {"Url": f" {page_of('quality')} "}, "Governance.pdf": page_of("governance")}
+
+    rows = listed(PageNameBackend(names))
+
+    assert rows["d-b"].get("portal_page_url") == page_of("quality")
+    assert rows["d-c"].get("portal_page_url") == page_of("governance")
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("https://POLICY.EPAM.COM/pages/a", "https://POLICY.EPAM.COM/pages/a"),
+    ("https://policy.epam.com:443/pages/a", "https://policy.epam.com:443/pages/a"),
+    (page_of("\u00fcbersicht"), page_of("\u00fcbersicht")),
+    (page_of("a" * (400 - len(page_of("")))), page_of("a" * (400 - len(page_of(""))))),
+    (page_of("a" * (401 - len(page_of("")))), None),
+    ("https://user@policy.epam.com/pages/a", None),
+    ("https://policy.epam.com.example.com/pages/a", None),
+    ("https://policy.epam.com:8443/pages/a", None),
+    ("https://[abc", None),
+    ("/pages/a", None),
+    ("   ", None),
+])
+def test_a_page_address_is_a_short_https_address_on_the_portal_host(value, expected):
+    rows = listed(PageNameBackend({"Quality.pdf": {"Url": value}}))
+
+    assert rows["d-b"].get("portal_page_url") == expected
+
+
+def test_a_listing_returns_the_page_address():
+    rows = listed(PageNameBackend())
+    without_column = listed(PageNameBackend({}))
+    other_site = listed(PageNameBackend(), site=OTHER_SITE)
+
+    assert rows["d-b"].get("portal_page_url") == page_of("quality")
+    # Other.pdf has no list item and Privacy And Security.docx has no value
+    assert "portal_page_url" not in rows["d-o"] and "portal_page_url" not in rows["d-a"]
+    assert {key: value for key, value in rows["d-b"].items() if key != "portal_page_url"} == without_column["d-b"]
+    assert rows["d-b"]["library_digest"] == without_column["d-b"]["library_digest"]
+    assert not any("portal_page_url" in row for row in (*without_column.values(), *other_site.values()))
+
+
+def test_the_page_column_adds_no_chunk_metadata():
+    def chunks(page_names):
+        documents = run(library_reading_toolkit(PageNameBackend(page_names)), library_lists=LIBRARY_LISTS)
+        return {item_id: document.metadata for item_id, document in files_of(documents).items()}
+
+    # an object value is no simple value, so the list join copies nothing from it
+    with_column = chunks({"Quality.pdf": {"Url": page_of("quality")}})
+
+    assert with_column == chunks({})
+    assert with_column["d-b"]["library_digest"]
+    assert not any("portal_page_url" in metadata for metadata in with_column.values())
+
+
+def test_the_page_column_adds_no_list_request_and_no_log_line_holds_an_address(caplog):
+    caplog.set_level("DEBUG")
+    reads, events = [], []
+    for page_names in ({}, {"Quality.pdf": {"Url": page_of("quality")}}):
+        backend = PageNameBackend(page_names)
+        toolkit = library_reading_toolkit(backend)
+        toolkit._log_tool_event = lambda *args, **kwargs: events.append(str((args, kwargs)))
+        run(toolkit, library_lists=LIBRARY_LISTS)
+        toolkit.get_files_list(library_lists=LIBRARY_LISTS)
+        reads.append((backend.list_reads, backend.item_reads))
+
+    assert reads[0] == reads[1]
+    assert caplog.records and page_of("quality") not in caplog.text + "".join(events)
