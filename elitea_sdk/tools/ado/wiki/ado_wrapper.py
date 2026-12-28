@@ -593,6 +593,10 @@ class AzureDevOpsApiWrapper(AdoProjectScope, NonCodeIndexerToolkit):
         """
         wiki_id = self._resolve_wiki_identifier(wiki_identified)
         page = self.get_wiki_page(wiki_id, page_path=page_path, page_id=page_id, recursion_level="none")["page"]
+        # Without a file of its own the history would be that of the folder or of the whole branch
+        if not (page["git_item_path"] or "").lower().endswith(".md"):
+            raise ToolException(f"Page '{page['path']}' has no revisions of its own: "
+                                "it is the wiki root or a folder without a Markdown file.")
         repos_wrapper = self._get_repos_wrapper(wiki_id)
         try:
             if repos_wrapper is None:

@@ -64,6 +64,14 @@ def test_a_page_without_history(wiki):
     assert wiki.get_wiki_page_revisions(page_id=12)["revisions"] == []
 
 
+@pytest.mark.parametrize("path", [None, "/", "/Guide"])
+def test_a_page_without_its_own_file_does_not_show_the_history_of_others(wiki, path):
+    wiki.page.path, wiki.page.git_item_path = path or "/Folder", path
+    with pytest.raises(ToolException, match="has no revisions of its own"):
+        wiki.get_wiki_page_revisions(page_path="/")
+    wiki.repos._get_commits.assert_not_called()
+
+
 def test_a_missing_page_says_so(wiki):
     wiki._client.get_page.side_effect = AzureDevOpsServiceError(MagicMock(
         message="Wiki page '/No' could not be found. Ensure that the path of the page is correct and the page exists.", inner_exception=None))
