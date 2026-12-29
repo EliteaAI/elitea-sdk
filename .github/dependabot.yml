@@ -1,4 +1,4 @@
-# Weekly dependency update PRs (EL-7746). Security updates come from Dependabot alerts, separately.
+# Security update PRs only (EL-7746): a limit of 0 turns off routine version-update PRs and does not affect security ones.
 version: 2
 updates:
   - package-ecosystem: "pip"
@@ -7,7 +7,7 @@ updates:
       interval: "weekly"
       day: "monday"
       time: "04:00"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 0
     ignore:
       # langchain-postgres 0.0.x requires pgvector<0.4 (see #1191). Remove
       # this once langchain-postgres allows pgvector 0.4+.
@@ -22,7 +22,7 @@ updates:
       interval: "weekly"
       day: "monday"
       time: "04:00"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 0
     groups:
       actions:
         patterns: ["*"]
