@@ -32,7 +32,7 @@ dependencies = [
     "aiohttp>=3.9.0",
     # Pylon 1.2.25 preloads typing-extensions 4.15.0. AnyIO 4.15+ requires
     # typing-extensions 4.16 and fails before isolated plugin paths can override it.
-    "anyio==4.16.0",
+    "anyio==4.14.2",
 ]
 
 [[project.authors]]
