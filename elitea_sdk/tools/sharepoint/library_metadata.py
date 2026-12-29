@@ -542,6 +542,7 @@ class LibraryEntry:
     name: Optional[str]
     metadata: Dict[str, Any]
     root: Optional[str] = None      # server-relative path of the list the item belongs to
+    page_url: Optional[str] = None  # the link column; not in `metadata`, so no chunk and no digest holds it
 
 
 @dataclass
@@ -595,7 +596,7 @@ class LibraryIndex:
         return (hits[0], "name") if len(hits) == 1 else (None, "ambiguous")
 
 
-def build_index(client: GraphListClient, settings: LibrarySettings) -> LibraryIndex:
+def build_index(client: GraphListClient, settings: LibrarySettings, link_column: str = "") -> LibraryIndex:
     index = LibraryIndex()
     mapper = FieldMapper(settings)
     total = 0
@@ -617,10 +618,14 @@ def build_index(client: GraphListClient, settings: LibrarySettings) -> LibraryIn
             path = _server_relative_path(item.get("webUrl")) or _server_relative_path(fields.get("FileRef"))
             if not isinstance(leaf, str) or not leaf:
                 leaf = path.rsplit("/", 1)[-1] if path else None
+            link = fields.get(link_column)
+            # Graph gives a hyperlink column as an object
+            if isinstance(link, dict):
+                link = link.get("Url")
             index.add(LibraryEntry(
                 list_name=name, item_id=str(item.get("id") or ""), path=path,
                 name=leaf.casefold() if isinstance(leaf, str) and leaf else None, metadata=metadata,
-                root=root))
+                root=root, page_url=link if isinstance(link, str) else None))
         logger.info("[SP-library] list %d of %d: %d items, %d fields copied",
                     position, len(resolved), len(items), len(plan))
     index.unresolved_fields = mapper.unresolved()

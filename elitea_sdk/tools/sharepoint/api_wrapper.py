@@ -61,6 +61,7 @@ from .site_profiles import (
     classify,
     file_keys,
     match_profile,
+    page_address,
     read_site_profile,
 )
 from .library_metadata import (
@@ -963,14 +964,17 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         metadata_fields adds every simple list column under its snake_case name.
         Blank library_lists names, or metadata_fields without library_lists, raise
         an error. The extension filters run first; files with no list item are
-        still returned.
+        still returned. On a portal site with a profile, a file whose list item
+        holds the address of its portal page also gets portal_page_url.
         Note:
             * URL anatomy: https://epam.sharepoint.com/sites/{some_site}/{form_name}/Forms/AllItems.aspx
             * Example of folders syntax: `{form_name} / Hello / inner-folder` - 1st folder is commonly form_name
         """
         self._sync_backend_context()
+        profile = self._site_profile_of()
         # Validate and read the lists before the listing so a bad setting fails fast.
-        library = self._library_join_context(library_lists, metadata_fields)
+        library = self._library_join_context(library_lists, metadata_fields,
+                                             link_column=profile.link_column if profile else "")
         # index_data lets blank settings switch the join off; a listing call that asked for
         # columns must not silently return rows without them.
         if library is None and (metadata_fields or library_lists not in (None, [])):
@@ -987,6 +991,12 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         for file in files:
             row = dict(file)
             self._apply_library_metadata(row, *library)
+            # Added here and not by the join, so it is no part of `library_digest`
+            if profile is not None:
+                entry, _how = library[1].match(file)
+                address = page_address(profile, entry.page_url) if entry is not None else ""
+                if address:
+                    row["portal_page_url"] = address
             joined.append(row)
         logger.info("[SP-library] join: %s", library[2].as_dict())
         return joined
@@ -2003,7 +2013,7 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         stats.profile_sub_areas.update(f"{area} / {sub_area}" for area, sub_area in run.read.sub_area_pairs)
 
     def _area_column_reader(self, profile: SiteProfile):
-        """A function that reads the area column of the profile's list, for the last rule of `classify`.
+        """A function that reads the area and link columns of the profile's list, for the last rule of `classify`.
 
         It builds its own index, so a user's `library_lists` join is not needed and stays as it is. The
         column is stored under an explicit key: the default rename needs exactly one column that ends in
@@ -2012,7 +2022,7 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         def read() -> LibraryIndex:
             self._log_tool_event(message="Reading the area column of the library list", tool_name="loader")
             settings = LibrarySettings.from_settings([profile.tag_list], [f"{profile.tag_column}={TAG_KEY}"])
-            return build_index(self._backend.library_list_client(), settings)
+            return build_index(self._backend.library_list_client(), settings, profile.link_column)
         return read
 
     @staticmethod
@@ -2179,7 +2189,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             # No map is recorded and no row is stamped: the last map stays, with the PDF links that
             # unchanged PDFs rely on
             return
-        catalog = Catalog.build(run.entries.values())
+        profile_read = self._profile_run.read if self._profile_run is not None else None
+        catalog = Catalog.build(run.entries.values(), profile_read.page_urls if profile_read is not None else None)
         edges = {edge for edge in run.page_edges if edge[0] in run.entries and edge[1] in run.entries}
 
         def follow(source_id: str, url: str, text: str) -> None:
@@ -2366,14 +2377,14 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
     #  OneNote helpers                                                     #
     # ------------------------------------------------------------------ #
 
-    def _library_join_context(self, library_lists=None, metadata_fields=None, categories=None):
+    def _library_join_context(self, library_lists=None, metadata_fields=None, categories=None, link_column=""):
         """(settings, index, counts) when the index_data call sets library_lists, else None.
-        The lists are read once per run."""
+        The lists are read once per run. The index keeps the address in `link_column` of each item."""
         settings = LibrarySettings.from_settings(library_lists, metadata_fields, categories)
         if not settings.enabled:
             return None
         self._log_tool_event(message="Reading the library lists", tool_name="loader")
-        index = build_index(self._backend.library_list_client(), settings)
+        index = build_index(self._backend.library_list_client(), settings, link_column)
         counts = JoinCounts(list_items=len(index.entries), unresolved_fields=len(index.unresolved_fields))
         if index.unresolved_fields:
             logging.warning("[SP-library] %d metadata field setting(s) match no field of the lists",

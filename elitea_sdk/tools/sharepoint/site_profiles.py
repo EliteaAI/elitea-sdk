@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Tuple
 from urllib.parse import unquote
 
+from .related_sections import MAX_LINK_URL_CHARS
 from .site_navigation import SECTION_SEPARATOR
 from .site_pages import (
     MAX_LINK_TEXT_CHARS,
@@ -99,6 +100,8 @@ class SiteProfile:
     area_titles: Tuple[str, ...] = ()
     tag_list: str = ""
     tag_column: str = ""
+    # The column of the library list with the address of the portal page of a file, on `short_host`
+    link_column: str = ""
 
     @property
     def site_url(self) -> str:
@@ -115,7 +118,7 @@ EPAM_POLICY = SiteProfile(
         "Global People Management", "Health & Safety Management", "Information Management",
         "IT Service Management", "Life Sciences, Healthcare, GxP", "Physical Infrastructure",
         "Procurement and Vendor Management", "Quality Management", "Risk Management", "Security"),
-    tag_list="EPAM Regulations", tag_column="DocumentArea")
+    tag_list="EPAM Regulations", tag_column="DocumentArea", link_column="PageName")
 PROFILES: Tuple[SiteProfile, ...] = (EPAM_POLICY,)
 
 
@@ -132,6 +135,13 @@ def match_profile(site_url: Any) -> Optional[SiteProfile]:
         if parts.hostname == profile.host and path == profile.path:
             return profile
     return None
+
+
+def page_address(profile: SiteProfile, value: Any) -> str:
+    """A link column value as the address of a page on the portal host, else ""."""
+    url = value.strip() if isinstance(value, str) else ""
+    parts = https_parts(url) if len(url) <= MAX_LINK_URL_CHARS else None
+    return url if parts is not None and parts.hostname == profile.short_host else ""
 
 
 def portal_site_url(url: Any) -> Any:
@@ -364,6 +374,8 @@ class ProfileRead:
     # The tag-column rule only: the sub-areas of the column, by the comparison key of their name, each with
     # its owner area and its display name
     sub_owner: Dict[str, Tuple[str, str]] = field(default_factory=dict)
+    # The tag-column rule only: the portal page address of each file that has one, by drive item id
+    page_urls: Dict[str, str] = field(default_factory=dict)
 
     @property
     def tags_areas(self) -> bool:
@@ -385,11 +397,17 @@ class ProfileRead:
         return frozenset(pairs)
 
     def tag_file(self, item_id: Any, file_metadata: Dict[str, Any]) -> None:
-        """Fill `file_pairs` for one file from the list item of the file, when the run reads the area column."""
+        """Fill `file_pairs` and `page_urls` for one file from its list item, when the run reads the area column."""
         if self.area_index is None or not item_id:
             return
         entry, _how = self.area_index.match(file_metadata)
-        pairs = self._tagged_areas(entry.metadata) if entry is not None else frozenset()
+        if entry is None:
+            return
+        # A file with no known area still has a page that other documents link to
+        address = page_address(self.profile, entry.page_url)
+        if address:
+            self.page_urls[item_id] = address
+        pairs = self._tagged_areas(entry.metadata)
         if pairs:
             self.file_pairs[item_id] = pairs
 

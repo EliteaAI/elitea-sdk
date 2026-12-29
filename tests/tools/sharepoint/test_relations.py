@@ -318,3 +318,60 @@ class TestRelatedOf:
         assert len(found) == rel.MAX_RELATED_RESULTS and truncated
         found, truncated = rel.related_of({"a": edges["a"][:-1]}, "a", 1)
         assert len(found) == rel.MAX_RELATED_RESULTS and not truncated
+
+
+PAGE = "https://policy.epam.com/pages/policies/travel"
+
+
+def page_catalog(page_urls):
+    return Catalog.build(entries(), page_urls=page_urls)
+
+
+def test_a_shared_page_address_is_ambiguous():
+    catalog = page_catalog({"d1": PAGE, "d2": "https://POLICY.epam.com/Pages/Policies/Travel/"})
+
+    for text in ("", "Policy.pdf", "POL-1"):
+        match = catalog.match(PAGE, text)
+        assert (match.item_id, match.reason) == (None, rel.REASON_AMBIGUOUS)
+
+
+@pytest.mark.parametrize("link", [
+    PAGE,
+    f"{PAGE}/",
+    f"  {PAGE}  ",
+    "https://POLICY.epam.com:443/Pages/Policies/TRAVEL",
+    f"{PAGE}?web=1#part",
+])
+def test_a_page_address_matches_without_case_query_fragment_or_trailing_slash(link):
+    assert page_catalog({"f1": f"{PAGE}/"}).match(link).item_id == "f1"
+
+
+def test_a_page_address_with_non_ascii_text_matches_its_encoded_form():
+    catalog = page_catalog({"f1": "https://policy.epam.com/pages/policies/\u00dcbersicht"})
+
+    assert catalog.match("https://policy.epam.com/pages/policies/%C3%BCbersicht").item_id == "f1"
+
+
+@pytest.mark.parametrize("link", [
+    PAGE.replace("https", "http"),
+    PAGE.replace("policy.", "kb."),
+    f"{PAGE}s",
+    f"{PAGE}/more",
+    "https://[abc",
+])
+def test_a_link_to_another_address_is_no_page_match(link):
+    assert page_catalog({"f1": PAGE}).match(link).item_id is None
+
+
+def test_a_file_address_wins_over_a_page_address():
+    file_address = f"{HOST}/sites/hr/Shared Documents/Policy.pdf"
+    catalog = page_catalog({"d1": file_address, "d2": viewer_url(GUID, "Handbook.docx")})
+
+    assert catalog.match(file_address).item_id == "f1"
+    assert catalog.match(viewer_url(GUID, "Handbook.docx")).item_id == "f2"
+
+
+def test_a_page_address_wins_over_the_link_text_and_an_address_of_no_entry_is_ignored():
+    catalog = page_catalog({"f2": PAGE, "gone": PAGE})
+
+    assert catalog.match(PAGE, "Policy.pdf").item_id == "f2"

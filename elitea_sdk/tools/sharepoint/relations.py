@@ -64,6 +64,12 @@ def url_key(url: Any) -> Optional[str]:
     return f"{parts.hostname}{unquote(parts.path).casefold()}"
 
 
+def page_key(url: Any) -> Optional[str]:
+    """`url_key` with no trailing slash: a link to a portal page may end with one that the list value lacks."""
+    key = url_key(url)
+    return key.rstrip("/") if key else None
+
+
 def _query_has_sourcedoc(url: str) -> bool:
     parts = https_parts(url)
     return parts is not None and "sourcedoc=" in parts.query.lower()
@@ -91,11 +97,17 @@ class Catalog:
     by_guid: dict[str, str] = field(default_factory=dict)
     by_document_id: dict[str, set] = field(default_factory=dict)
     by_name: dict[str, set] = field(default_factory=dict)
+    # Portal page addresses, apart from the file addresses of `by_url`, which win over them
+    by_page: dict[str, set] = field(default_factory=dict)
 
     @classmethod
-    def build(cls, entries: Iterable[CatalogEntry]) -> "Catalog":
+    def build(cls, entries: Iterable[CatalogEntry], page_urls: Optional[dict[str, str]] = None) -> "Catalog":
+        """`page_urls` gives the portal page address of a document, by item id."""
         catalog = cls()
         for entry in entries:
+            page = page_key((page_urls or {}).get(entry.item_id))
+            if page:
+                catalog.by_page.setdefault(page, set()).add(entry.item_id)
             if entry.url:
                 if _query_has_sourcedoc(entry.url):
                     # Every Office file of a site shares the viewer path, so only its document id tells them apart
@@ -115,7 +127,8 @@ class Catalog:
         return catalog
 
     def match(self, url: Any = "", text: Any = "") -> Match:
-        """Match one link: URL, then the document id inside the URL, then `document_id`, then a unique name."""
+        """Match one link: URL, then the document id inside the URL, then a portal page address,
+        then `document_id`, then a unique name."""
         url = url.strip() if isinstance(url, str) else ""
         text = text.strip() if isinstance(text, str) else ""
         reason = REASON_NOT_FOUND
@@ -137,6 +150,12 @@ class Catalog:
                     found = self.by_url.get(f"{parsed.host}{unquote(path).casefold()}")
                     if found:
                         return Match(found)
+            pages = self.by_page.get(page_key(url), set())
+            if len(pages) == 1:
+                return Match(next(iter(pages)))
+            if pages:
+                # The page stands for several files, so a match by the link text would be a guess
+                return Match(None, REASON_AMBIGUOUS)
         for table in (self.by_document_id, self.by_name):
             hits = table.get(text.casefold(), set()) if text else set()
             if len(hits) == 1:
