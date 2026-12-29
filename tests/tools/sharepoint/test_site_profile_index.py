@@ -637,6 +637,16 @@ def test_a_failed_read_of_the_area_column_finishes_the_run_with_no_page_match():
     assert related_after(backend, {"d-o": [page_of("quality")]}) == {}
 
 
+def test_a_failed_read_of_a_user_library_list_fails_the_run_and_the_listing():
+    backend = PageNameBackend()
+    backend.list_error = RuntimeError("the list failed")
+
+    with pytest.raises(RuntimeError, match="the list failed"):
+        run(library_reading_toolkit(backend), library_lists=LIBRARY_LISTS)
+    with pytest.raises(RuntimeError, match="the list failed"):
+        library_reading_toolkit(backend).get_files_list(library_lists=LIBRARY_LISTS)
+
+
 def test_a_profile_that_is_off_gives_no_page_match():
     backend = PageNameBackend()
 
@@ -710,4 +720,6 @@ def test_the_page_column_adds_no_list_request_and_no_log_line_holds_an_address(c
         reads.append((backend.list_reads, backend.item_reads))
 
     assert reads[0] == reads[1]
+    # the index run reads the area column and the user's lists; the listing reads the user's lists once
+    assert reads[1] == ([LIBRARY_LISTS] * 3, 3)
     assert caplog.records and page_of("quality") not in caplog.text + "".join(events)
