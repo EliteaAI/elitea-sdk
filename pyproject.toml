@@ -140,7 +140,7 @@ tools = [
     "azure-keyvault-secrets==4.12.0",
     "azure-mgmt-core==1.6.0",
     "azure-mgmt-resource==26.0.0",
-    "azure-mgmt-storage==21.1.0",
+    "azure-mgmt-storage==25.3.0",
     "azure-storage-blob==12.31.1",
     "azure-search-documents==11.5.2",
     "msrest==0.7.1",
