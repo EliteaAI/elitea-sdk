@@ -36,6 +36,8 @@ _PLUMBING_KEYS = frozenset({"baseUrl"})
 _PREVIEW_IMAGE_KEY = "previewimage"
 _HEADING_KEYS = ("title", "listTitle")
 _ITEM_KEY_RE = re.compile(r"^(.*?\[\d+\])")
+# SharePoint stores some characters of serverProcessedContent text as "%XX;" ("[" as "%5B;", "]" as "%5D;")
+_SP_ESCAPE_RE = re.compile(r"%([0-9A-Fa-f]{2});")
 _CONTROL_DATA_RE = re.compile(r'data-sp-controldata="([^"]*)"')
 COLLAPSIBLE_ZONE = 1
 
@@ -65,6 +67,11 @@ def _is_news(promoted_state: Any) -> bool:
 
 def _coerce_text(value: Any) -> str:
     return value if isinstance(value, str) else ""
+
+
+def _decode_sp_escapes(text: str) -> str:
+    """The text with SharePoint's "%XX;" escapes turned back into their characters."""
+    return _SP_ESCAPE_RE.sub(lambda match: chr(int(match.group(1), 16)), text)
 
 
 def _keep_dicts(value: Any) -> List[dict]:
@@ -214,7 +221,7 @@ def _group_processed_content(processed: dict, alt_override: str = "") -> List[Co
         return groups.setdefault(_extract_item_key(key), ContentGroup())
 
     for entry in _keep_dicts(processed.get("searchablePlainTexts")):
-        key, value = _coerce_text(entry.get("key")), _coerce_text(entry.get("value")).strip()
+        key, value = _coerce_text(entry.get("key")), _decode_sp_escapes(_coerce_text(entry.get("value"))).strip()
         if not value or key in _HEADING_KEYS:
             continue
         if key.casefold().endswith(("alternatetext", "alttext")):
@@ -233,6 +240,11 @@ def _group_processed_content(processed: dict, alt_override: str = "") -> List[Co
         key, value = _coerce_text(entry.get("key")), _coerce_text(entry.get("value")).strip()
         if value and _PREVIEW_IMAGE_KEY not in key.casefold():
             get_or_add_group(key).images.append((alts.get(_extract_item_key(key), alt_override), value))
+    # A web part that holds its own HTML (the Markdown web part) also keeps the source of it as searchable text,
+    # for the search index: the reader sees the HTML only, so the source is not a second copy to show
+    whole_part = groups.get("")
+    if whole_part is not None and whole_part.html:
+        whole_part.texts.clear()
     return [g for g in groups.values() if g.texts or g.html or g.links or g.images]
 
 

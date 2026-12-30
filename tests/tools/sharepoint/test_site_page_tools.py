@@ -522,6 +522,33 @@ def test_hero_tiles_show_each_link_once_and_skip_link_preview_images():
     assert markdown.count("example.test/welcome") == 1
 
 
+def test_markdown_web_part_is_shown_once_without_its_searchable_source():
+    markdown_source = "# Release handbook\nSee the %5B;team wiki%5D;(https://example.com/wiki) for more detail."
+    data = site_page([[standard_part("md", "1ef5ed11-ce7b-44dc-8cd7-0f3a3dc5f1c4", "Markdown", {
+        "htmlStrings": [{"key": "html", "value": '<h1>Release handbook</h1><p>See the <a href="https://example.com/wiki">'
+                                                  'team wiki</a> for more detail.</p>'}],
+        "searchablePlainTexts": [{"key": "markdown", "value": markdown_source}]})]])
+    markdown = render_page(parse_page(data, {}))
+    assert markdown.count("Release handbook") == 1
+    assert "[team wiki](https://example.com/wiki)" in markdown
+    assert "%5B;" not in markdown and "- #" not in markdown
+
+
+def test_item_text_next_to_item_html_is_kept():
+    data = site_page([[standard_part("c", "custom", "Cards", {
+        "searchablePlainTexts": [{"key": "items[0].title", "value": "Card title"}],
+        "htmlStrings": [{"key": "items[0].description", "value": "<p>Card body</p>"}]})]])
+    markdown = render_page(parse_page(data, {}))
+    assert "Card title" in markdown and "Card body" in markdown
+
+
+def test_percent_escapes_in_web_part_text_are_decoded():
+    data = site_page([[standard_part("p", "custom", "Custom", {"searchablePlainTexts": [
+        {"key": "body", "value": "Link %5B;wiki%5D;(https://example.com) and 100% sure"}]})]])
+    markdown = render_page(parse_page(data, {}))
+    assert "Link [wiki](https://example.com) and 100% sure" in markdown
+
+
 def test_sections_holding_only_footer_web_parts_add_no_rule():
     data = site_page([[text_part("p1", "<p>Body</p>")], [standard_part("n", NEWS, "News")],
                       [text_part("p2", "<p>Tail</p>")]])
