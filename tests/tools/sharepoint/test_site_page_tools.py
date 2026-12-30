@@ -524,7 +524,7 @@ def test_hero_tiles_show_each_link_once_and_skip_link_preview_images():
 
 def test_markdown_web_part_is_shown_once_without_its_searchable_source():
     markdown_source = "# Release handbook\nSee the %5B;team wiki%5D;(https://example.com/wiki) for more detail."
-    data = site_page([[standard_part("md", "1ef5ed11-ce7b-44dc-8cd7-0f3a3dc5f1c4", "Markdown", {
+    data = site_page([[standard_part("md", "1ef5ed11-ce7b-44be-bc5e-4abd55101d16", "Markdown", {
         "htmlStrings": [{"key": "html", "value": '<h1>Release handbook</h1><p>See the <a href="https://example.com/wiki">'
                                                   'team wiki</a> for more detail.</p>'}],
         "searchablePlainTexts": [{"key": "markdown", "value": markdown_source}]})]])

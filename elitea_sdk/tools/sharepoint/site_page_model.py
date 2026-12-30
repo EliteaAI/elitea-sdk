@@ -19,7 +19,7 @@ TEMPLATES_PATH = "/sitepages/templates/"
 
 IMAGE_WEB_PART = "d1d91016-032f-456d-98a4-721247c305e8"
 QUICK_LINKS_WEB_PART = "c70391ea-0b10-4ee9-b2b4-006d3fcad0cd"
-MARKDOWN_WEB_PART = "1ef5ed11-ce7b-44dc-8cd7-0f3a3dc5f1c4"
+MARKDOWN_WEB_PART = "1ef5ed11-ce7b-44be-bc5e-4abd55101d16"
 # Web parts that pick their items when the page is viewed: only their type and heading are shown
 DYNAMIC_WEB_PARTS = frozenset({
     "8c88f208-6c77-4bdb-86a0-0c47b4316588",  # News
