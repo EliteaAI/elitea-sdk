@@ -19,6 +19,7 @@ TEMPLATES_PATH = "/sitepages/templates/"
 
 IMAGE_WEB_PART = "d1d91016-032f-456d-98a4-721247c305e8"
 QUICK_LINKS_WEB_PART = "c70391ea-0b10-4ee9-b2b4-006d3fcad0cd"
+MARKDOWN_WEB_PART = "1ef5ed11-ce7b-44dc-8cd7-0f3a3dc5f1c4"
 # Web parts that pick their items when the page is viewed: only their type and heading are shown
 DYNAMIC_WEB_PARTS = frozenset({
     "8c88f208-6c77-4bdb-86a0-0c47b4316588",  # News
@@ -213,7 +214,7 @@ def _extract_item_key(key: str) -> str:
     return match.group(1) if match else ""
 
 
-def _group_processed_content(processed: dict, alt_override: str = "") -> List[ContentGroup]:
+def _group_processed_content(processed: dict, alt_override: str = "", text_is_html_source: bool = False) -> List[ContentGroup]:
     groups: Dict[str, ContentGroup] = {}
     alts: Dict[str, str] = {}
 
@@ -240,18 +241,19 @@ def _group_processed_content(processed: dict, alt_override: str = "") -> List[Co
         key, value = _coerce_text(entry.get("key")), _coerce_text(entry.get("value")).strip()
         if value and _PREVIEW_IMAGE_KEY not in key.casefold():
             get_or_add_group(key).images.append((alts.get(_extract_item_key(key), alt_override), value))
-    # A web part that holds its own HTML (the Markdown web part) also keeps the source of it as searchable text,
-    # for the search index: the reader sees the HTML only, so the source is not a second copy to show
+    # The Markdown web part keeps the source of its HTML as searchable text, for the search index: the reader sees
+    # the HTML only, so the source is not a second copy to show. Other web parts' texts are separate content.
     whole_part = groups.get("")
-    if whole_part is not None and whole_part.html:
+    if text_is_html_source and whole_part is not None and whole_part.html:
         whole_part.texts.clear()
     return [g for g in groups.values() if g.texts or g.html or g.links or g.images]
 
 
 def _find_heading(processed: dict) -> str:
     for entry in _keep_dicts(processed.get("searchablePlainTexts")):
-        if _coerce_text(entry.get("key")) in _HEADING_KEYS and _coerce_text(entry.get("value")).strip():
-            return _coerce_text(entry.get("value")).strip()
+        value = _decode_sp_escapes(_coerce_text(entry.get("value"))).strip()
+        if _coerce_text(entry.get("key")) in _HEADING_KEYS and value:
+            return value
     return ""
 
 
@@ -275,7 +277,7 @@ def parse_web_part(part: dict) -> WebPart:
         if caption and not any(caption in g.texts for g in groups):
             groups.append(ContentGroup(texts=[caption]))
         return WebPart(kind="image" if groups else "empty", groups=groups, **base)
-    groups = _group_processed_content(processed)
+    groups = _group_processed_content(processed, text_is_html_source=type_id == MARKDOWN_WEB_PART)
     return WebPart(kind="static" if groups else "empty", groups=groups, **base)
 
 

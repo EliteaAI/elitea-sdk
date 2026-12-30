@@ -534,6 +534,21 @@ def test_markdown_web_part_is_shown_once_without_its_searchable_source():
     assert "%5B;" not in markdown and "- #" not in markdown
 
 
+def test_other_web_part_keeps_its_own_text_next_to_its_html():
+    data = site_page([[standard_part("c", "custom-spfx", "Custom", {
+        "htmlStrings": [{"key": "body", "value": "<p>Intro</p>"}],
+        "searchablePlainTexts": [{"key": "footer", "value": "Contact HR before 1 May"}]})]])
+    markdown = render_page(parse_page(data, {}))
+    assert "Intro" in markdown and "Contact HR before 1 May" in markdown
+
+
+def test_web_part_heading_has_its_percent_escapes_decoded():
+    data = site_page([[standard_part("p", "custom", "Custom", {"searchablePlainTexts": [
+        {"key": "title", "value": "%5B;HR%5D; Useful links"}, {"key": "body", "value": "Body"}]})]])
+    markdown = render_page(parse_page(data, {}))
+    assert "**[HR] Useful links**" in markdown and "%5B;" not in markdown
+
+
 def test_item_text_next_to_item_html_is_kept():
     data = site_page([[standard_part("c", "custom", "Cards", {
         "searchablePlainTexts": [{"key": "items[0].title", "value": "Card title"}],
