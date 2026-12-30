@@ -19,6 +19,7 @@ TEMPLATES_PATH = "/sitepages/templates/"
 
 IMAGE_WEB_PART = "d1d91016-032f-456d-98a4-721247c305e8"
 QUICK_LINKS_WEB_PART = "c70391ea-0b10-4ee9-b2b4-006d3fcad0cd"
+MARKDOWN_WEB_PART = "1ef5ed11-ce7b-44be-bc5e-4abd55101d16"
 # Web parts that pick their items when the page is viewed: only their type and heading are shown
 DYNAMIC_WEB_PARTS = frozenset({
     "8c88f208-6c77-4bdb-86a0-0c47b4316588",  # News
@@ -36,6 +37,8 @@ _PLUMBING_KEYS = frozenset({"baseUrl"})
 _PREVIEW_IMAGE_KEY = "previewimage"
 _HEADING_KEYS = ("title", "listTitle")
 _ITEM_KEY_RE = re.compile(r"^(.*?\[\d+\])")
+# SharePoint stores some characters of serverProcessedContent text as "%XX;" ("[" as "%5B;", "]" as "%5D;")
+_SP_ESCAPE_RE = re.compile(r"%([0-9A-Fa-f]{2});")
 _CONTROL_DATA_RE = re.compile(r'data-sp-controldata="([^"]*)"')
 COLLAPSIBLE_ZONE = 1
 
@@ -65,6 +68,11 @@ def _is_news(promoted_state: Any) -> bool:
 
 def _coerce_text(value: Any) -> str:
     return value if isinstance(value, str) else ""
+
+
+def _decode_sp_escapes(text: str) -> str:
+    """The text with SharePoint's "%XX;" escapes turned back into their characters."""
+    return _SP_ESCAPE_RE.sub(lambda match: chr(int(match.group(1), 16)), text)
 
 
 def _keep_dicts(value: Any) -> List[dict]:
@@ -206,7 +214,7 @@ def _extract_item_key(key: str) -> str:
     return match.group(1) if match else ""
 
 
-def _group_processed_content(processed: dict, alt_override: str = "") -> List[ContentGroup]:
+def _group_processed_content(processed: dict, alt_override: str = "", text_is_html_source: bool = False) -> List[ContentGroup]:
     groups: Dict[str, ContentGroup] = {}
     alts: Dict[str, str] = {}
 
@@ -214,7 +222,7 @@ def _group_processed_content(processed: dict, alt_override: str = "") -> List[Co
         return groups.setdefault(_extract_item_key(key), ContentGroup())
 
     for entry in _keep_dicts(processed.get("searchablePlainTexts")):
-        key, value = _coerce_text(entry.get("key")), _coerce_text(entry.get("value")).strip()
+        key, value = _coerce_text(entry.get("key")), _decode_sp_escapes(_coerce_text(entry.get("value"))).strip()
         if not value or key in _HEADING_KEYS:
             continue
         if key.casefold().endswith(("alternatetext", "alttext")):
@@ -233,13 +241,19 @@ def _group_processed_content(processed: dict, alt_override: str = "") -> List[Co
         key, value = _coerce_text(entry.get("key")), _coerce_text(entry.get("value")).strip()
         if value and _PREVIEW_IMAGE_KEY not in key.casefold():
             get_or_add_group(key).images.append((alts.get(_extract_item_key(key), alt_override), value))
+    # The Markdown web part keeps the source of its HTML as searchable text, for the search index: the reader sees
+    # the HTML only, so the source is not a second copy to show. Other web parts' texts are separate content.
+    whole_part = groups.get("")
+    if text_is_html_source and whole_part is not None and whole_part.html:
+        whole_part.texts.clear()
     return [g for g in groups.values() if g.texts or g.html or g.links or g.images]
 
 
 def _find_heading(processed: dict) -> str:
     for entry in _keep_dicts(processed.get("searchablePlainTexts")):
-        if _coerce_text(entry.get("key")) in _HEADING_KEYS and _coerce_text(entry.get("value")).strip():
-            return _coerce_text(entry.get("value")).strip()
+        value = _decode_sp_escapes(_coerce_text(entry.get("value"))).strip()
+        if _coerce_text(entry.get("key")) in _HEADING_KEYS and value:
+            return value
     return ""
 
 
@@ -263,7 +277,7 @@ def parse_web_part(part: dict) -> WebPart:
         if caption and not any(caption in g.texts for g in groups):
             groups.append(ContentGroup(texts=[caption]))
         return WebPart(kind="image" if groups else "empty", groups=groups, **base)
-    groups = _group_processed_content(processed)
+    groups = _group_processed_content(processed, text_is_html_source=type_id == MARKDOWN_WEB_PART)
     return WebPart(kind="static" if groups else "empty", groups=groups, **base)
 
 
