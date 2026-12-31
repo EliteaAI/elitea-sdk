@@ -57,6 +57,7 @@ class Site:
         self.lists = []  # (title, template, rows)
         self.files = {}  # name -> content, a status or an error
         self.pages = []  # (title, parts)
+        self.folders = []  # raw items of the library root, beside the files
         self.drives = [{'id': 'd1', 'name': 'Documents', 'webUrl': f'{SITE}/Shared%20Documents'}]
         self.refuse, self.seconds, self.urls = {}, {}, []
 
@@ -73,6 +74,8 @@ class Site:
                 self.clock.now += seconds
         for pattern, status in self.refuse.items():
             if re.search(pattern, url):
+                if isinstance(status, Exception):
+                    raise status
                 return _response(url, status)
         if url.endswith(':/content'):
             served = self.files[unquote(url.split('/root:/', 1)[1][:-len(':/content')])]
@@ -96,7 +99,7 @@ class Site:
         if path.endswith('/children'):
             return {'value': [{'id': f'f{number}', 'name': name, 'file': {}, 'webUrl': self.file_url(name),
                                'parentReference': {'path': '/drives/d1/root:'}}
-                              for number, name in enumerate(self.files)]}
+                              for number, name in enumerate(self.files)] + self.folders}
         if path == '/sites/site/pages/microsoft.graph.sitePage':
             return {'value': [{'id': f'P{number}', 'name': f'P{number}.aspx', 'title': title,
                                'webUrl': f'SitePages/P{number}.aspx'}
@@ -188,14 +191,15 @@ def test_a_link_list_whose_rows_hold_no_url_is_an_error(site):
     assert _links() == {'links': [], 'errors': [{'part': 'link_lists', 'reason': 'failed'}], 'truncated': []}
 
 
-def test_one_refused_link_list_cuts_the_part_that_has_other_links(site):
+def test_one_refused_link_list_is_an_error_of_the_part_that_has_other_links(site):
     site.lists = [('Secret', 'links', [_row(OTHER)]), ('Team links', 'links', [_row(WIKI)])]
     site.refuse = {'/lists/L0/items': 403}
 
     result = _links()
 
     assert _urls(result) == [WIKI]
-    assert (result['errors'], result['truncated']) == ([], ['link_lists'])
+    assert result['errors'] == [{'part': 'link_lists', 'reason': 'denied'}]
+    assert result['truncated'] == ['link_lists']
 
 
 def test_link_list_rows_are_read_up_to_the_limit(site):
@@ -260,13 +264,14 @@ def test_url_files_that_are_all_refused_are_an_error_of_the_part(site, status, r
     assert (result['errors'], result['truncated']) == ([{'part': 'url_files', 'reason': reason}], [])
 
 
-def test_one_refused_url_file_cuts_the_part_that_has_other_links(site):
+def test_one_refused_url_file_is_an_error_of_the_part_that_has_other_links(site):
     site.files = {'a.url': 403, 'b.url': _shortcut(JIRA)}
 
     result = _links()
 
     assert _urls(result) == [JIRA]
-    assert (result['errors'], result['truncated']) == ([], ['url_files'])
+    assert result['errors'] == [{'part': 'url_files', 'reason': 'denied'}]
+    assert result['truncated'] == ['url_files']
 
 
 def test_url_files_are_taken_from_the_named_library_only(site):
@@ -325,14 +330,15 @@ def test_pages_are_read_up_to_the_limit(site):
     assert (result['errors'], result['truncated']) == ([], ['site_pages'])
 
 
-def test_one_refused_page_cuts_the_part_that_has_other_links(site):
+def test_one_refused_page_is_an_error_of_the_part_that_has_other_links(site):
     site.pages = [('Secret', [_quick_links(OTHER)]), ('Home', [_quick_links(WIKI)])]
     site.refuse = {'/pages/P0/': 403}
 
     result = _links()
 
     assert _urls(result) == [WIKI]
-    assert (result['errors'], result['truncated']) == ([], ['site_pages'])
+    assert result['errors'] == [{'part': 'site_pages', 'reason': 'denied'}]
+    assert result['truncated'] == ['site_pages']
 
 
 @pytest.mark.parametrize('pattern, part', [
@@ -389,8 +395,45 @@ def test_a_part_cut_by_time_returns_what_it_has(site, slow, seconds, part):
 
     result = _links()
 
-    assert result['errors'] == [] and result['truncated'] == [part]
+    assert result['errors'] == [{'part': part, 'reason': 'too_slow'}]
+    assert result['truncated'] == [part]
     assert len(result['links']) == 5
+
+
+def test_a_time_cut_after_a_list_with_no_web_link_is_an_error_of_the_part(site):
+    site.lists = [('Mail', 'links', [_row('mailto:a@example.com')]), ('Team links', 'links', [_row(WIKI)])]
+    site.seconds = {'/lists/L0/items': 101}
+
+    result = _links()
+
+    assert result == {'links': [], 'errors': [{'part': 'link_lists', 'reason': 'too_slow'}],
+                      'truncated': ['link_lists']}
+
+
+@pytest.mark.parametrize('files, urls, truncated', [
+    ({'a.url': _shortcut(JIRA)}, [JIRA], ['url_files']),
+    ({'note.docx': b''}, [], []),
+    ({}, [], []),
+])
+def test_a_folder_that_could_not_be_listed_is_an_error_of_the_part(site, files, urls, truncated):
+    site.files = files
+    site.folders = [{'name': 'Closed', 'folder': {}}]
+
+    result = _links()
+
+    assert _urls(result) == urls
+    assert result['errors'] == [{'part': 'url_files', 'reason': 'failed'}]
+    assert result['truncated'] == truncated
+
+
+def test_a_listing_stopped_at_the_file_limit_is_cut_and_no_error(site, monkeypatch):
+    monkeypatch.setattr(api_wrapper, 'DEFAULT_LIMIT_FILES', 2)
+    site.files = {f'{number}.url': _shortcut(f'{WIKI}/{number}') for number in range(3)}
+
+    result = _links()
+
+    assert len(result['links']) == 2
+    assert (result['errors'], result['truncated']) == ([], ['url_files'])
 
 
 def test_a_listing_is_given_up_when_the_time_of_its_part_has_passed(site):
@@ -419,10 +462,13 @@ class Sharepoint:
     def __init__(self, files, rows):
         self.files, self.rows = files, rows  # files: name -> content; rows: the items of the link list
         self.urls = []
+        self.closed_folder = False  # the library has a subfolder that refuses to be listed
 
     def get(self, url, **kwargs):
         self.urls.append(unquote(url).lower())
         path = unquote(url).lower()
+        if '/shared documents/closed' in path:
+            return _response(url, 403)
         if path.endswith('$value'):
             name = re.search(r'/shared documents/([^\')]+)', unquote(url), re.IGNORECASE)[1]
             return _response(url, body=self.files[name])
@@ -435,7 +481,8 @@ class Sharepoint:
         if re.search(r'/lists(\?|$)', path):
             return self._json(url, {'results': [{'Title': 'Team links', 'Id': 'L0', 'BaseTemplate': 103}]})
         if re.search(r'/folders(\?|$)', path):
-            return self._json(url, {'results': []})
+            closed = {'Name': 'Closed', 'ServerRelativeUrl': '/sites/Docs/Shared Documents/Closed'}
+            return self._json(url, {'results': [closed] if self.closed_folder else []})
         if re.search(r'/files(\?|$)', path):
             return self._json(url, {'results': [self._file(name) for name in self.files]})
         return self._json(url, {'ServerRelativePath': {'DecodedUrl': '/sites/Docs/a.url'}})
@@ -501,6 +548,48 @@ def test_a_rest_listing_cut_before_the_name_filter_is_reported(site, monkeypatch
 
     assert _urls(result) == [JIRA]
     assert result['truncated'] == ['url_files']
+
+
+def _url_files_outcome(result):
+    return ([error for error in result['errors'] if error['part'] == 'url_files'],
+            'url_files' in result['truncated'])
+
+
+def _serve_rest_app(monkeypatch, files):
+    monkeypatch.setattr(SharepointAuthorizationHelper, 'generate_token_and_site_id',
+                        lambda self, site_url: ('graph-tok', 'site'))
+    return _serve_rest(monkeypatch, files)
+
+
+def test_a_rest_folder_that_could_not_be_read_is_an_error_of_the_part(site, monkeypatch):
+    _serve_rest(monkeypatch, {'a.url': _shortcut(JIRA)}).closed_folder = True
+
+    result = _links(_rest())
+
+    assert _urls(result) == [JIRA]
+    assert _url_files_outcome(result) == ([{'part': 'url_files', 'reason': 'failed'}], True)
+
+
+@pytest.mark.parametrize('files, urls', [({'a.url': _shortcut(JIRA)}, [JIRA]), ({}, [])])
+def test_a_listing_that_fell_back_to_rest_is_no_error_and_no_cut(site, monkeypatch, files, urls):
+    _serve_rest_app(monkeypatch, files)
+    site.refuse = {r'/sites/site/drives$': 404}
+
+    result = _links(_rest('app'), folder_name='Team Docs')
+
+    assert _urls(result) == urls
+    assert _url_files_outcome(result) == ([], False)
+
+
+def test_a_folder_missed_by_a_replaced_listing_is_no_error(site, monkeypatch):
+    _serve_rest_app(monkeypatch, {'a.url': _shortcut(JIRA)})
+    site.drives.append({'id': 'd2', 'name': 'Archive', 'webUrl': f'{SITE}/Archive'})
+    site.refuse = {'/drives/d1/root': 404, '/drives/d2/root': ValueError('no listing')}
+
+    result = _links(_rest('app'), folder_name='Team Docs')
+
+    assert _urls(result) == [JIRA]
+    assert _url_files_outcome(result) == ([], False)
 
 
 def test_site_pages_need_graph_access(site, monkeypatch):

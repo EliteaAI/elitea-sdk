@@ -1146,7 +1146,8 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                           form_name: Optional[str] = None) -> Dict[str, Any]:
         """Get the web links the site holds outside its documents: items of Links lists, .url files and site pages.
         folder_name and form_name narrow the .url files only, as for get_files_list. Returns 'links', 'errors': the
-        parts that gave nothing, and 'truncated': the parts that have more than was returned."""
+        parts not read in full after a failure or a time cut, and 'truncated': the parts that have more than was
+        returned."""
         self._sync_backend_context()
         return library_links.read_library_links(
             self._backend, self._download_for_links, folder_name, form_name, DEFAULT_LIMIT_FILES)

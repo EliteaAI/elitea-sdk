@@ -20,6 +20,9 @@ MAX_LIST_ROWS = 5000
 MAX_URL_FILES = 500
 # Graph names the template of a Links list, REST numbers it
 LINK_LIST_TEMPLATES = ('links', '103')
+# How the backends start the text of a listing gap that is no failure; any other gap is something not listed
+_FILE_LIMIT_GAP = 'the file limit'
+_FALLBACK_GAP = 'the listing fell back'
 
 
 class _OutOfTime(ToolException):
@@ -120,7 +123,7 @@ def _shortcut_url(content: bytes) -> str:
 
 def _url_files(part: _Part, backend, download: Callable[[str, float], bytes], folder_name: Optional[str],
                form_name: Optional[str], listing_limit: int) -> None:
-    skipped = 0
+    skipped, unlisted = 0, False
 
     def stop_when_out_of_time() -> None:
         if part.out_of_time():
@@ -131,15 +134,19 @@ def _url_files(part: _Part, backend, download: Callable[[str, float], bytes], fo
         skipped += 1
         stop_when_out_of_time()
 
-    def on_gap(_reason: str) -> None:
-        part.cut = True
+    def on_gap(reason: str) -> None:
+        nonlocal unlisted
+        if reason.startswith(_FILE_LIMIT_GAP):
+            part.cut = True
+        else:
+            # A fallback lists everything again, so what the first listing missed does not count
+            unlisted = not reason.startswith(_FALLBACK_GAP)
         # The REST backend reports a gap before it lists a second time, also after it caught the stop itself
         stop_when_out_of_time()
 
     rows = backend.get_files_list(folder_name, listing_limit, form_name, ['.url'], None,
                                   on_file_skipped=on_skipped, on_listing_gap=on_gap)
-    if part.cut and not rows and not skipped:
-        # A renamed library or a refused folder can leave no file at all: no proof that there is none
+    if unlisted:
         part.reason = 'failed'
     # The REST listing applies its limit before the name filter, and reports no gap when that cuts it
     cut_before_filter = not isinstance(backend, SharepointGraphWrapper) and len(rows) + skipped >= listing_limit
@@ -201,8 +208,8 @@ def _site_pages(part: _Part, backend) -> None:
 
 def read_library_links(backend, download: Callable[[str, float], bytes], folder_name: Optional[str],
                        form_name: Optional[str], listing_limit: int) -> Dict[str, Any]:
-    """The reply of get_library_links. A part is in 'errors' when a failure or the time left it with nothing,
-    and in 'truncated' when it has less than the site holds."""
+    """The reply of get_library_links. A part is in 'errors' when a failure or the time left something unread,
+    also when it has links, and in 'truncated' when its list of links is cut."""
     reply = {'links': [], 'errors': [], 'truncated': []}
     readers = {
         'link_lists': lambda part: _link_lists(part, backend, backend.site_url),
@@ -216,9 +223,11 @@ def read_library_links(backend, download: Callable[[str, float], bytes], folder_
         except Exception as exc:
             part.fail(exc)
         reply['links'] += part.links
-        reason = part.reason or ('too_slow' if part.timed_out and not part.read else None)
-        if reason and not part.links:
+        reason = part.reason or ('too_slow' if part.timed_out else None)
+        if reason:
             reply['errors'].append({'part': name, 'reason': reason})
-        elif reason or part.cut:
+        # A part that a failure or the time left with nothing has no list to call cut
+        gave_nothing = not part.links and (part.reason or (part.timed_out and not part.read))
+        if (reason or part.cut) and not gave_nothing:
             reply['truncated'].append(name)
     return reply
