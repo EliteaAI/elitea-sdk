@@ -39,8 +39,7 @@ def _status_of(exc: Optional[BaseException]) -> Optional[int]:
         status = getattr(getattr(exc, 'response', None), 'status_code', None) or getattr(exc, 'status', None)
         if status:
             return status
-        # `raise ... from None` says that the error handled before is not the reason
-        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+        exc = exc.__cause__ or exc.__context__
     return None
 
 

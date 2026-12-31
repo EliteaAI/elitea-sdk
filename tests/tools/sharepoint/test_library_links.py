@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 from urllib.parse import unquote
 
 import pytest
@@ -9,6 +10,7 @@ import requests
 from langchain_core.tools import ToolException
 
 from elitea_sdk.runtime.credential_slots import GovernedCredentialError
+from elitea_sdk.runtime.tool_outcome import ToolErrorClass, classify_tool_error, credential_rejected
 from elitea_sdk.runtime.utils.mcp_oauth import McpAuthorizationRequired
 from elitea_sdk.tools.sharepoint import SharepointToolkit, api_wrapper
 from elitea_sdk.tools.sharepoint.authorization_helper import SharepointAuthorizationHelper
@@ -852,6 +854,43 @@ def test_a_listing_refused_by_rest_and_graph_is_an_error_of_the_part_only(site, 
 
     assert result == {'links': PAGE_LINK_ONLY, 'errors': [{'part': 'url_files', 'reason': 'failed'}],
                       'truncated': []}
+
+
+_LIST_TOOLS = [
+    ('get_lists', r'/sites/site/lists$', lambda backend: backend.get_lists()),
+    ('read_list', r'/lists/L0/items', lambda backend: backend.read_list('Team links')),
+    ('get_files_list', r'/sites/site/drives$', lambda backend: backend.get_files_list()),
+]
+
+
+def _refuse_on_rest(rest):
+    rest.lists_status = 401
+    rest.refused.update({'/items': 401, 'basetemplate eq 101': 401})
+
+
+@pytest.mark.parametrize('tool, pattern, call', _LIST_TOOLS, ids=[case[0] for case in _LIST_TOOLS])
+def test_a_graph_timeout_after_rest_refused_is_classified_by_the_graph_failure(site, monkeypatch, tool, pattern, call):
+    _refuse_on_rest(_serve_rest_app(monkeypatch, {}))
+    monkeypatch.setattr(time, 'sleep', lambda seconds: None)  # a listing request is sent again after a timeout
+    site.lists = [('Team links', 'links', [_row(WIKI)])]
+    site.refuse = {pattern: requests.ReadTimeout('no answer')}
+
+    with pytest.raises(ToolException) as raised:
+        call(_rest('app'))
+
+    assert classify_tool_error(raised.value) is ToolErrorClass.INFRASTRUCTURE
+    assert not credential_rejected(raised.value)
+
+
+@pytest.mark.parametrize('tool, pattern, call', _LIST_TOOLS, ids=[case[0] for case in _LIST_TOOLS])
+def test_a_rest_401_without_an_app_secret_is_a_rejected_credential(site, monkeypatch, tool, pattern, call):
+    _refuse_on_rest(_serve_rest(monkeypatch, {}))
+    _no_graph_token(monkeypatch)
+
+    with pytest.raises(ToolException) as raised:
+        call(_rest())
+
+    assert credential_rejected(raised.value)
 
 
 def test_a_listing_that_fell_back_to_graph_reports_the_files_it_skipped(site, monkeypatch):

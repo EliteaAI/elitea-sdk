@@ -60,13 +60,19 @@ class SharepointRestWrapper(BaseSharepointWrapper):
     #  Internal helpers                                                    #
     # ------------------------------------------------------------------ #
 
-    def _cause_of(self, rest_error: Exception) -> Optional[Exception]:
-        """What the error of a failed Graph fallback is chained to.
+    def _cause_of(self, rest_error: Exception, graph_error: Exception) -> Exception:
+        """What the error of a failed Graph fallback is chained to: the Graph failure.
 
-        With an app secret Graph signs in on its own, so the status REST got does not say why the read failed, and
-        a 401 there must not pass for a rejected sign-in.
+        With an app secret Graph signs in on its own, so the handled REST error is taken out from behind the Graph
+        one: its 401 would pass for a rejected sign-in.
         """
-        return None if self._client_secret else rest_error
+        if self._client_secret:
+            link = graph_error
+            while link is not None:
+                if link.__context__ is rest_error:
+                    link.__context__ = None
+                link = link.__cause__ or link.__context__
+        return graph_error
 
     def _graph_helper(self):
         """Return a :class:`SharepointAuthorizationHelper` for fallback calls."""
@@ -206,7 +212,7 @@ class SharepointRestWrapper(BaseSharepointWrapper):
                 logging.error("Graph API fallback failed: %s", graph_e)
                 raise ToolException(
                     f"Cannot read list '{list_title}'. "
-                    f"Check list name and permissions: {base_e} | {graph_e}") from self._cause_of(base_e)
+                    f"Check list name and permissions: {base_e} | {graph_e}") from self._cause_of(base_e, graph_e)
 
     # BaseTemplate values to exclude from get_lists results
     # 101 = Document Library, 119 = Site Pages
@@ -249,7 +255,7 @@ class SharepointRestWrapper(BaseSharepointWrapper):
             except Exception as graph_e:
                 logging.error("Graph API fallback failed: %s", graph_e)
                 raise ToolException(
-                    f"Cannot retrieve lists. Check permissions: {base_e} | {graph_e}") from self._cause_of(base_e)
+                    f"Cannot retrieve lists. Check permissions: {base_e} | {graph_e}") from self._cause_of(base_e, graph_e)
 
     def get_list_columns(self, list_title: str):
         """Get all columns (fields) in a SharePoint list with their metadata.
@@ -558,7 +564,7 @@ class SharepointRestWrapper(BaseSharepointWrapper):
                 logging.error("REST failed: %s | Graph failed: %s", e, graph_e)
                 raise ToolException(
                     f"Can not get files. Please, double check folder name and "
-                    f"read permissions: {e} and {graph_e}") from self._cause_of(e)
+                    f"read permissions: {e} and {graph_e}") from self._cause_of(e, graph_e)
 
     def read_file(self, path: str, is_capture_image: bool = False,
                   page_number: Optional[int] = None, sheet_name: Optional[str] = None,
