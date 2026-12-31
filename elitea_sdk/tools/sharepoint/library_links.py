@@ -135,12 +135,14 @@ def _url_files(part: _Part, backend, download: Callable[[str, float], bytes], fo
         stop_when_out_of_time()
 
     def on_gap(reason: str) -> None:
-        nonlocal unlisted
+        nonlocal skipped, unlisted
         if reason.startswith(_FILE_LIMIT_GAP):
             part.cut = True
+        elif reason.startswith(_FALLBACK_GAP):
+            # A fallback lists everything again, so nothing of the first listing counts
+            skipped, unlisted = 0, False
         else:
-            # A fallback lists everything again, so what the first listing missed does not count
-            unlisted = not reason.startswith(_FALLBACK_GAP)
+            unlisted = True
         # The REST backend reports a gap before it lists a second time, also after it caught the stop itself
         stop_when_out_of_time()
 

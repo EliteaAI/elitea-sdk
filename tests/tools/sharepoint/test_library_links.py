@@ -592,6 +592,19 @@ def test_a_folder_missed_by_a_replaced_listing_is_no_error(site, monkeypatch):
     assert _url_files_outcome(result) == ([], False)
 
 
+def test_files_of_a_replaced_listing_do_not_count_towards_the_file_limit(site, monkeypatch):
+    monkeypatch.setattr(api_wrapper, 'DEFAULT_LIMIT_FILES', 3)
+    _serve_rest_app(monkeypatch, {'a.url': _shortcut(JIRA), 'b.docx': b''})
+    site.files = {'a.docx': b'', 'b.docx': b''}
+    site.drives.append({'id': 'd2', 'name': 'Archive', 'webUrl': f'{SITE}/Archive'})
+    site.refuse = {'/drives/d2/root': ValueError('no listing')}
+
+    result = _links(_rest('app'), folder_name='Team Docs')
+
+    assert _urls(result) == [JIRA]
+    assert _url_files_outcome(result) == ([], False)
+
+
 def test_site_pages_need_graph_access(site, monkeypatch):
     _serve_rest(monkeypatch, {'a.url': _shortcut(JIRA)})
 
