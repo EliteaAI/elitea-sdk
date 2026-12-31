@@ -20,6 +20,9 @@ READABLE_EXTENSIONS = ('.pdf', '.docx', '.pptx', '.xlsx')
 MAX_FILE_BYTES = 50 * 1024 * 1024
 MAX_UNPACKED_BYTES = 200 * 1024 * 1024
 MAX_LINKS_PER_FILE = 500
+MAX_URL_CHARS = 4096  # one reply carries up to MAX_LINKS_PER_FILE addresses of each file
+MAX_SHEET_NAME_CHARS = 255  # repeated on every link of the sheet
+MAX_KEPT_ITEMS = 100_000  # elements, shared formulas or open field parts of an Office part held at once
 
 _CHUNK_BYTES = 1 << 16
 _COMPOUND_FILE = bytes.fromhex('d0cf11e0a1b11ae1')
@@ -45,7 +48,7 @@ def _check_deadline(deadline: Optional[float]) -> None:
 
 
 def _is_web(url: str) -> bool:
-    if re.search(r'[\x00-\x1f\x7f]', url):
+    if len(url) > MAX_URL_CHARS or re.search(r'[\x00-\x1f\x7f]', url):
         return False
     try:
         parts = urlsplit(url)
@@ -141,6 +144,8 @@ class _Elements(_XmlReader):
 
     def opened(self, name, attributes):
         if name == self.element:
+            if len(self.found) >= MAX_KEPT_ITEMS:
+                raise _Unreadable('too_large')
             self.found.append(attributes)
 
 
@@ -181,6 +186,7 @@ class _WordPart(_XmlReader):
         self.addresses = addresses
         self.links = links
         self.fields = []  # per open field the pieces of its instruction, or None once it is read
+        self.kept = 0  # open fields and the instruction pieces they hold
         self.around = None  # address of the hyperlink that holds the current elements
         self.in_drawing_properties = False
 
@@ -200,16 +206,25 @@ class _WordPart(_XmlReader):
         elif name == 'fldChar':
             mark = attributes.get('fldCharType')
             if mark == 'begin':
+                self._count_kept()
                 self.fields.append([])
             elif self.fields:  # 'separate' or 'end': the instruction is complete
                 if self.fields[-1] is not None:
                     self._read_field(''.join(self.fields[-1]))
+                    self.kept -= len(self.fields[-1])
                     self.fields[-1] = None
                 if mark == 'end':
                     self.fields.pop()
+                    self.kept -= 1
+
+    def _count_kept(self) -> None:
+        self.kept += 1
+        if self.kept > MAX_KEPT_ITEMS:
+            raise _Unreadable('too_large')
 
     def closed(self, name, text):
         if name == 'instrText' and self.fields and self.fields[-1] is not None:
+            self._count_kept()
             self.fields[-1].append(text)
         elif name == 'hyperlink':
             self.around = None
@@ -316,11 +331,18 @@ class _Sheet(_XmlReader):
         elif name == 'f' and self.formula is not None:
             urls = [url.replace('""', '"') for url in _FORMULA_URL.findall(text)]
             if self.formula.get('t') == 'shared':  # the cells that share a formula carry no text of their own
-                urls = self.shared.setdefault(self.formula.get('si'), urls) if text else \
-                    self.shared.get(self.formula.get('si'), [])
+                urls = self._shared_urls(self.formula.get('si'), text, urls)
             for url in urls:
                 self._keep(self.row, self.column, url, 'formula')
             self.formula = None
+
+    def _shared_urls(self, index: Optional[str], text: str, urls: list) -> list:
+        """The addresses of a shared formula: the cell that has the text sets them for the others."""
+        if not text:
+            return self.shared.get(index, [])
+        if index not in self.shared and len(self.shared) >= MAX_KEPT_ITEMS:
+            raise _Unreadable('too_large')
+        return self.shared.setdefault(index, urls)
 
     def _keep(self, row: int, column: int, url: str, kind: str) -> None:
         key = (row, column, url.strip())
@@ -330,6 +352,7 @@ class _Sheet(_XmlReader):
 
 def _read_xlsx(archive: zipfile.ZipFile, links: _Links, deadline: Optional[float]) -> None:
     for part, name in _listed_parts(archive, 'sheet', deadline):
+        name = name and name[:MAX_SHEET_NAME_CHARS]
         sheet = _parse(archive, part, _Sheet(_addresses(_relations(archive, part, deadline))), deadline)
         # The hyperlinks of a sheet come behind all its cells
         for (_, _, url), kind in sorted(sheet.cells.items(), key=lambda item: item[0][:2]):
@@ -352,7 +375,6 @@ def _without_punctuation(url: str) -> str:
 
 def _read_pdf(content: bytes, links: _Links, deadline: Optional[float]) -> None:
     import pymupdf  # tools extra: the module still loads without it
-    from ...runtime.langchain.document_loaders.EliteAPDFLoader import page_links
 
     try:
         with pymupdf.open(stream=content, filetype='pdf') as document:
@@ -362,13 +384,17 @@ def _read_pdf(content: bytes, links: _Links, deadline: Optional[float]) -> None:
                 raise _Unreadable('corrupt')
             for number, page in enumerate(document, start=1):
                 _check_deadline(deadline)
-                found = [(area, url, 'hyperlink') for area, url, _ in page_links(page)]
+                # Not the page_links of the PDF loader: it compares each link with each word, with no deadline
+                found = [(link['from'], link['uri'], 'hyperlink') for link in page.get_links() if 'uri' in link]
                 areas = [area for area, _, _ in found]
                 for word in page.get_text('words'):
+                    _check_deadline(deadline)
+                    if not (urls := _TYPED_URL.findall(word[4])):
+                        continue
                     # Link areas are on the page as shown; word boxes are on the page before its rotation
                     box = pymupdf.Rect(word[:4]) * page.rotation_matrix
                     if not any((box.tl + box.br) / 2 in area for area in areas):  # else it is the text of a link
-                        found += [(box, _without_punctuation(url), 'text') for url in _TYPED_URL.findall(word[4])]
+                        found += [(box, _without_punctuation(url), 'text') for url in urls]
                 for _, url, kind in sorted(found, key=lambda item: (round(item[0].y0 + item[0].y1), item[0].x0)):
                     links.add(url, kind, page=number)
     except (pymupdf.FileDataError, pymupdf.mupdf.FzErrorFormat, pymupdf.mupdf.FzErrorSyntax) as error:

@@ -107,8 +107,9 @@ def _sheet(cells, hyperlinks='') -> str:
             f'<hyperlinks>{hyperlinks}</hyperlinks></worksheet>')
 
 
-def _workbook(sheet_xml, relations=()) -> bytes:
-    book = f'<workbook xmlns="{S}" xmlns:r="{R}"><sheets><sheet name="Data" sheetId="1" r:id="s1"/></sheets></workbook>'
+def _workbook(sheet_xml, relations=(), name='Data') -> bytes:
+    book = (f'<workbook xmlns="{S}" xmlns:r="{R}"><sheets><sheet name="{name}" sheetId="1" r:id="s1"/></sheets>'
+            '</workbook>')
     return _package('xl/workbook.xml', {'xl/workbook.xml': book, 'xl/worksheets/sheet1.xml': sheet_xml}, {
         'xl/workbook.xml': [('s1', 'worksheet', 'worksheets/sheet1.xml', False)],
         'xl/worksheets/sheet1.xml': list(relations),
@@ -505,3 +506,88 @@ def test_an_unexpected_error_is_failed_and_logs_no_file_value(monkeypatch, caplo
     assert result == {'links': [], 'truncated': False, 'error': 'failed'}
     assert 'RuntimeError' in caplog.text
     assert 'secret-plan' not in caplog.text and PAGE not in caplog.text
+
+
+@pytest.mark.parametrize('extension', TYPES)
+def test_an_address_over_the_length_limit_is_left_out(extension):
+    longest = f'{OTHER}/'.ljust(4096, 'a')
+    content = _build(extension, [('longest', longest), ('longer', longest + 'a'), ('short', PAGE)])
+
+    assert _urls(read_document_links(f'a.{extension}', content)) == [longest, PAGE]
+
+
+def test_a_sheet_name_over_the_length_limit_is_cut():
+    rows = f'<row r="1"><c r="A1"><f>HYPERLINK("{PAGE}")</f></c></row>'
+
+    at_limit = read_document_links('a.xlsx', _workbook(_sheet(rows), name='ы' * 255))
+    over_limit = read_document_links('a.xlsx', _workbook(_sheet(rows), name='ы' * 300))
+
+    assert [link['sheet'] for link in at_limit['links'] + over_limit['links']] == ['ы' * 255] * 2
+
+
+def test_a_deadline_that_passes_inside_a_pdf_page_stops_the_read(monkeypatch):
+    content = _typed_pdf([f'{PAGE} and many other words of one page'])
+    ticks = iter([0.0, 0.0])  # in time at the start and at the page, late among its words
+    monkeypatch.setattr(document_links.time, 'monotonic', lambda: next(ticks, 100.0))
+
+    result = read_document_links('a.pdf', content, deadline=10.0)
+
+    assert result == {'links': [], 'truncated': False, 'error': 'too_slow'}
+
+
+TOO_LARGE = {'links': [], 'truncated': False, 'error': 'too_large'}
+
+
+def _field_mark(kind):
+    return f'<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>'
+
+
+def _field_piece(text):
+    return f'<w:r><w:instrText xml:space="preserve">{text}</w:instrText></w:r>'
+
+
+def _word_file(body):
+    return _package('word/document.xml', {'word/document.xml': _word(f'<w:p>{body}</w:p>')})
+
+
+BEGIN, PIECE = _field_mark('begin'), _field_piece('a')
+
+
+@pytest.mark.parametrize('within, over', [
+    (BEGIN * 3, BEGIN * 4),
+    (BEGIN + PIECE * 2, BEGIN + PIECE * 3),
+    (BEGIN + PIECE + BEGIN, (BEGIN + PIECE) * 2),
+], ids=['open fields', 'pieces of one field', 'pieces of nested fields'])
+def test_a_word_file_with_too_many_open_field_parts_is_too_large(within, over, monkeypatch):
+    monkeypatch.setattr(document_links, 'MAX_KEPT_ITEMS', 3)
+
+    assert read_document_links('a.docx', _word_file(within))['error'] is None
+    assert read_document_links('a.docx', _word_file(over)) == TOO_LARGE
+
+
+def test_fields_that_are_closed_do_not_count_against_the_limit(monkeypatch):
+    monkeypatch.setattr(document_links, 'MAX_KEPT_ITEMS', 3)
+    field = BEGIN + _field_piece(f'HYPERLINK {PAGE}') + _field_mark('separate') + _field_mark('end')
+
+    assert _urls(read_document_links('a.docx', _word_file(field * 10))) == [PAGE] * 10
+
+
+def test_a_part_with_too_many_listed_elements_is_too_large(monkeypatch):
+    monkeypatch.setattr(document_links, 'MAX_KEPT_ITEMS', 3)
+
+    def book(count):
+        return _workbook(_sheet(''), [(f'h{number}', 'hyperlink', PAGE, True) for number in range(count)])
+
+    assert _urls(read_document_links('a.xlsx', book(3))) == []
+    assert read_document_links('a.xlsx', book(4)) == TOO_LARGE
+
+
+def test_a_sheet_with_too_many_shared_formulas_is_too_large(monkeypatch):
+    monkeypatch.setattr(document_links, 'MAX_KEPT_ITEMS', 3)
+
+    def book(numbers):
+        cells = ''.join(f'<c><f t="shared" si="{number}">HYPERLINK("{PAGE}")</f></c>' for number in numbers)
+        return _workbook(_sheet(f'<row r="1">{cells}</row>'))
+
+    assert len(_urls(read_document_links('a.xlsx', book([0, 1, 2, 2])))) == 4
+    assert read_document_links('a.xlsx', book([0, 1, 2, 3])) == TOO_LARGE
