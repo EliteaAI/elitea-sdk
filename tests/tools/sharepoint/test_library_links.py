@@ -58,6 +58,7 @@ class Site:
         self.files = {}  # name -> content, a status or an error
         self.pages = []  # (title, parts)
         self.folders = []  # raw items of the library root, beside the files
+        self.next_page = None  # the link to a second page of a folder listing
         self.drives = [{'id': 'd1', 'name': 'Documents', 'webUrl': f'{SITE}/Shared%20Documents'}]
         self.refuse, self.seconds, self.urls = {}, {}, []
 
@@ -97,7 +98,8 @@ class Site:
         if path == '/sites/site/drives':
             return {'value': self.drives}
         if path.endswith('/children'):
-            return {'value': [{'id': f'f{number}', 'name': name, 'file': {}, 'webUrl': self.file_url(name),
+            more = {'@odata.nextLink': self.next_page} if self.next_page else {}
+            return {**more, 'value': [{'id': f'f{number}', 'name': name, 'file': {}, 'webUrl': self.file_url(name),
                                'parentReference': {'path': '/drives/d1/root:'}}
                               for number, name in enumerate(self.files)] + self.folders}
         if path == '/sites/site/pages/microsoft.graph.sitePage':
@@ -463,10 +465,15 @@ class Sharepoint:
         self.files, self.rows = files, rows  # files: name -> content; rows: the items of the link list
         self.urls = []
         self.closed_folder = False  # the library has a subfolder that refuses to be listed
+        self.libraries = [('Shared_x0020_Documents', 'Documents')]
+        self.refused = {}  # part of a listing URL -> status
 
     def get(self, url, **kwargs):
         self.urls.append(unquote(url).lower())
         path = unquote(url).lower()
+        for part, status in self.refused.items():
+            if part in path and not path.endswith('$value'):
+                return _response(url, status)
         if '/shared documents/closed' in path:
             return _response(url, 403)
         if path.endswith('$value'):
@@ -477,7 +484,8 @@ class Sharepoint:
         if 'getbytitle' in path:
             return self._json(url, {'Title': 'Team links', 'Id': 'L0', 'BaseTemplate': 103})
         if 'basetemplate eq 101' in path:
-            return self._json(url, {'results': [{'EntityTypeName': 'Shared_x0020_Documents', 'Title': 'Documents'}]})
+            return self._json(url, {'results': [{'EntityTypeName': name, 'Title': title}
+                                                for name, title in self.libraries]})
         if re.search(r'/lists(\?|$)', path):
             return self._json(url, {'results': [{'Title': 'Team links', 'Id': 'L0', 'BaseTemplate': 103}]})
         if re.search(r'/folders(\?|$)', path):
@@ -581,14 +589,15 @@ def test_a_listing_that_fell_back_to_rest_is_no_error_and_no_cut(site, monkeypat
     assert _url_files_outcome(result) == ([], False)
 
 
-def test_a_folder_missed_by_a_replaced_listing_is_no_error(site, monkeypatch):
-    _serve_rest_app(monkeypatch, {'a.url': _shortcut(JIRA)})
+@pytest.mark.parametrize('files, urls', [({'a.url': _shortcut(JIRA)}, [JIRA]), ({}, [])])
+def test_a_folder_missed_by_a_replaced_listing_is_no_error(site, monkeypatch, files, urls):
+    _serve_rest_app(monkeypatch, files)
     site.drives.append({'id': 'd2', 'name': 'Archive', 'webUrl': f'{SITE}/Archive'})
     site.refuse = {'/drives/d1/root': 404, '/drives/d2/root': ValueError('no listing')}
 
     result = _links(_rest('app'), folder_name='Team Docs')
 
-    assert _urls(result) == [JIRA]
+    assert _urls(result) == urls
     assert _url_files_outcome(result) == ([], False)
 
 
@@ -603,6 +612,132 @@ def test_files_of_a_replaced_listing_do_not_count_towards_the_file_limit(site, m
 
     assert _urls(result) == [JIRA]
     assert _url_files_outcome(result) == ([], False)
+
+
+NOT_HERE = ': the folder is not in this library'
+
+
+@pytest.fixture(params=['graph', 'rest'])
+def listing(request):
+    return request.param
+
+
+def _two_libraries(site, monkeypatch, listing, files):
+    """The libraries Documents and Archive, listed by Graph or by REST, with `files` in Documents/Team Docs."""
+    # Graph names a file under its folder, the REST fake names every file under the library
+    folder = 'Team Docs/' if listing == 'graph' else ''
+    rest = _serve_rest_app(monkeypatch, {f'{folder}{name}': content for name, content in files.items()})
+    rest.libraries.append(('Archive', 'Archive'))
+    site.files = {name: b'' for name in files}
+    site.drives.append({'id': 'd2', 'name': 'Archive', 'webUrl': f'{SITE}/Archive'})
+    if listing == 'rest':
+        site.refuse[r'/sites/site/drives$'] = 404
+    return rest
+
+
+def _refuse_archive_folder(site, rest, listing, status=404):
+    if listing == 'graph':
+        site.refuse['/drives/d2/root:'] = status
+    else:
+        rest.refused['archive/team docs'] = status
+
+
+@pytest.mark.parametrize('files, urls', [({'a.url': _shortcut(JIRA)}, [JIRA]), ({'note.docx': b''}, [])])
+def test_a_folder_in_one_of_two_libraries_is_no_error(site, monkeypatch, listing, files, urls):
+    _refuse_archive_folder(site, _two_libraries(site, monkeypatch, listing, files), listing)
+
+    result = _links(_rest('app'), folder_name='Team Docs')
+
+    assert _url_files_outcome(result) == ([], False)
+    assert _urls(result) == urls
+
+
+def test_a_folder_in_no_library_is_an_error_of_the_part(site, monkeypatch, listing):
+    rest = _two_libraries(site, monkeypatch, listing, {})
+    _refuse_archive_folder(site, rest, listing)
+    if listing == 'graph':
+        site.refuse['/drives/d1/root:'] = 404
+    else:
+        rest.refused['shared documents/team docs'] = 404
+
+    result = _links(_rest('app'), folder_name='Team Docs')
+
+    assert _url_files_outcome(result) == ([{'part': 'url_files', 'reason': 'failed'}], False)
+
+
+def test_a_folder_refused_in_one_library_is_an_error_of_the_part(site, monkeypatch, listing):
+    rest = _two_libraries(site, monkeypatch, listing, {'a.url': _shortcut(JIRA)})
+    _refuse_archive_folder(site, rest, listing, 403)
+
+    result = _links(_rest('app'), folder_name='Team Docs')
+
+    assert _urls(result) == [JIRA]
+    assert _url_files_outcome(result) == ([{'part': 'url_files', 'reason': 'failed'}], True)
+
+
+def test_a_subfolder_that_is_not_found_is_an_error_of_the_part(site, monkeypatch, listing):
+    rest = _two_libraries(site, monkeypatch, listing, {'a.url': _shortcut(JIRA)})
+    _refuse_archive_folder(site, rest, listing)
+    if listing == 'graph':
+        site.folders = [{'id': 'c', 'name': 'Closed', 'folder': {}}]
+        site.refuse['/Closed:/children'] = 404
+    else:
+        rest.closed_folder = True
+        rest.refused['documents/closed'] = 404
+
+    result = _links(_rest('app'), folder_name='Team Docs')
+
+    assert _urls(result) == [JIRA]
+    assert _url_files_outcome(result) == ([{'part': 'url_files', 'reason': 'failed'}], True)
+
+
+def test_a_named_library_without_the_folder_is_an_error_of_the_part(site, monkeypatch):
+    rest = _two_libraries(site, monkeypatch, 'rest', {'a.url': _shortcut(JIRA)})
+    # A name can be the title of one library and the URL name of another, so two libraries are listed
+    rest.libraries = [('Shared_x0020_Documents', 'Archive'), ('Archive', 'Old')]
+    rest.refused['archive/team docs'] = 404
+
+    result = _links(_rest('app'), folder_name='Team Docs', form_name='Archive')
+
+    assert _urls(result) == [JIRA]
+    assert _url_files_outcome(result) == ([{'part': 'url_files', 'reason': 'failed'}], True)
+
+
+def test_other_callers_still_see_a_gap_for_a_library_without_the_folder(site, monkeypatch, listing):
+    _refuse_archive_folder(site, _two_libraries(site, monkeypatch, listing, {}), listing)
+    gaps = []
+
+    _rest('app').get_files_list('Team Docs', 100, on_listing_gap=gaps.append)
+
+    expected = {'graph': [f'a folder page could not be read{NOT_HERE}'],
+                'rest': ['the listing fell back from Graph to REST', f'a folder could not be read{NOT_HERE}']}
+    assert gaps == expected[listing]
+
+
+def test_a_library_root_that_is_not_found_is_a_plain_gap(site, monkeypatch, listing):
+    rest = _two_libraries(site, monkeypatch, listing, {})
+    gaps = []
+
+    if listing == 'graph':
+        site.refuse['/drives/d2/root/children'] = 404
+        _rest('app')._graph_helper().get_files_list(SITE, on_listing_gap=gaps.append)
+    else:
+        rest.refused['archive'] = 404
+        _rest('app').get_files_list(limit_files=100, on_listing_gap=gaps.append)
+
+    assert gaps == [{'graph': 'a folder page could not be read', 'rest': 'a folder could not be read'}[listing]]
+
+
+def test_a_later_page_that_is_not_found_is_a_plain_gap(site, monkeypatch):
+    _two_libraries(site, monkeypatch, 'graph', {})
+    site.drives = site.drives[:1]
+    site.next_page = f'{GRAPH}/next-page'
+    site.refuse['/next-page'] = 404
+    gaps = []
+
+    _rest('app').get_files_list('Team Docs', 100, on_listing_gap=gaps.append)
+
+    assert gaps == ['a folder page could not be read']
 
 
 def test_site_pages_need_graph_access(site, monkeypatch):

@@ -7,6 +7,7 @@ from urllib.parse import quote, urljoin
 from langchain_core.tools import ToolException
 
 from . import document_links
+from .authorization_helper import FOLDER_NOT_IN_LIBRARY
 from .graph_wrapper import SharepointGraphWrapper
 from .library_metadata import _segment
 from .site_pages import MAX_LINKS_PER_PAGE, SitePagesSettings, _Walk, read_page_content
@@ -20,7 +21,8 @@ MAX_LIST_ROWS = 5000
 MAX_URL_FILES = 500
 # Graph names the template of a Links list, REST numbers it
 LINK_LIST_TEMPLATES = ('links', '103')
-# How the backends start the text of a listing gap that is no failure; any other gap is something not listed
+# How the backends start the text of a listing gap that is no failure; any other gap is something not listed,
+# unless it is a folder that only some libraries have
 _FILE_LIMIT_GAP = 'the file limit'
 _FALLBACK_GAP = 'the listing fell back'
 
@@ -123,7 +125,7 @@ def _shortcut_url(content: bytes) -> str:
 
 def _url_files(part: _Part, backend, download: Callable[[str, float], bytes], folder_name: Optional[str],
                form_name: Optional[str], listing_limit: int) -> None:
-    skipped, unlisted = 0, False
+    skipped, unlisted, absent = 0, False, False
 
     def stop_when_out_of_time() -> None:
         if part.out_of_time():
@@ -135,12 +137,14 @@ def _url_files(part: _Part, backend, download: Callable[[str, float], bytes], fo
         stop_when_out_of_time()
 
     def on_gap(reason: str) -> None:
-        nonlocal skipped, unlisted
+        nonlocal skipped, unlisted, absent
         if reason.startswith(_FILE_LIMIT_GAP):
             part.cut = True
         elif reason.startswith(_FALLBACK_GAP):
             # A fallback lists everything again, so nothing of the first listing counts
-            skipped, unlisted = 0, False
+            skipped, unlisted, absent = 0, False, False
+        elif reason.endswith(FOLDER_NOT_IN_LIBRARY):
+            absent = True
         else:
             unlisted = True
         # The REST backend reports a gap before it lists a second time, also after it caught the stop itself
@@ -148,7 +152,8 @@ def _url_files(part: _Part, backend, download: Callable[[str, float], bytes], fo
 
     rows = backend.get_files_list(folder_name, listing_limit, form_name, ['.url'], None,
                                   on_file_skipped=on_skipped, on_listing_gap=on_gap)
-    if unlisted:
+    # A folder named without its library is looked for in each one, so it is enough that one of them gave a file
+    if unlisted or absent and (form_name or not (rows or skipped)):
         part.reason = 'failed'
     # The REST listing applies its limit before the name filter, and reports no gap when that cuts it
     cut_before_filter = not isinstance(backend, SharepointGraphWrapper) and len(rows) + skipped >= listing_limit

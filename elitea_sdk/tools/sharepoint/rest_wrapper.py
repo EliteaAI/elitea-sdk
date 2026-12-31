@@ -14,6 +14,7 @@ from typing import Callable, List, Optional
 
 from langchain_core.tools import ToolException
 
+from .authorization_helper import FOLDER_NOT_IN_LIBRARY
 from .base_wrapper import BaseSharepointWrapper
 from .utils import decode_sharepoint_string
 from ...runtime.langchain.document_loaders.image_cache import ImageDescriptionCache
@@ -147,7 +148,12 @@ class SharepointRestWrapper(BaseSharepointWrapper):
                             "[SP-REST][BFS] skipping %r — %s: %s",
                             futures[future], type(e).__name__, e)
                         if on_listing_gap:
-                            on_listing_gap("a folder could not be read")
+                            gap = "a folder could not be read"
+                            status = getattr(getattr(e, 'response', None), 'status_code', None)
+                            # A start folder with no "/" is the library itself, not a folder in it
+                            if status == 404 and futures[future] == root_folder_url and '/' in root_folder_url:
+                                gap += FOLDER_NOT_IN_LIBRARY
+                            on_listing_gap(gap)
 
         _total = time.perf_counter() - _t_start
         logging.info(

@@ -15,6 +15,10 @@ from .file_filters import (
 )
 from .graph_retry import send_with_retry
 
+# Ends the gap text of a start folder that a library does not have, so a caller that looks in every library can tell
+# it from a folder that could not be read
+FOLDER_NOT_IN_LIBRARY = ': the folder is not in this library'
+
 
 class SharepointAuthorizationHelper:
 
@@ -178,7 +182,12 @@ class SharepointAuthorizationHelper:
                 while next_link:
                     response = send_with_retry(lambda url=next_link: requests.get(url, headers=headers, timeout=60))
                     if response.status_code != 200:
-                        _report_gap("a folder page could not be read")
+                        gap = "a folder page could not be read"
+                        # Only the first page of the start folder shows that this library has no such folder
+                        if (response.status_code == 404 and next_link == url
+                                and parent_folder and parent_folder == sub_folder):
+                            gap += FOLDER_NOT_IN_LIBRARY
+                        _report_gap(gap)
                         break
                     files_json = response.json()
                     if "value" not in files_json:
