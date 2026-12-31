@@ -16,7 +16,8 @@ import posixpath
 import re
 import threading
 import time
-from urllib.parse import quote, urlparse
+from functools import partial
+from urllib.parse import quote, unquote, urlparse
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, Literal, Optional, Generator, List, Any
 
@@ -763,10 +764,31 @@ def _wait_limit(deadline: float) -> float:
     return max(min(60, deadline - time.monotonic()), 1)
 
 
-def _stream_from_graph(graph: SharepointGraphWrapper, path: str, sink: _DownloadBuffer, deadline: float) -> None:
+class _LinkReads:
+    """What one link tool call asks Graph for once, however many files it reads."""
+
+    def __init__(self):
+        self.fallback = None  # the Graph wrapper of the app credential, for files the REST service refuses
+        self.no_fallback = False
+        self.drive_ids = None  # the document libraries of the site
+
+
+def _stream_from_graph(graph: SharepointGraphWrapper, path: str, sink: _DownloadBuffer, deadline: float,
+                       reads: _LinkReads) -> None:
+    # A '..' segment would move the request to another item than the path names
+    if '..' in unquote(path).split('/'):
+        raise _DownloadStopped('denied')
     match = re.match(r'/?drives/([^/]+)/root:/(.*)', path)
     if match:
         drive_id, relative = match.groups()
+        # The sign-in can reach more than this site, so only the libraries of the site are read
+        if reads.drive_ids is None:
+            reads.drive_ids = graph._site_drive_ids()
+        if drive_id not in reads.drive_ids:
+            raise _DownloadStopped('denied')
+        # A listed path can give the folder percent-encoded, as Graph reports it; the file name is as it is
+        folder, slash, name = relative.rpartition('/')
+        relative = unquote(folder) + slash + name
     else:
         matches = graph._resolve_drive_and_folder(path)
         # As read_document: a bare path present in several libraries means the default one
@@ -1089,11 +1111,12 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 or not all(isinstance(path, str) for path in paths)):
             raise ToolException(f"Pass 1 to {MAX_LINK_PATHS} file paths.")
         deadline = time.monotonic() + LINKS_TIME_BUDGET
+        download = partial(self._download_for_links, _LinkReads())
         documents, unread = [], []
         for index, path in enumerate(paths):
             result = None
             if not index or time.monotonic() < deadline:
-                result = self._links_of_file(path, deadline)
+                result = self._links_of_file(path, deadline, download)
             # Only the first file had the whole budget: a later one that ran out is read again, not reported as slow
             if result is None or index and result['error'] == 'too_slow':
                 unread = paths[index:]
@@ -1101,12 +1124,13 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             documents.append({'path': path, **result})
         return {'documents': documents, 'unread': unread}
 
-    def _links_of_file(self, path: str, deadline: float) -> Dict[str, Any]:
+    def _links_of_file(self, path: str, deadline: float,
+                       download: Callable[[str, float], bytes]) -> Dict[str, Any]:
         no_links = {'links': [], 'truncated': False}
         if posixpath.splitext(path)[1].lower() not in document_links.READABLE_EXTENSIONS:
             return {**no_links, 'error': 'unsupported'}
         try:
-            content = self._download_for_links(path, deadline)
+            content = download(path, deadline)
         except _DownloadStopped as stop:
             return {**no_links, 'error': str(stop)}
         except (McpAuthorizationRequired, GovernedCredentialError):
@@ -1121,7 +1145,7 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             return {**no_links, 'error': code or ('too_slow' if time.monotonic() >= deadline else 'failed')}
         return document_links.read_document_links(path, content, deadline)
 
-    def _download_for_links(self, path: str, deadline: float) -> bytes:
+    def _download_for_links(self, reads: _LinkReads, path: str, deadline: float) -> bytes:
         backend, sink = self._backend, _DownloadBuffer(deadline)
         if not isinstance(backend, SharepointGraphWrapper):
             try:
@@ -1133,12 +1157,16 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 # The same fallback as read_document: Graph with the app credential, where there is one
                 if not backend._client_secret:
                     raise
-                try:
-                    token, _ = backend._graph_helper().generate_token_and_site_id(backend.site_url)
-                except Exception:
+                if reads.fallback is None and not reads.no_fallback:
+                    try:
+                        token, _ = backend._graph_helper().generate_token_and_site_id(backend.site_url)
+                        reads.fallback = SharepointGraphWrapper(backend.site_url, token, [])
+                    except Exception:
+                        reads.no_fallback = True
+                if reads.no_fallback:
                     raise exc from None
-            backend, sink = SharepointGraphWrapper(backend.site_url, token, []), _DownloadBuffer(deadline)
-        _stream_from_graph(backend, path, sink, deadline)
+            backend, sink = reads.fallback, _DownloadBuffer(deadline)
+        _stream_from_graph(backend, path, sink, deadline, reads)
         return sink.getvalue()
 
     @tool_group('read')
@@ -1149,8 +1177,9 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         parts not read in full after a failure or a time cut, and 'truncated': the parts that have more than was
         returned."""
         self._sync_backend_context()
+        download = partial(self._download_for_links, _LinkReads())
         return library_links.read_library_links(
-            self._backend, self._download_for_links, folder_name, form_name, DEFAULT_LIMIT_FILES)
+            self._backend, download, folder_name, form_name, DEFAULT_LIMIT_FILES)
 
     @tool_group('read')
     def read_file(self, path: str,

@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from elitea_sdk.runtime.credential_slots import GovernedCredentialError
 from elitea_sdk.runtime.utils.mcp_oauth import McpAuthorizationRequired
-from elitea_sdk.tools.sharepoint import SharepointToolkit, api_wrapper, document_links
+from elitea_sdk.tools.sharepoint import SharepointToolkit, api_wrapper, document_links, library_links
 from elitea_sdk.tools.sharepoint.authorization_helper import SharepointAuthorizationHelper
 from elitea_sdk.tools.sharepoint.graph_wrapper import SharepointGraphWrapper
 from elitea_sdk.tools.sharepoint.rest_wrapper import SharepointRestWrapper
@@ -65,11 +65,12 @@ class Graph:
     """Graph as `requests.get` sees it. A file is bytes, a Body, (body, headers), a status, an error or a call."""
 
     def __init__(self):
-        self.files, self.urls, self.waits = {}, [], []
+        self.files, self.urls, self.waits, self.lookups = {}, [], [], []
         self.drives = [{'id': 'd1', 'name': 'Documents', 'webUrl': f'{SITE}/Shared%20Documents'}]
 
     def get(self, url, **kwargs):
         if not url.endswith(':/content'):
+            self.lookups.append(url)
             answers = {f'{GRAPH}/sites/example.sharepoint.com:/sites/Docs': {'id': 'site'},
                        f'{GRAPH}/sites/site/drives': {'value': self.drives},
                        f'{GRAPH}/sites/site/drive': {'id': 'd1'}}
@@ -433,3 +434,95 @@ def test_a_rest_file_over_the_size_limit_is_not_downloaded_again(sharepoint, mon
 
     assert _errors(_read([REST_PATH], _rest('app'))) == ['too_large']
     assert sharepoint.downloads == 1
+
+
+def _count_tokens(monkeypatch, fails=False):
+    asked = []
+
+    def token(self, site_url):
+        asked.append(site_url)
+        if fails:
+            raise RuntimeError('no token')
+        return 'graph-tok', 'site'
+
+    monkeypatch.setattr(SharepointAuthorizationHelper, 'generate_token_and_site_id', token)
+    return asked
+
+
+@pytest.mark.parametrize('backend', ['graph', 'rest'])
+@pytest.mark.parametrize('path', [
+    '/drives/other/root:/a.docx', '/drives/d1/root:/../a.docx', '/drives/d1/root:/x/%2e%2e/a.docx',
+    '/drives/d1/root:/x%2F..%2Fa.docx', '/drives/../root:/a.docx', '/sites/Docs/Shared Documents/../a.docx',
+    '/sites/Docs/Shared Documents/%2E%2E/a.docx'])
+def test_a_path_outside_the_libraries_of_the_site_is_denied_with_no_download(
+        sharepoint, graph, monkeypatch, path, backend):
+    sharepoint.status = 403
+    graph.files = {'a.docx': DOCX}
+    _count_tokens(monkeypatch)
+
+    assert _errors(_read([path], _rest('app') if backend == 'rest' else None)) == ['denied']
+    assert graph.urls == []
+
+
+def test_a_list_of_libraries_that_is_refused_gives_no_download(graph):
+    graph.files = {'a.docx': DOCX}
+    backend = SharepointGraphWrapper(SITE, 'tok', ['Files.Read'])
+
+    def refused():
+        _response(f'{GRAPH}/sites/site/drives', 403).raise_for_status()
+
+    backend._site_drive_ids = refused
+
+    assert _errors(_read([_path('a.docx')], backend)) == ['denied']
+    assert graph.urls == []
+
+
+def test_the_libraries_of_the_site_are_listed_once_for_a_call(graph):
+    graph.files = {'a.docx': DOCX}
+
+    assert _errors(_read([_path('a.docx')] * 2)) == [None, None]
+    assert graph.lookups.count(f'{GRAPH}/sites/site/drives') == 1
+
+
+def test_only_the_folder_of_a_listed_path_is_decoded_for_the_request(graph):
+    graph.files = {'Team Docs/a..%20b.docx': DOCX}
+
+    assert _errors(_read([_path('Team%20Docs/a..%20b.docx')])) == [None]
+    assert graph.urls == [f'{GRAPH}/drives/d1/root:/Team%20Docs/a..%2520b.docx:/content']
+
+
+def test_a_twice_encoded_dot_segment_is_never_decoded_into_one(graph):
+    graph.files = {'%2e%2e/a.docx': DOCX}
+
+    result = _read([_path('%252e%252e/a.docx'), '/sites/Docs/Shared Documents/%252e%252e/a.docx'])
+
+    assert _errors(result) == [None, None]
+    assert graph.urls == [f'{GRAPH}/drives/d1/root:/%252e%252e/a.docx:/content'] * 2
+
+
+@pytest.mark.parametrize('fails, errors', [(False, [None, None]), (True, ['not_found', 'denied'])])
+def test_refused_files_of_one_call_ask_for_one_token(sharepoint, graph, monkeypatch, fails, errors):
+    sharepoint.first, sharepoint.status = (404, DOCX), 403
+    graph.files = {'a.docx': DOCX}
+    asked = _count_tokens(monkeypatch, fails)
+    tool = _tool(_rest('app'))
+
+    assert _errors(tool.invoke({'paths': [REST_PATH, REST_PATH]})) == errors
+    assert len(asked) == 1
+    assert graph.lookups.count(f'{GRAPH}/sites/example.sharepoint.com:/sites/Docs') == (0 if fails else 1)
+
+    tool.invoke({'paths': [REST_PATH]})
+    assert len(asked) == 2
+
+
+def test_the_url_files_of_one_library_call_ask_for_one_token(sharepoint, graph, monkeypatch):
+    sharepoint.status = 403
+    graph.files = {'a.docx': DOCX}
+    asked = _count_tokens(monkeypatch)
+    monkeypatch.setattr(library_links, 'read_library_links', lambda backend, download, *narrowing: [
+        download(REST_PATH, time.monotonic() + 60) for _ in range(2)])
+    api = _toolkit(['get_library_links'])['get_library_links'].api_wrapper
+    api._backend = _rest('app')
+
+    assert api.get_library_links() == [DOCX, DOCX]
+    assert len(asked) == 1
