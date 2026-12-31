@@ -24,7 +24,7 @@ from langchain_core.documents import Document
 from langchain_core.tools import ToolException
 from pydantic import Field, PrivateAttr, create_model, model_validator, SecretStr
 
-from . import document_links
+from . import document_links, library_links
 from .base_wrapper import BaseSharepointWrapper
 from .file_filters import matches_extension_filter, normalize_extension_filters
 from .graph_wrapper import _GRAPH_BASE, SharepointGraphWrapper
@@ -354,6 +354,14 @@ GetDocumentLinks = create_model(
     "GetDocumentLinks",
     paths=(List[str], Field(description="1 to 20 file paths: the Path values of get_files_list",
                             min_length=1, max_length=20)),
+)
+
+GetLibraryLinks = create_model(
+    "GetLibraryLinks",
+    folder_name=(Optional[str], Field(
+        default=None, description="As for get_files_list: take .url files from this folder only")),
+    form_name=(Optional[str], Field(
+        default=None, description="As for get_files_list: take .url files from this document library only")),
 )
 
 ReadDocument = create_model(
@@ -1132,6 +1140,16 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             backend, sink = SharepointGraphWrapper(backend.site_url, token, []), _DownloadBuffer(deadline)
         _stream_from_graph(backend, path, sink, deadline)
         return sink.getvalue()
+
+    @tool_group('read')
+    def get_library_links(self, folder_name: Optional[str] = None,
+                          form_name: Optional[str] = None) -> Dict[str, Any]:
+        """Get the web links the site holds outside its documents: items of Links lists, .url files and site pages.
+        folder_name and form_name narrow the .url files only, as for get_files_list. Returns 'links', 'errors': the
+        parts that gave nothing, and 'truncated': the parts that have more than was returned."""
+        self._sync_backend_context()
+        return library_links.read_library_links(
+            self._backend, self._download_for_links, folder_name, form_name, DEFAULT_LIMIT_FILES)
 
     @tool_group('read')
     def read_file(self, path: str,
@@ -3065,6 +3083,12 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 "description": self.get_document_links.__doc__,
                 "args_schema": GetDocumentLinks,
                 "ref": self.get_document_links,
+            },
+            {
+                "name": "get_library_links",
+                "description": self.get_library_links.__doc__,
+                "args_schema": GetLibraryLinks,
+                "ref": self.get_library_links,
             },
             {
                 "name": "read_document",

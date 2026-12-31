@@ -178,5 +178,5 @@ def test_a_selected_graph_request_is_offered():
 
 def test_the_schema_tells_the_ui_which_tools_to_leave_unticked():
     selected = SharepointToolkit.toolkit_config_schema().model_json_schema()["properties"]["selected_tools"]
-    assert selected["opt_in_tools"] == ["graph_request"]
+    assert selected["opt_in_tools"] == ["graph_request", "get_document_links", "get_library_links"]
     assert "graph_request" in selected["args_schemas"]
