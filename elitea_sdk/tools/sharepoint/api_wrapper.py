@@ -928,16 +928,15 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
         elif token_plain:
             # ── REST wrapper with plain bearer token (no Graph scopes) ─
             try:
+                from office365.runtime.auth.token_response import TokenResponse
                 from office365.sharepoint.client_context import ClientContext
             except ImportError:
                 raise ImportError(
                     "`office365` package not found, please run "
                     "`pip install office365-rest-python-client`")
+            # The library takes a TokenResponse or a dict; any other object is read as a dict and fails
             office_client = ClientContext(site_url).with_access_token(
-                lambda: type('Token', (), {
-                    'tokenType': 'Bearer',
-                    'accessToken': token_plain,
-                })())
+                lambda: TokenResponse(access_token=token_plain, token_type='Bearer'))
             logging.info(
                 "SharePoint: using REST wrapper (bearer token, no Graph scopes).")
             self._backend = SharepointRestWrapper(

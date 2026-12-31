@@ -9,6 +9,7 @@ from urllib.parse import unquote
 import pytest
 import requests
 from langchain_core.tools import ToolException
+from office365.runtime.auth.token_response import TokenResponse
 from office365.runtime.client_request_exception import ClientRequestException
 from office365.sharepoint.client_context import ClientContext
 from pydantic import ValidationError
@@ -108,8 +109,8 @@ def _path(name):
     return f'/drives/d1/root:/{name}'
 
 
-def _toolkit(selected):
-    config = {'site_url': SITE, 'client_id': 'id', 'client_secret': 'secret'}
+def _toolkit(selected, credential=None):
+    config = {'site_url': SITE, **(credential or {'client_id': 'id', 'client_secret': 'secret'})}
     toolkit = SharepointToolkit.get_toolkit(selected_tools=selected, sharepoint_configuration=config, site_url=SITE,
                                             toolkit_name='sp', llm=MagicMock())
     return {tool.name: tool for tool in toolkit.get_tools()}
@@ -336,6 +337,7 @@ class Sharepoint:
 
     def __init__(self):
         self.content, self.status, self.downloads, self.waits = DOCX, 200, 0, []
+        self.authorizations = []
         # (status, content) of the first download only
         self.first = None
 
@@ -346,6 +348,7 @@ class Sharepoint:
 
     def get(self, url, **kwargs):
         self.waits.append(kwargs.get('timeout'))
+        self.authorizations.append(kwargs.get('headers', {}).get('Authorization'))
         if '$value' not in url:
             return self._json(url, {'ServerRelativePath': {'DecodedUrl': '/sites/Docs/a.docx'}})
         self.downloads += 1
@@ -368,7 +371,7 @@ def sharepoint(monkeypatch, clock):
 
 
 def _rest(client_id=None):
-    client = ClientContext(SITE).with_access_token(lambda: {'access_token': 'tok', 'token_type': 'Bearer'})
+    client = ClientContext(SITE).with_access_token(lambda: TokenResponse(access_token='tok', token_type='Bearer'))
     return SharepointRestWrapper(client, SITE, client_id=client_id, client_secret=client_id and 'secret')
 
 
@@ -380,6 +383,13 @@ def test_a_file_is_streamed_from_the_rest_service(sharepoint):
 
     assert result['documents'] == [{'path': REST_PATH, 'links': DOCX_LINKS, 'truncated': False, 'error': None}]
     assert sharepoint.waits == [60, 60]
+
+
+def test_a_token_with_no_scopes_is_sent_to_the_rest_service_as_a_bearer_token(sharepoint):
+    tool = _toolkit(['get_document_links'], {'token': 'own-token'})['get_document_links']
+
+    assert tool.invoke({'paths': [REST_PATH]})['documents'][0]['links'] == DOCX_LINKS
+    assert set(sharepoint.authorizations) == {'Bearer own-token'}
 
 
 @pytest.mark.parametrize('status, code', [(403, 'denied'), (404, 'not_found'), (500, 'failed')])
