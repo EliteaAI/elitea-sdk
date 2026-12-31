@@ -534,6 +534,42 @@ def test_markdown_web_part_is_shown_once_without_its_searchable_source():
     assert "%5B;" not in markdown and "- #" not in markdown
 
 
+CODE_SNIPPET = "7b317bca-c919-4982-af2f-8399173e5a1e"
+EDITOR_MARKUP = ('<div class="editor"><pre>xxxxxxxxxx</pre></div><div>1</div><div>10</div><div>1</div>'
+                 '<pre>// Release checklist runner</pre><div>2</div><pre>const steps = [</pre>')
+
+
+def code_snippet_page(source):
+    return site_page([[standard_part("cs", CODE_SNIPPET, "Code snippet", {
+        "htmlStrings": [{"key": "html", "value": EDITOR_MARKUP}],
+        "searchablePlainTexts": [{"key": "code", "value": source}]})]])
+
+
+def test_code_snippet_is_shown_once_as_one_fenced_block_without_editor_markup():
+    source = "// Release checklist runner\nconst steps = %5B;\n\u00a0\u00a0{ name: \"qa\" },\n\u200b\n%5D;;"
+    markdown = render_page(parse_page(code_snippet_page(source), {}))
+    assert ('**Code snippet**\n```\n// Release checklist runner\nconst steps = [\n  { name: "qa" },\n\n];\n```'
+            in markdown)
+    assert markdown.count("Release checklist runner") == 1 and markdown.count("```") == 2
+    assert "xxxxxxxxxx" not in markdown and "%5B;" not in markdown and "- //" not in markdown
+    assert "\u200b" not in markdown and "\u00a0" not in markdown
+
+
+def test_code_snippet_keeps_the_indent_of_its_first_line():
+    markdown = render_page(parse_page(code_snippet_page("\n  indented()\n"), {}))
+    assert "```\n  indented()\n```" in markdown
+
+
+def test_code_snippet_fence_is_longer_than_any_backticks_in_the_code():
+    markdown = render_page(parse_page(code_snippet_page("```js\nrun()\n```"), {}))
+    assert "````\n```js\nrun()\n```\n````" in markdown
+
+
+def test_code_snippet_holding_only_blank_characters_is_not_shown():
+    markdown = render_page(parse_page(code_snippet_page("\u200b\n\u00a0"), {}))
+    assert "```" not in markdown and "xxxxxxxxxx" not in markdown
+
+
 def test_other_web_part_keeps_its_own_text_next_to_its_html():
     data = site_page([[standard_part("c", "custom-spfx", "Custom", {
         "htmlStrings": [{"key": "body", "value": "<p>Intro</p>"}],
