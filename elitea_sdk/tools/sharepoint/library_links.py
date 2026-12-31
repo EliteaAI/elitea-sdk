@@ -7,9 +7,9 @@ from urllib.parse import quote, urljoin
 from langchain_core.tools import ToolException
 
 from . import document_links
-from .authorization_helper import FOLDER_NOT_IN_LIBRARY
 from .graph_wrapper import SharepointGraphWrapper
 from .library_metadata import _segment
+from .rest_wrapper import FOLDER_NOT_IN_LIBRARY
 from .site_pages import MAX_LINKS_PER_PAGE, SitePagesSettings, _Walk, read_page_content
 from ...runtime.credential_slots import GovernedCredentialError
 from ...runtime.utils.mcp_oauth import McpAuthorizationRequired

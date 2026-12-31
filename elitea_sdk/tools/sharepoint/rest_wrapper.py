@@ -14,10 +14,13 @@ from typing import Callable, List, Optional
 
 from langchain_core.tools import ToolException
 
-from .authorization_helper import FOLDER_NOT_IN_LIBRARY
 from .base_wrapper import BaseSharepointWrapper
 from .utils import decode_sharepoint_string
 from ...runtime.langchain.document_loaders.image_cache import ImageDescriptionCache
+
+# Ends the gap text of a start folder that a library does not have, so a caller that looks in every library can tell
+# it from a folder that could not be read
+FOLDER_NOT_IN_LIBRARY = ': the folder is not in this library'
 
 
 class SharepointRestWrapper(BaseSharepointWrapper):

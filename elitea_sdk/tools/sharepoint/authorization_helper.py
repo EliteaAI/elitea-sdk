@@ -14,10 +14,7 @@ from .file_filters import (
     skip_reporter,
 )
 from .graph_retry import send_with_retry
-
-# Ends the gap text of a start folder that a library does not have, so a caller that looks in every library can tell
-# it from a folder that could not be read
-FOLDER_NOT_IN_LIBRARY = ': the folder is not in this library'
+from .rest_wrapper import FOLDER_NOT_IN_LIBRARY
 
 
 class SharepointAuthorizationHelper:
