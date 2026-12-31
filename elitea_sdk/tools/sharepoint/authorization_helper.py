@@ -14,6 +14,7 @@ from .file_filters import (
     skip_reporter,
 )
 from .graph_retry import send_with_retry
+from .rest_wrapper import FOLDER_NOT_IN_LIBRARY
 
 
 class SharepointAuthorizationHelper:
@@ -132,11 +133,11 @@ class SharepointAuthorizationHelper:
                 "client_secret": self.client_secret,
                 "scope": "https://graph.microsoft.com/.default"
             }
-            token_response = requests.post(token_url, data=token_data)
+            token_response = requests.post(token_url, data=token_data, timeout=60)
             access_token = self._validate_response(token_response, required_field="access_token", error_prefix="Token request")
             graph_site_url = f"https://graph.microsoft.com/v1.0/sites/{domain}:/{site_path}"
             headers = {"Authorization": f"Bearer {access_token}"}
-            site_response = requests.get(graph_site_url, headers=headers)
+            site_response = requests.get(graph_site_url, headers=headers, timeout=60)
             site_id = self._validate_response(site_response, required_field="id", error_prefix="Site info")
             return access_token, site_id
         except Exception as e:
@@ -178,7 +179,12 @@ class SharepointAuthorizationHelper:
                 while next_link:
                     response = send_with_retry(lambda url=next_link: requests.get(url, headers=headers, timeout=60))
                     if response.status_code != 200:
-                        _report_gap("a folder page could not be read")
+                        gap = "a folder page could not be read"
+                        # Only the first page of the start folder shows that this library has no such folder
+                        if (response.status_code == 404 and next_link == url
+                                and parent_folder and parent_folder == sub_folder):
+                            gap += FOLDER_NOT_IN_LIBRARY
+                        _report_gap(gap)
                         break
                     files_json = response.json()
                     if "value" not in files_json:
@@ -292,6 +298,16 @@ class SharepointAuthorizationHelper:
         except Exception as e:
             raise RuntimeError(f"Error in get_file_content: {e}")
 
+    def _graph_rows(self, url: str, headers: dict, error_prefix: str):
+        """The rows of a Graph collection, page by page. A page that fails raises, so it cannot pass for the end."""
+        while url:
+            response = requests.get(url, headers=headers, timeout=60)
+            if response.status_code != 200:
+                raise RuntimeError(f"{error_prefix} failed: {response.status_code} {response.text}")
+            data = response.json()
+            yield from data.get('value', [])
+            url = data.get('@odata.nextLink')
+
     # Graph API template names to exclude from get_lists results
     # documentLibrary = Document Libraries, webPageLibrary = Site Pages
     EXCLUDED_LIST_TEMPLATES = {'documentLibrary', 'webPageLibrary'}
@@ -310,16 +326,9 @@ class SharepointAuthorizationHelper:
             access_token, site_id = self.generate_token_and_site_id(site_url)
             headers = {"Authorization": f"Bearer {access_token}"}
             lists_url = f"https://graph.microsoft.com/v1.0/sites/{site_id}/lists"
-            response = requests.get(lists_url, headers=headers)
-
-            if response.status_code != 200:
-                raise RuntimeError(f"Lists request failed: {response.status_code} {response.text}")
-
-            lists_json = response.json()
-            lists = lists_json.get("value", [])
 
             result = []
-            for lst in lists:
+            for lst in self._graph_rows(lists_url, headers, "Lists request"):
                 # Skip hidden system lists
                 if lst.get('list', {}).get('hidden', False):
                     continue
@@ -505,37 +514,28 @@ class SharepointAuthorizationHelper:
             access_token, site_id = self.generate_token_and_site_id(site_url)
             headers = {"Authorization": f"Bearer {access_token}"}
             lists_url = f"https://graph.microsoft.com/v1.0/sites/{site_id}/lists"
-            response = requests.get(lists_url, headers=headers)
-            if response.status_code != 200:
-                raise RuntimeError(f"Lists request failed: {response.status_code} {response.text}")
-            lists_json = response.json()
-            lists = lists_json.get("value", [])
-            target_list = None
             normalized_title = list_title.strip().lower()
-            for lst in lists:
-                # displayName is the user-visible title. name can differ (internal name)
-                display_name = (lst.get("displayName") or lst.get("name") or '').strip().lower()
-                if display_name == normalized_title:
-                    target_list = lst
-                    break
+            # displayName is the user-visible title. name can differ (internal name)
+            target_list = next(
+                (lst for lst in self._graph_rows(lists_url, headers, "Lists request")
+                 if (lst.get("displayName") or lst.get("name") or '').strip().lower() == normalized_title), None)
             if not target_list:
                 raise RuntimeError(f"List '{list_title}' not found via Graph API.")
             list_id = target_list.get('id')
             if not list_id:
                 raise RuntimeError(f"List '{list_title}' missing id field.")
-            items_url = f"https://graph.microsoft.com/v1.0/sites/{site_id}/lists/{list_id}/items?expand=fields&$top={limit}"
-            items_response = requests.get(items_url, headers=headers)
-            if items_response.status_code != 200:
-                raise RuntimeError(f"List items request failed: {items_response.status_code} {items_response.text}")
-            items_json = items_response.json()
-            values = items_json.get('value', [])
+            # Graph gives at most 999 rows in one page
+            items_url = (f"https://graph.microsoft.com/v1.0/sites/{site_id}/lists/{list_id}/items"
+                         f"?expand=fields&$top={min(limit, 999)}")
             result = []
-            for item in values:
+            for item in self._graph_rows(items_url, headers, "List items request"):
                 fields = item.get('fields', {})
                 if fields:
                     # TODO: Filter out internal/system fields (@odata.etag, AuthorLookupId, _ComplianceFlags, etc.)
                     # to reduce LLM context pollution. Return only user-defined fields and essential metadata.
                     result.append(fields)
+                    if len(result) >= limit:
+                        break
             return result
         except Exception as e:
             raise RuntimeError(f"Error in get_list_items: {e}")

@@ -37,8 +37,9 @@ SHAREPOINT_INDEX_READ_TOOLS = frozenset(
 
 
 # Left out of a new toolkit and of one that selects no tools, which otherwise gets every tool (#8012): graph_request
-# can delete and share files, so somebody has to switch it on.
-SHAREPOINT_OPT_IN_TOOLS = ('graph_request',)
+# can delete and share files, so somebody has to switch it on. get_document_links and get_library_links are made for
+# an application that names the tool it calls, so they add nothing to the tools of an agent.
+SHAREPOINT_OPT_IN_TOOLS = ('graph_request', 'get_document_links', 'get_library_links')
 
 
 def _selects_only_index_read_tools(selected_tools) -> bool:

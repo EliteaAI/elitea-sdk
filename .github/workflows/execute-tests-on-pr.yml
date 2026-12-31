@@ -262,7 +262,7 @@ jobs:
       - name: Install tavily-python (not yet in the prebuilt image)
         run: python -m pip install --no-cache-dir "tavily-python==0.8.5"
 
-      - name: Sync SVG rendering and LangChain-family pins from pyproject (prebuilt image lags behind)
+      - name: Sync SVG rendering, Office365 and LangChain-family pins from pyproject (prebuilt image lags behind)
         run: |
           pins=$(python - <<'PY'
           import re, tomllib
@@ -270,7 +270,8 @@ jobs:
           # The whole langchain*/langgraph*/langsmith family moves together: syncing only
           # langchain-core left an old langsmith behind and broke every import (#1191).
           def wanted(name):
-              return name in {"svglib", "reportlab"} or name.startswith(("langchain", "langgraph", "langsmith"))
+              return (name in {"svglib", "reportlab", "office365-rest-python-client"}
+                      or name.startswith(("langchain", "langgraph", "langsmith")))
           print(" ".join(sorted({d for group in deps.values() for d in group
                                  if wanted(re.split(r"[<>=!~\[ ;]", d, 1)[0].lower())})))
           PY

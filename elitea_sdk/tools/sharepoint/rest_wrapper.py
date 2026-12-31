@@ -18,6 +18,14 @@ from .base_wrapper import BaseSharepointWrapper
 from .utils import decode_sharepoint_string
 from ...runtime.langchain.document_loaders.image_cache import ImageDescriptionCache
 
+# Ends the gap text of a start folder that a library does not have, so a caller that looks in every library can tell
+# it from a folder that could not be read
+FOLDER_NOT_IN_LIBRARY = ': the folder is not in this library'
+
+
+class EmptyFallbackResult(ToolException):
+    """REST refused a list read and Graph answered with nothing, which a place that holds nothing also gives."""
+
 
 class SharepointRestWrapper(BaseSharepointWrapper):
     """Concrete SharePoint wrapper backed by *office365-rest-python-client*.
@@ -51,6 +59,20 @@ class SharepointRestWrapper(BaseSharepointWrapper):
     # ------------------------------------------------------------------ #
     #  Internal helpers                                                    #
     # ------------------------------------------------------------------ #
+
+    def _cause_of(self, rest_error: Exception, graph_error: Exception) -> Exception:
+        """What the error of a failed Graph fallback is chained to: the Graph failure.
+
+        With an app secret Graph signs in on its own, so the handled REST error is taken out from behind the Graph
+        one: its 401 would pass for a rejected sign-in.
+        """
+        if self._client_secret:
+            link = graph_error
+            while link is not None:
+                if link.__context__ is rest_error:
+                    link.__context__ = None
+                link = link.__cause__ or link.__context__
+        return graph_error
 
     def _graph_helper(self):
         """Return a :class:`SharepointAuthorizationHelper` for fallback calls."""
@@ -147,7 +169,12 @@ class SharepointRestWrapper(BaseSharepointWrapper):
                             "[SP-REST][BFS] skipping %r — %s: %s",
                             futures[future], type(e).__name__, e)
                         if on_listing_gap:
-                            on_listing_gap("a folder could not be read")
+                            gap = "a folder could not be read"
+                            status = getattr(getattr(e, 'response', None), 'status_code', None)
+                            # A start folder with no "/" is the library itself, not a folder in it
+                            if status == 404 and futures[future] == root_folder_url and '/' in root_folder_url:
+                                gap += FOLDER_NOT_IN_LIBRARY
+                            on_listing_gap(gap)
 
         _total = time.perf_counter() - _t_start
         logging.info(
@@ -177,15 +204,15 @@ class SharepointRestWrapper(BaseSharepointWrapper):
                 if graph_items:
                     logging.info("%d items loaded via Graph API fallback.", len(graph_items))
                     return graph_items
-                raise ToolException(
-                    "List appears empty or inaccessible via both REST and Graph APIs.")
+                raise EmptyFallbackResult(
+                    "List appears empty or inaccessible via both REST and Graph APIs.") from None
             except ToolException:
                 raise
             except Exception as graph_e:
                 logging.error("Graph API fallback failed: %s", graph_e)
                 raise ToolException(
                     f"Cannot read list '{list_title}'. "
-                    f"Check list name and permissions: {base_e} | {graph_e}")
+                    f"Check list name and permissions: {base_e} | {graph_e}") from self._cause_of(base_e, graph_e)
 
     # BaseTemplate values to exclude from get_lists results
     # 101 = Document Library, 119 = Site Pages
@@ -221,14 +248,14 @@ class SharepointRestWrapper(BaseSharepointWrapper):
                 graph_lists = self._graph_helper().get_lists(self.site_url)
                 if graph_lists:
                     return graph_lists
-                raise ToolException(
-                    "No lists found or inaccessible via both REST and Graph APIs.")
+                raise EmptyFallbackResult(
+                    "No lists found or inaccessible via both REST and Graph APIs.") from None
             except ToolException:
                 raise
             except Exception as graph_e:
                 logging.error("Graph API fallback failed: %s", graph_e)
                 raise ToolException(
-                    f"Cannot retrieve lists. Check permissions: {base_e} | {graph_e}")
+                    f"Cannot retrieve lists. Check permissions: {base_e} | {graph_e}") from self._cause_of(base_e, graph_e)
 
     def get_list_columns(self, list_title: str):
         """Get all columns (fields) in a SharePoint list with their metadata.
@@ -527,6 +554,7 @@ class SharepointRestWrapper(BaseSharepointWrapper):
                     include_extensions=include_extensions,
                     skip_extensions=skip_extensions,
                     form_name=form_name,
+                    on_file_skipped=on_file_skipped,
                     on_listing_gap=on_listing_gap)
                 logging.info(
                     "[SP-REST][get_files_list] Graph fallback — files=%d time=%.3fs",
@@ -536,7 +564,7 @@ class SharepointRestWrapper(BaseSharepointWrapper):
                 logging.error("REST failed: %s | Graph failed: %s", e, graph_e)
                 raise ToolException(
                     f"Can not get files. Please, double check folder name and "
-                    f"read permissions: {e} and {graph_e}")
+                    f"read permissions: {e} and {graph_e}") from self._cause_of(e, graph_e)
 
     def read_file(self, path: str, is_capture_image: bool = False,
                   page_number: Optional[int] = None, sheet_name: Optional[str] = None,
