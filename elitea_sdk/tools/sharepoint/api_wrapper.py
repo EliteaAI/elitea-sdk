@@ -9,11 +9,14 @@ Authentication precedence (evaluated in order):
    (plain bearer token, no Graph scopes, existing behaviour preserved)
 """
 import hashlib
+import io
 import logging
 import os
+import posixpath
 import re
 import threading
-from urllib.parse import urlparse
+import time
+from urllib.parse import quote, urlparse
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, Literal, Optional, Generator, List, Any
 
@@ -21,10 +24,13 @@ from langchain_core.documents import Document
 from langchain_core.tools import ToolException
 from pydantic import Field, PrivateAttr, create_model, model_validator, SecretStr
 
+from . import document_links
 from .base_wrapper import BaseSharepointWrapper
 from .file_filters import matches_extension_filter, normalize_extension_filters
-from .graph_wrapper import SharepointGraphWrapper
+from .graph_wrapper import _GRAPH_BASE, SharepointGraphWrapper
+from ...runtime.credential_slots import GovernedCredentialError
 from ...runtime.utils.auth_refresh import platform_token_fetcher
+from ...runtime.utils.mcp_oauth import McpAuthorizationRequired
 from .rest_wrapper import SharepointRestWrapper
 from .models import OnenotePageItems
 from .site_navigation import SiteNavigation, read_navigation
@@ -342,6 +348,12 @@ GetFiles = create_model(
                     "Empty: every simple list column is added under its readable snake_case name. "
                     "Needs library_lists: setting it alone is an error.",
         default=[])),
+)
+
+GetDocumentLinks = create_model(
+    "GetDocumentLinks",
+    paths=(List[str], Field(description="1 to 20 file paths: the Path values of get_files_list",
+                            min_length=1, max_length=20)),
 )
 
 ReadDocument = create_model(
@@ -714,6 +726,65 @@ OnenoteReadAttachmentInput = create_model(
 #  Main wrapper — factory + NonCodeIndexerToolkit integration         #
 # ------------------------------------------------------------------ #
 
+MAX_LINK_PATHS = 20
+# One get_document_links call stops here, so that the caller still gets the files that were read
+LINKS_TIME_BUDGET = 300
+
+
+class _DownloadStopped(Exception):
+    """A download that was given up; its argument is the file error to report."""
+
+
+class _DownloadBuffer(io.BytesIO):
+    """Takes a download while it is within the file size limit and the time of the call."""
+
+    def __init__(self, deadline: float):
+        super().__init__()
+        self._deadline = deadline
+
+    def write(self, data) -> int:
+        if self.tell() + len(data) > document_links.MAX_FILE_BYTES:
+            raise _DownloadStopped('too_large')
+        if time.monotonic() >= self._deadline:
+            raise _DownloadStopped('too_slow')
+        return super().write(data)
+
+
+def _wait_limit(deadline: float) -> float:
+    """Seconds one connect or read may wait: at most the time left, and never the zero requests refuses."""
+    return max(min(60, deadline - time.monotonic()), 1)
+
+
+def _stream_from_graph(graph: SharepointGraphWrapper, path: str, sink: _DownloadBuffer, deadline: float) -> None:
+    match = re.match(r'/?drives/([^/]+)/root:/(.*)', path)
+    if match:
+        drive_id, relative = match.groups()
+    else:
+        matches = graph._resolve_drive_and_folder(path)
+        # As read_document: a bare path present in several libraries means the default one
+        default = graph._resolve_drive_id() if len(matches) > 1 else None
+        drive_id, relative = next((found for found in matches if found[0] == default), matches[0])
+    url = f"{_GRAPH_BASE}/drives/{drive_id}/root:/{quote(relative.strip('/'), safe='/')}:/content"
+    with graph._get_raw(url, stream=True, allow_redirects=True, timeout=_wait_limit(deadline)) as response:
+        response.raise_for_status()
+        if int(response.headers.get('Content-Length') or 0) > document_links.MAX_FILE_BYTES:
+            raise _DownloadStopped('too_large')
+        for chunk in response.iter_content(chunk_size=64 * 1024):
+            sink.write(chunk)
+
+
+def _stream_from_rest(client, path: str, sink: _DownloadBuffer, deadline: float) -> None:
+    def limit_wait(request):
+        request.timeout = _wait_limit(deadline)
+
+    pending = client.pending_request()
+    pending.beforeExecute += limit_wait
+    try:
+        client.web.get_file_by_server_relative_path(path).download_session(sink).execute_query()
+    finally:
+        pending.beforeExecute -= limit_wait
+
+
 def _host_token_fetcher(client, configuration_uuid, site_url):
     """Platform fetcher of a SharePoint REST token for the site's own host; None off sharepoint.com (#7918)."""
     host = (urlparse(str(site_url or "")).hostname or "").lower()
@@ -1000,6 +1071,67 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
             joined.append(row)
         logger.info("[SP-library] join: %s", library[2].as_dict())
         return joined
+
+    @tool_group('read')
+    def get_document_links(self, paths: List[str]) -> Dict[str, Any]:
+        """Get the web links of PDF, Word, PowerPoint and Excel files: hyperlinks, typed addresses and formula links.
+        Returns 'documents', one per path with its 'links' and an 'error' code or null, and 'unread': the paths
+        there was no time for, to be sent again."""
+        if (not isinstance(paths, list) or not 0 < len(paths) <= MAX_LINK_PATHS
+                or not all(isinstance(path, str) for path in paths)):
+            raise ToolException(f"Pass 1 to {MAX_LINK_PATHS} file paths.")
+        deadline = time.monotonic() + LINKS_TIME_BUDGET
+        documents, unread = [], []
+        for index, path in enumerate(paths):
+            result = None
+            if not index or time.monotonic() < deadline:
+                result = self._links_of_file(path, deadline)
+            # Only the first file had the whole budget: a later one that ran out is read again, not reported as slow
+            if result is None or index and result['error'] == 'too_slow':
+                unread = paths[index:]
+                break
+            documents.append({'path': path, **result})
+        return {'documents': documents, 'unread': unread}
+
+    def _links_of_file(self, path: str, deadline: float) -> Dict[str, Any]:
+        no_links = {'links': [], 'truncated': False}
+        if posixpath.splitext(path)[1].lower() not in document_links.READABLE_EXTENSIONS:
+            return {**no_links, 'error': 'unsupported'}
+        try:
+            content = self._download_for_links(path, deadline)
+        except _DownloadStopped as stop:
+            return {**no_links, 'error': str(stop)}
+        except (McpAuthorizationRequired, GovernedCredentialError):
+            raise
+        except Exception as exc:
+            status = getattr(getattr(exc, 'response', None), 'status_code', None)
+            if status == 401:
+                # A sign-in problem belongs to the whole call, so the run can ask for a new sign-in
+                raise
+            logger.warning("A file could not be downloaded to read its links (%s)", type(exc).__name__)
+            code = {403: 'denied', 404: 'not_found'}.get(status)
+            return {**no_links, 'error': code or ('too_slow' if time.monotonic() >= deadline else 'failed')}
+        return document_links.read_document_links(path, content, deadline)
+
+    def _download_for_links(self, path: str, deadline: float) -> bytes:
+        backend, sink = self._backend, _DownloadBuffer(deadline)
+        if not isinstance(backend, SharepointGraphWrapper):
+            try:
+                _stream_from_rest(backend._client, path, sink, deadline)
+                return sink.getvalue()
+            except _DownloadStopped:
+                raise
+            except Exception as exc:
+                # The same fallback as read_document: Graph with the app credential, where there is one
+                if not backend._client_secret:
+                    raise
+                try:
+                    token, _ = backend._graph_helper().generate_token_and_site_id(backend.site_url)
+                except Exception:
+                    raise exc from None
+            backend, sink = SharepointGraphWrapper(backend.site_url, token, []), _DownloadBuffer(deadline)
+        _stream_from_graph(backend, path, sink, deadline)
+        return sink.getvalue()
 
     @tool_group('read')
     def read_file(self, path: str,
@@ -2927,6 +3059,12 @@ class SharepointApiWrapper(NonCodeIndexerToolkit):
                 "description": self.get_files_list.__doc__,
                 "args_schema": GetFiles,
                 "ref": self.get_files_list,
+            },
+            {
+                "name": "get_document_links",
+                "description": self.get_document_links.__doc__,
+                "args_schema": GetDocumentLinks,
+                "ref": self.get_document_links,
             },
             {
                 "name": "read_document",
