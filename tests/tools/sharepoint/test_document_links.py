@@ -591,3 +591,67 @@ def test_a_sheet_with_too_many_shared_formulas_is_too_large(monkeypatch):
 
     assert len(_urls(read_document_links('a.xlsx', book([0, 1, 2, 2])))) == 4
     assert read_document_links('a.xlsx', book([0, 1, 2, 3])) == TOO_LARGE
+
+
+def _shared_book(addresses, cells=()) -> bytes:
+    """One cell holds the formula with all the addresses; the other cells only refer to it."""
+    formula = '&amp;'.join(f'HYPERLINK("{address}")' for address in addresses)
+    master = f'<c r="A1"><f t="shared" si="0">{formula}</f></c>'
+    return _workbook(_sheet(f'<row r="1">{master}{"".join(cells)}</row>'))
+
+
+def _count_calls(monkeypatch, owner, name) -> list:
+    calls = []
+    original = getattr(owner, name)
+
+    def counted(*args):
+        calls.append(None)
+        return original(*args)
+
+    monkeypatch.setattr(owner, name, counted)
+    return calls
+
+
+@pytest.mark.parametrize('addresses, reference', [
+    pytest.param([PAGE] * 50, '', id='repeated addresses'),
+    pytest.param([f'{PAGE}/{number}' for number in range(4)], ' r="A1"', id='one cell repeated'),
+])
+def test_shared_formula_addresses_are_not_checked_again_for_each_cell(addresses, reference, monkeypatch):
+    monkeypatch.setattr(document_links, 'MAX_LINKS_PER_FILE', 5)
+    content = _shared_book(addresses, [f'<c{reference}><f t="shared" si="0"/></c>'] * 50)
+    calls = _count_calls(monkeypatch, document_links, '_is_web')
+
+    result = read_document_links('a.xlsx', content)
+
+    assert set(_urls(result)) == set(addresses)
+    assert len(calls) <= len(addresses) + 50
+
+
+def test_shared_formula_addresses_are_not_walked_when_the_link_limit_is_full(monkeypatch):
+    monkeypatch.setattr(document_links, 'MAX_LINKS_PER_FILE', 5)
+    content = _shared_book([f'{PAGE}/{number}' for number in range(50)], ['<c><f t="shared" si="0"/></c>'] * 50)
+    calls = _count_calls(monkeypatch, document_links._Sheet, '_keep')
+
+    result = read_document_links('a.xlsx', content)
+
+    assert (len(_urls(result)), result['truncated']) == (5, True)
+    assert len(calls) <= 6
+
+
+def test_a_shared_formula_over_the_link_limit_is_cut_and_reported():
+    addresses = [f'{PAGE}/{number}' for number in range(document_links.MAX_LINKS_PER_FILE + 100)]
+
+    result = read_document_links('a.xlsx', _shared_book(addresses))
+
+    assert _urls(result) == addresses[:document_links.MAX_LINKS_PER_FILE]
+    assert result['truncated'] is True
+
+
+def test_repeats_and_other_schemes_of_a_shared_formula_take_no_place_of_a_link(monkeypatch):
+    monkeypatch.setattr(document_links, 'MAX_LINKS_PER_FILE', 2)
+    addresses = [f'mailto:{number}@example.com' for number in range(5)] + [PAGE] + [f' {PAGE} '] * 5 + [OTHER]
+
+    result = read_document_links('a.xlsx', _shared_book(addresses))
+
+    assert _urls(result) == [PAGE, OTHER]
+    assert result['truncated'] is False

@@ -332,8 +332,10 @@ class _Sheet(_XmlReader):
             urls = [url.replace('""', '"') for url in _FORMULA_URL.findall(text)]
             if self.formula.get('t') == 'shared':  # the cells that share a formula carry no text of their own
                 urls = self._shared_urls(self.formula.get('si'), text, urls)
-            for url in urls:
-                self._keep(self.row, self.column, url, 'formula')
+            # Many cells can refer to one long list, so a full sheet does not walk it again
+            if len(self.cells) <= MAX_LINKS_PER_FILE:
+                for url in urls:
+                    self._keep(self.row, self.column, url, 'formula')
             self.formula = None
 
     def _shared_urls(self, index: Optional[str], text: str, urls: list) -> list:
@@ -342,11 +344,15 @@ class _Sheet(_XmlReader):
             return self.shared.get(index, [])
         if index not in self.shared and len(self.shared) >= MAX_KEPT_ITEMS:
             raise _Unreadable('too_large')
-        return self.shared.setdefault(index, urls)
+        # Each referring cell walks this list: keep only what can give a link, and one over the limit
+        # so that a cut is still reported
+        web = dict.fromkeys(filter(_is_web, map(str.strip, urls)))
+        return self.shared.setdefault(index, list(web)[:MAX_LINKS_PER_FILE + 1])
 
     def _keep(self, row: int, column: int, url: str, kind: str) -> None:
         key = (row, column, url.strip())
-        if _is_web(key[2]) and (key in self.cells or len(self.cells) <= MAX_LINKS_PER_FILE):
+        # A kept address is known to be a web address, so a repeated cell does not check it again
+        if key in self.cells or (len(self.cells) <= MAX_LINKS_PER_FILE and _is_web(key[2])):
             self.cells[key] = kind
 
 
