@@ -295,6 +295,25 @@ def test_slide_numbers_follow_the_presentation_order():
     assert [(link['url'], link['page']) for link in result['links']] == [(OTHER, 1), (PAGE, 2)]
 
 
+def test_a_link_on_a_word_picture_is_returned_once():
+    wp = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'
+    a = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+    pic = 'http://schemas.openxmlformats.org/drawingml/2006/picture'
+
+    def picture(key):
+        # Word writes the click on the drawing and again on the picture inside it
+        click = f'<a:hlinkClick xmlns:a="{a}" r:id="{key}"/>'
+        return (f'<w:r><w:drawing><wp:inline xmlns:wp="{wp}"><wp:docPr id="1" name="p">{click}</wp:docPr>'
+                f'<pic:cNvPr xmlns:pic="{pic}" id="0" name="p">{click}</pic:cNvPr></wp:inline></w:drawing></w:r>')
+
+    # the second picture also sits inside a text hyperlink of the same address
+    body = f'<w:p>{picture("h1")}</w:p><w:p><w:hyperlink r:id="h2">{picture("h2")}</w:hyperlink></w:p>'
+    content = _package('word/document.xml', {'word/document.xml': _word(body)},
+                       {'word/document.xml': [('h1', 'hyperlink', PAGE, True), ('h2', 'hyperlink', OTHER, True)]})
+
+    assert _urls(read_document_links('a.docx', content)) == [PAGE, OTHER]
+
+
 def test_a_presentation_with_sections_lists_each_slide_once():
     p = 'http://schemas.openxmlformats.org/presentationml/2006/main'
     a = 'http://schemas.openxmlformats.org/drawingml/2006/main'

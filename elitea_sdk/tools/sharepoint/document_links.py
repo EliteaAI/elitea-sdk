@@ -181,10 +181,20 @@ class _WordPart(_XmlReader):
         self.addresses = addresses
         self.links = links
         self.fields = []  # per open field the pieces of its instruction, or None once it is read
+        self.around = None  # address of the hyperlink that holds the current elements
+        self.in_drawing_properties = False
 
     def opened(self, name, attributes):
         if name == 'hyperlink' and (url := self.addresses.get(attributes.get('r:id'))):
+            self.around = url
             self.links.add(_with_anchor(url, attributes.get('anchor')), 'hyperlink')
+        elif name == 'docPr':
+            self.in_drawing_properties = True
+        elif name == 'hlinkClick' and self.in_drawing_properties:
+            # A click on a picture or shape. Word repeats it on the inner picture, which is not read
+            url = self.addresses.get(attributes.get('r:id'))
+            if url and url != self.around:
+                self.links.add(url, 'hyperlink')
         elif name == 'fldSimple':
             self._read_field(attributes.get('instr', ''))
         elif name == 'fldChar':
@@ -201,6 +211,10 @@ class _WordPart(_XmlReader):
     def closed(self, name, text):
         if name == 'instrText' and self.fields and self.fields[-1] is not None:
             self.fields[-1].append(text)
+        elif name == 'hyperlink':
+            self.around = None
+        elif name == 'docPr':
+            self.in_drawing_properties = False
 
     def _read_field(self, instruction: str) -> None:
         if match := _FIELD_URL.match(instruction):
