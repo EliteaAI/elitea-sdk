@@ -395,7 +395,8 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
             url, params = data.get("@odata.nextLink"), None
         return ids
 
-    def _resolve_drive_and_folder(self, folder_path: str, probe: bool = True) -> List[Tuple[str, str]]:
+    def _resolve_drive_and_folder(self, folder_path: str, probe: bool = True,
+                                  on_listing_gap: Callable[[str], None] | None = None) -> List[Tuple[str, str]]:
         """Resolve a server-relative *folder_path* to a list of ``(drive_id, drive_relative_folder)`` pairs.
 
         The method enumerates all document-library drives on the site and
@@ -429,6 +430,9 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
 
         With ``probe`` False only the library matches are returned: a path under no
         library gives an empty list, with no probe request and no default drive.
+
+        ``on_listing_gap`` is told about each library whose probe got no answer on the
+        folder (429 or 5xx), as the folder may be there.
         """
         # Derive the site-relative path portion of the site URL
         # e.g. "https://tenant.sharepoint.com/sites/MySite" → "sites/MySite"
@@ -510,6 +514,8 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
                         folder_path, did,
                     )
                     probed.append((did, folder_clean))
+            elif on_listing_gap and (resp.status_code == 429 or resp.status_code >= 500):
+                on_listing_gap("a document library could not be searched for the folder")
 
         if probed:
             return probed
@@ -522,12 +528,20 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
         )
         return [(self._resolve_drive_id(), folder_clean)]
 
+    def _collection_rows(self, url: str, params: dict):
+        """The rows of a Graph collection, page by page; a page that fails raises."""
+        while url:
+            data = self._get(url, params=params)
+            yield from data.get('value', [])
+            # The link to the next page holds the query of the first one
+            url, params = data.get('@odata.nextLink'), None
+
     def _resolve_list_id(self, list_title: str) -> str:
         """Resolve list display-name → Graph list id (case-insensitive)."""
-        data = self._get(
+        lists = self._collection_rows(
             f"{_GRAPH_BASE}/sites/{self._resolve_site_id()}/lists",
-            params={"$select": "id,displayName,name"})
-        for lst in data.get('value', []):
+            {"$select": "id,displayName,name"})
+        for lst in lists:
             display = lst.get('displayName', lst.get('name', ''))
             if display.lower() == list_title.lower():
                 return lst['id']
@@ -576,11 +590,11 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
         Use get_files() to access document library contents.
         """
         try:
-            data = self._get(
+            lists = self._collection_rows(
                 f"{_GRAPH_BASE}/sites/{self._resolve_site_id()}/lists",
-                params={"$select": "id,displayName,description,list,createdDateTime"})
+                {"$select": "id,displayName,description,list,createdDateTime"})
             result = []
-            for lst in data.get('value', []):
+            for lst in lists:
                 list_info = lst.get('list', {})
                 if list_info.get('hidden', False):
                     continue
@@ -856,7 +870,7 @@ class SharepointGraphWrapper(BaseSharepointWrapper):
                     (drive_id,
                      f"{_GRAPH_BASE}/drives/{drive_id}/root:/{encoded}:/children"))
             elif folder_name:
-                for drive_id, relative in self._resolve_drive_and_folder(folder_name):
+                for drive_id, relative in self._resolve_drive_and_folder(folder_name, on_listing_gap=on_listing_gap):
                     if relative:
                         encoded = quote(relative.strip('/'), safe='/')
                         typed_queue.append(

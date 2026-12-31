@@ -61,6 +61,7 @@ class Site:
         self.next_page = None  # the link to a second page of a folder listing
         self.drives = [{'id': 'd1', 'name': 'Documents', 'webUrl': f'{SITE}/Shared%20Documents'}]
         self.refuse, self.seconds, self.urls = {}, {}, []
+        self.page_size = None  # rows per page of the lists and of their items; None is one page
 
     def file_url(self, name):
         return f'{SITE}/Shared%20Documents/{name}'
@@ -91,10 +92,14 @@ class Site:
         if path == '/sites/example.sharepoint.com:/sites/Docs':
             return {'id': 'site'}
         if path == '/sites/site/lists':
-            return {'value': [{'id': f'L{number}', 'displayName': title, 'list': {'template': template}}
-                              for number, (title, template, _) in enumerate(self.lists)]}
+            return self._page(url, [{'id': f'L{number}', 'displayName': title, 'list': {'template': template}}
+                                    for number, (title, template, _) in enumerate(self.lists)])
         if path.endswith('/items'):
-            return {'value': [{'fields': row} for row in self.lists[int(path.split('/')[-2][1:])][2]]}
+            return self._page(url, [{'fields': row} for row in self.lists[int(path.split('/')[-2][1:])][2]])
+        if path == '/sites/site/drive':
+            return {'id': 'd1'}
+        if re.fullmatch(r'/drives/[^/]+/root:/[^:]+', path):
+            return {'id': 'folder', 'folder': {}}
         if path == '/sites/site/drives':
             return {'value': self.drives}
         if path.endswith('/children'):
@@ -108,6 +113,14 @@ class Site:
                               for number, (title, _) in enumerate(self.pages)]}
         number = int(re.fullmatch(r'/sites/site/pages/P(\d+)/microsoft\.graph\.sitePage', path)[1])
         return {'canvasLayout': _layout(*self.pages[number][1])}
+
+    def _page(self, url, values):
+        if not self.page_size:
+            return {'value': values}
+        skip = re.search(r'[?&]skip=(\d+)', url)
+        end = (int(skip[1]) if skip else 0) + self.page_size
+        more = {'@odata.nextLink': f"{url.split('?')[0]}?skip={end}"} if end < len(values) else {}
+        return {**more, 'value': values[end - self.page_size:end]}
 
 
 @pytest.fixture
@@ -467,6 +480,7 @@ class Sharepoint:
         self.closed_folder = False  # the library has a subfolder that refuses to be listed
         self.libraries = [('Shared_x0020_Documents', 'Documents')]
         self.refused = {}  # part of a listing URL -> status
+        self.lists_status = None  # the answer to a request for the lists of the site
 
     def get(self, url, **kwargs):
         self.urls.append(unquote(url).lower())
@@ -474,6 +488,8 @@ class Sharepoint:
         for part, status in self.refused.items():
             if part in path and not path.endswith('$value'):
                 return _response(url, status)
+        if self.lists_status and re.search(r'/web/lists(\?|$)', path) and 'basetemplate' not in path:
+            return _response(url, self.lists_status)
         if '/shared documents/closed' in path:
             return _response(url, 403)
         if path.endswith('$value'):
@@ -747,3 +763,234 @@ def test_site_pages_need_graph_access(site, monkeypatch):
 
     assert _urls(result) == [JIRA]
     assert {'part': 'site_pages', 'reason': 'failed'} in result['errors']
+
+
+def _no_graph_token(monkeypatch):
+    def refuse(self, site_url):
+        raise RuntimeError('no app secret')
+
+    monkeypatch.setattr(SharepointAuthorizationHelper, 'generate_token_and_site_id', refuse)
+
+
+PAGE_LINK_ONLY = [_link(PAGE, 'site_page', 'Home', f'{SITE}/SitePages/P0.aspx')]
+
+
+@pytest.mark.parametrize('status', [401, 403])
+def test_an_empty_link_list_read_by_graph_after_rest_refused_is_no_error(site, monkeypatch, status):
+    _serve_rest_app(monkeypatch, {}).refused['/items'] = status
+    site.lists = [('Team links', 'links', [])]
+    site.pages = [('Home', [_quick_links(PAGE)])]
+
+    result = _links(_rest('app'))
+
+    assert result == {'links': PAGE_LINK_ONLY, 'errors': [], 'truncated': []}
+
+
+@pytest.mark.parametrize('status', [401, 403])
+def test_no_list_found_by_graph_after_rest_refused_is_no_error(site, monkeypatch, status):
+    _serve_rest_app(monkeypatch, {}).lists_status = status
+    site.pages = [('Home', [_quick_links(PAGE)])]
+
+    result = _links(_rest('app'))
+
+    assert result == {'links': PAGE_LINK_ONLY, 'errors': [], 'truncated': []}
+
+
+@pytest.mark.parametrize('refused, pattern', [('items', r'/lists/L0/items'), ('lists', r'/sites/site/lists$')])
+def test_a_list_refused_by_rest_and_graph_is_an_error_of_the_part_only(site, monkeypatch, refused, pattern):
+    rest = _serve_rest_app(monkeypatch, {})
+    if refused == 'items':
+        rest.refused['/items'] = 401
+    else:
+        rest.lists_status = 401
+    site.lists = [('Team links', 'links', [_row(WIKI)])]
+    site.pages = [('Home', [_quick_links(PAGE)])]
+    site.refuse = {pattern: 403}
+
+    result = _links(_rest('app'))
+
+    assert result == {'links': PAGE_LINK_ONLY, 'errors': [{'part': 'link_lists', 'reason': 'failed'}],
+                      'truncated': []}
+
+
+@pytest.mark.parametrize('refused', ['items', 'lists', 'listing'])
+def test_a_refused_sign_in_without_an_app_secret_ends_the_call(site, monkeypatch, refused):
+    rest = _serve_rest(monkeypatch, {'a.url': _shortcut(JIRA)})
+    _no_graph_token(monkeypatch)
+    if refused == 'items':
+        rest.refused['/items'] = 401
+    elif refused == 'lists':
+        rest.lists_status = 401
+    else:
+        rest.refused['basetemplate eq 101'] = 401
+
+    with pytest.raises(ToolException, match='401'):
+        _links(_rest())
+
+
+def test_the_list_read_still_reports_an_empty_graph_answer_as_an_error(site, monkeypatch):
+    _serve_rest_app(monkeypatch, {}).refused['/items'] = 401
+    site.lists = [('Team links', 'links', [])]
+
+    with pytest.raises(ToolException, match='List appears empty or inaccessible'):
+        _rest('app').read_list('Team links')
+
+
+def test_the_lists_read_still_reports_an_empty_graph_answer_as_an_error(site, monkeypatch):
+    _serve_rest_app(monkeypatch, {}).lists_status = 401
+
+    with pytest.raises(ToolException, match='No lists found or inaccessible'):
+        _rest('app').get_lists()
+
+
+def test_a_listing_refused_by_rest_and_graph_is_an_error_of_the_part_only(site, monkeypatch):
+    _serve_rest_app(monkeypatch, {}).refused['basetemplate eq 101'] = 401
+    site.pages = [('Home', [_quick_links(PAGE)])]
+    site.refuse = {r'/sites/site/drives$': 403}
+
+    result = _links(_rest('app'))
+
+    assert result == {'links': PAGE_LINK_ONLY, 'errors': [{'part': 'url_files', 'reason': 'failed'}],
+                      'truncated': []}
+
+
+def test_a_listing_that_fell_back_to_graph_reports_the_files_it_skipped(site, monkeypatch):
+    _serve_rest_app(monkeypatch, {}).refused['basetemplate eq 101'] = 500
+    site.files = {'note.docx': b'', 'a.url': _shortcut(JIRA)}
+    skipped = []
+
+    files = _rest('app').get_files_list(limit_files=100, include_extensions=['.url'], on_file_skipped=skipped.append)
+
+    assert [file['Name'] for file in files] == ['a.url']
+    assert skipped == ['note.docx']
+
+
+def _rest_refuses_lists_and_items(monkeypatch):
+    rest = _serve_rest_app(monkeypatch, {})
+    rest.lists_status = 403
+    rest.refused['/items'] = 403
+    return _rest('app')
+
+
+@pytest.fixture(params=['delegated', 'app'])
+def list_backend(request, site, monkeypatch):
+    return None if request.param == 'delegated' else _rest_refuses_lists_and_items(monkeypatch)
+
+
+def test_link_lists_and_rows_on_later_pages_are_read(site, list_backend):
+    site.lists = [('Tasks', 'genericList', []), ('Docs', 'documentLibrary', []),
+                  ('Team links', 'links', [_row(WIKI, 1), _row(JIRA, 2), _row(PAGE, 3)])]
+    site.page_size = 1
+
+    result = _links(list_backend)
+
+    assert _urls(result) == [WIKI, JIRA, PAGE]
+    assert not any(error['part'] == 'link_lists' for error in result['errors'])
+
+
+@pytest.mark.parametrize('pattern', [r'/sites/site/lists\?skip=', r'/lists/L1/items\?skip='])
+def test_a_failed_next_page_of_a_list_read_is_an_error_of_the_part(site, list_backend, pattern):
+    site.lists = [('Tasks', 'genericList', []), ('Team links', 'links', [_row(WIKI, 1), _row(JIRA, 2)])]
+    site.page_size = 1
+    site.refuse = {pattern: 500}
+
+    result = _links(list_backend)
+
+    assert _urls(result) == []
+    assert {'part': 'link_lists', 'reason': 'failed'} in result['errors']
+
+
+def _helper():
+    return SharepointAuthorizationHelper(tenant='example', client_id='id', client_secret='secret', scope='',
+                                         token_json='')
+
+
+def test_the_app_credential_item_read_stops_at_the_limit(site, monkeypatch):
+    _serve_rest_app(monkeypatch, {})
+    site.lists = [('Big', 'links', [{'number': number} for number in range(7)])]
+    site.page_size = 2
+
+    rows = _helper().get_list_items(SITE, 'Big', 3)
+
+    assert [row['number'] for row in rows] == [0, 1, 2]
+    pages = [url for url in site.urls if '/items' in url]
+    assert len(pages) == 2 and pages[0].endswith('$top=3')
+
+
+def test_the_app_credential_item_read_asks_for_no_page_over_the_graph_maximum(site, monkeypatch):
+    _serve_rest_app(monkeypatch, {})
+    site.lists = [('Big', 'links', [])]
+
+    assert _helper().get_list_items(SITE, 'Big', 5000) == []
+    assert site.urls[-1].endswith('$top=999')
+
+
+def test_every_request_of_the_app_credential_list_reads_has_a_time_limit(monkeypatch):
+    waits = []
+    site_url = f'{GRAPH}/sites/example.sharepoint.com:/sites/Docs'
+
+    def answer(url, body):
+        return _response(url, body=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
+
+    def get(url, **kwargs):
+        waits.append((url, kwargs.get('timeout')))
+        if 'openid-configuration' in url:
+            return answer(url, {'token_endpoint': 'https://login.example.com/token'})
+        if url == site_url:
+            return answer(url, {'id': 'site'})
+        more = {} if 'skip=' in url else {'@odata.nextLink': f"{url.split('?')[0]}?skip=1"}
+        if '/items' in url:
+            return answer(url, {**more, 'value': [{'fields': {'a': 1}}]})
+        if url.split('?')[0].endswith('/lists'):
+            return answer(url, {**more, 'value': [{'id': 'L0', 'displayName': 'Team links', 'list': {}}]})
+        # the realm request of the sign-in
+        return _response(url, 401, headers={'WWW-Authenticate': 'Bearer realm="example"'})
+
+    def post(url, **kwargs):
+        waits.append((url, kwargs.get('timeout')))
+        return answer(url, {'access_token': 'graph-tok'})
+
+    monkeypatch.setattr(requests, 'get', get)
+    monkeypatch.setattr(requests, 'post', post)
+
+    _helper().get_lists(SITE)
+    _helper().get_list_items(SITE, 'Team links', 10)
+
+    assert [url for url, wait in waits if not wait] == []
+    assert sum(url.endswith('/token') for url, _ in waits) == 2
+    later = [url.split('?')[0] for url, _ in waits if 'skip=1' in url]
+    assert any(url.endswith('/lists') for url in later) and any(url.endswith('/items') for url in later)
+
+
+def _two_drives_with_the_folder(site, refused):
+    site.files = {'a.url': _shortcut(JIRA)}
+    site.drives.append({'id': 'd2', 'name': 'Archive', 'webUrl': f'{SITE}/Archive'})
+    site.refuse = {rf'/drives/{drive}/root:/Team%20Docs$': status for drive, status in refused.items()}
+
+
+@pytest.mark.parametrize('status', [429, 500, 503])
+def test_a_library_that_cannot_be_probed_for_the_folder_is_an_error_of_the_part(site, status):
+    _two_drives_with_the_folder(site, {'d2': status})
+
+    result = _links(folder_name='Team Docs')
+
+    assert _urls(result) == [JIRA]
+    assert _url_files_outcome(result) == ([{'part': 'url_files', 'reason': 'failed'}], True)
+
+
+def test_no_library_that_can_be_probed_is_an_error_of_the_part(site):
+    _two_drives_with_the_folder(site, {'d1': 429, 'd2': 429})
+
+    result = _links(folder_name='Team Docs')
+
+    assert _url_files_outcome(result)[0] == [{'part': 'url_files', 'reason': 'failed'}]
+
+
+@pytest.mark.parametrize('status', [403, 404])
+def test_a_library_without_the_folder_or_closed_to_the_probe_is_no_error(site, status):
+    _two_drives_with_the_folder(site, {'d2': status})
+
+    result = _links(folder_name='Team Docs')
+
+    assert _urls(result) == [JIRA]
+    assert _url_files_outcome(result) == ([], False)

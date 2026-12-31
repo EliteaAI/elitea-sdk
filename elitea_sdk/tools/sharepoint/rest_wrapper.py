@@ -23,6 +23,10 @@ from ...runtime.langchain.document_loaders.image_cache import ImageDescriptionCa
 FOLDER_NOT_IN_LIBRARY = ': the folder is not in this library'
 
 
+class EmptyFallbackResult(ToolException):
+    """REST refused a list read and Graph answered with nothing, which a place that holds nothing also gives."""
+
+
 class SharepointRestWrapper(BaseSharepointWrapper):
     """Concrete SharePoint wrapper backed by *office365-rest-python-client*.
 
@@ -55,6 +59,14 @@ class SharepointRestWrapper(BaseSharepointWrapper):
     # ------------------------------------------------------------------ #
     #  Internal helpers                                                    #
     # ------------------------------------------------------------------ #
+
+    def _cause_of(self, rest_error: Exception) -> Optional[Exception]:
+        """What the error of a failed Graph fallback is chained to.
+
+        With an app secret Graph signs in on its own, so the status REST got does not say why the read failed, and
+        a 401 there must not pass for a rejected sign-in.
+        """
+        return None if self._client_secret else rest_error
 
     def _graph_helper(self):
         """Return a :class:`SharepointAuthorizationHelper` for fallback calls."""
@@ -186,15 +198,15 @@ class SharepointRestWrapper(BaseSharepointWrapper):
                 if graph_items:
                     logging.info("%d items loaded via Graph API fallback.", len(graph_items))
                     return graph_items
-                raise ToolException(
-                    "List appears empty or inaccessible via both REST and Graph APIs.")
+                raise EmptyFallbackResult(
+                    "List appears empty or inaccessible via both REST and Graph APIs.") from None
             except ToolException:
                 raise
             except Exception as graph_e:
                 logging.error("Graph API fallback failed: %s", graph_e)
                 raise ToolException(
                     f"Cannot read list '{list_title}'. "
-                    f"Check list name and permissions: {base_e} | {graph_e}")
+                    f"Check list name and permissions: {base_e} | {graph_e}") from self._cause_of(base_e)
 
     # BaseTemplate values to exclude from get_lists results
     # 101 = Document Library, 119 = Site Pages
@@ -230,14 +242,14 @@ class SharepointRestWrapper(BaseSharepointWrapper):
                 graph_lists = self._graph_helper().get_lists(self.site_url)
                 if graph_lists:
                     return graph_lists
-                raise ToolException(
-                    "No lists found or inaccessible via both REST and Graph APIs.")
+                raise EmptyFallbackResult(
+                    "No lists found or inaccessible via both REST and Graph APIs.") from None
             except ToolException:
                 raise
             except Exception as graph_e:
                 logging.error("Graph API fallback failed: %s", graph_e)
                 raise ToolException(
-                    f"Cannot retrieve lists. Check permissions: {base_e} | {graph_e}")
+                    f"Cannot retrieve lists. Check permissions: {base_e} | {graph_e}") from self._cause_of(base_e)
 
     def get_list_columns(self, list_title: str):
         """Get all columns (fields) in a SharePoint list with their metadata.
@@ -536,6 +548,7 @@ class SharepointRestWrapper(BaseSharepointWrapper):
                     include_extensions=include_extensions,
                     skip_extensions=skip_extensions,
                     form_name=form_name,
+                    on_file_skipped=on_file_skipped,
                     on_listing_gap=on_listing_gap)
                 logging.info(
                     "[SP-REST][get_files_list] Graph fallback — files=%d time=%.3fs",
@@ -545,7 +558,7 @@ class SharepointRestWrapper(BaseSharepointWrapper):
                 logging.error("REST failed: %s | Graph failed: %s", e, graph_e)
                 raise ToolException(
                     f"Can not get files. Please, double check folder name and "
-                    f"read permissions: {e} and {graph_e}")
+                    f"read permissions: {e} and {graph_e}") from self._cause_of(e)
 
     def read_file(self, path: str, is_capture_image: bool = False,
                   page_number: Optional[int] = None, sheet_name: Optional[str] = None,

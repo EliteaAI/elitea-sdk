@@ -9,7 +9,7 @@ from langchain_core.tools import ToolException
 from . import document_links
 from .graph_wrapper import SharepointGraphWrapper
 from .library_metadata import _segment
-from .rest_wrapper import FOLDER_NOT_IN_LIBRARY
+from .rest_wrapper import FOLDER_NOT_IN_LIBRARY, EmptyFallbackResult
 from .site_pages import MAX_LINKS_PER_PAGE, SitePagesSettings, _Walk, read_page_content
 from ...runtime.credential_slots import GovernedCredentialError
 from ...runtime.utils.mcp_oauth import McpAuthorizationRequired
@@ -39,7 +39,8 @@ def _status_of(exc: Optional[BaseException]) -> Optional[int]:
         status = getattr(getattr(exc, 'response', None), 'status_code', None) or getattr(exc, 'status', None)
         if status:
             return status
-        exc = exc.__cause__ or exc.__context__
+        # `raise ... from None` says that the error handled before is not the reason
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
     return None
 
 
@@ -79,9 +80,17 @@ def _column_url(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ''
 
 
+def _or_nothing(read: Callable[..., list], *args) -> list:
+    """What a list read gave; the list tools report an empty Graph fallback as an error, here it is no rows."""
+    try:
+        return read(*args)
+    except EmptyFallbackResult:
+        return []
+
+
 def _link_lists(part: _Part, backend, site_url: str) -> None:
     rows_left = MAX_LIST_ROWS
-    for entry in backend.get_lists():
+    for entry in _or_nothing(backend.get_lists):
         if str(entry.get('BaseTemplate')).lower() not in LINK_LIST_TEMPLATES:
             continue
         if rows_left <= 0:
@@ -89,7 +98,7 @@ def _link_lists(part: _Part, backend, site_url: str) -> None:
         if rows_left <= 0 or part.out_of_time():
             return
         try:
-            rows = backend.read_list(entry['Title'], rows_left)
+            rows = _or_nothing(backend.read_list, entry['Title'], rows_left)
         except Exception as exc:
             part.fail(exc)
             continue
