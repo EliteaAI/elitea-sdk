@@ -23,7 +23,7 @@ LINK_LIST_TEMPLATES = ('links', '103')
 
 
 class _OutOfTime(ToolException):
-    """Stops a file listing; a ToolException, so that the backend passes it on and starts no fallback."""
+    """Stops a file listing; a ToolException, so that the listing of a backend passes it on."""
 
 
 def _status_of(exc: Optional[BaseException]) -> Optional[int]:
@@ -122,14 +122,19 @@ def _url_files(part: _Part, backend, download: Callable[[str, float], bytes], fo
                form_name: Optional[str], listing_limit: int) -> None:
     skipped = 0
 
-    def on_skipped(_name: str) -> None:
-        nonlocal skipped
-        skipped += 1
+    def stop_when_out_of_time() -> None:
         if part.out_of_time():
             raise _OutOfTime("The time to list the files has passed.")
 
+    def on_skipped(_name: str) -> None:
+        nonlocal skipped
+        skipped += 1
+        stop_when_out_of_time()
+
     def on_gap(_reason: str) -> None:
         part.cut = True
+        # The REST backend reports a gap before it lists a second time, also after it caught the stop itself
+        stop_when_out_of_time()
 
     rows = backend.get_files_list(folder_name, listing_limit, form_name, ['.url'], None,
                                   on_file_skipped=on_skipped, on_listing_gap=on_gap)

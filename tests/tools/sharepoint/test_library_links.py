@@ -83,7 +83,7 @@ class Site:
                          headers={'Content-Type': 'application/json'})
 
     def _json(self, url):
-        path = url[len(GRAPH):]
+        path = url[len(GRAPH):].split('?')[0]
         if path == '/sites/example.sharepoint.com:/sites/Docs':
             return {'id': 'site'}
         if path == '/sites/site/lists':
@@ -417,9 +417,11 @@ class Sharepoint:
     """The REST service of one site, as the session of the office365 client sees it."""
 
     def __init__(self, files, rows):
-        self.files, self.rows = files, rows  # files: name -> content; only those under `lists` of a link list
+        self.files, self.rows = files, rows  # files: name -> content; rows: the items of the link list
+        self.urls = []
 
     def get(self, url, **kwargs):
+        self.urls.append(unquote(url).lower())
         path = unquote(url).lower()
         if path.endswith('$value'):
             name = re.search(r'/shared documents/([^\')]+)', unquote(url), re.IGNORECASE)[1]
@@ -457,6 +459,20 @@ def _serve_rest(monkeypatch, files, rows=()):
     served = Sharepoint(files, list(rows))
     monkeypatch.setattr(requests.Session, 'get', lambda session, url, **kwargs: served.get(url, **kwargs))
     monkeypatch.setattr(requests.Session, 'post', lambda session, url, **kwargs: served.post(url, **kwargs))
+    return served
+
+
+def test_no_second_listing_is_started_when_the_time_of_its_part_has_passed(site, monkeypatch):
+    monkeypatch.setattr(SharepointAuthorizationHelper, 'generate_token_and_site_id',
+                        lambda self, site_url: ('graph-tok', 'site'))
+    rest = _serve_rest(monkeypatch, {'b.url': _shortcut(JIRA)})
+    site.files = {'a.docx': b''}
+    site.seconds = {'/children': 101}
+
+    result = _links(_rest('app'), folder_name='Team Docs')
+
+    assert result['errors'] == [{'part': 'url_files', 'reason': 'too_slow'}]
+    assert not any('basetemplate eq 101' in url for url in rest.urls)
 
 
 def test_the_three_kinds_are_read_with_app_credentials(site, monkeypatch):
