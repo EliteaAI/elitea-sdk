@@ -20,6 +20,7 @@ TEMPLATES_PATH = "/sitepages/templates/"
 IMAGE_WEB_PART = "d1d91016-032f-456d-98a4-721247c305e8"
 QUICK_LINKS_WEB_PART = "c70391ea-0b10-4ee9-b2b4-006d3fcad0cd"
 MARKDOWN_WEB_PART = "1ef5ed11-ce7b-44be-bc5e-4abd55101d16"
+CODE_SNIPPET_WEB_PART = "7b317bca-c919-4982-af2f-8399173e5a1e"
 # Web parts that pick their items when the page is viewed: only their type and heading are shown
 DYNAMIC_WEB_PARTS = frozenset({
     "8c88f208-6c77-4bdb-86a0-0c47b4316588",  # News
@@ -39,6 +40,10 @@ _HEADING_KEYS = ("title", "listTitle")
 _ITEM_KEY_RE = re.compile(r"^(.*?\[\d+\])")
 # SharePoint stores some characters of serverProcessedContent text as "%XX;" ("[" as "%5B;", "]" as "%5D;")
 _SP_ESCAPE_RE = re.compile(r"%([0-9A-Fa-f]{2});")
+# Characters an editor adds to code that a reader doesn't see: a zero-width space holds an empty line open, and a
+# non-breaking space stands for an indent space
+_ZERO_WIDTH_SPACE = "\u200b"
+_NO_BREAK_SPACE = "\u00a0"
 _CONTROL_DATA_RE = re.compile(r'data-sp-controldata="([^"]*)"')
 COLLAPSIBLE_ZONE = 1
 
@@ -73,6 +78,11 @@ def _coerce_text(value: Any) -> str:
 def _decode_sp_escapes(text: str) -> str:
     """The text with SharePoint's "%XX;" escapes turned back into their characters."""
     return _SP_ESCAPE_RE.sub(lambda match: chr(int(match.group(1), 16)), text)
+
+
+def _clean_code(text: str) -> str:
+    """Code as the author typed it: no editor-only characters, and no blank lines around it (indentation is kept)."""
+    return text.replace(_ZERO_WIDTH_SPACE, "").replace(_NO_BREAK_SPACE, " ").strip("\r\n")
 
 
 def _keep_dicts(value: Any) -> List[dict]:
@@ -171,6 +181,7 @@ class ContentGroup:
     html: List[str] = field(default_factory=list)
     links: List[str] = field(default_factory=list)
     images: List[Tuple[str, str]] = field(default_factory=list)  # (alt, url)
+    code: List[str] = field(default_factory=list)  # source code, shown as it was typed
 
 
 @dataclass
@@ -214,7 +225,8 @@ def _extract_item_key(key: str) -> str:
     return match.group(1) if match else ""
 
 
-def _group_processed_content(processed: dict, alt_override: str = "", text_is_html_source: bool = False) -> List[ContentGroup]:
+def _group_processed_content(processed: dict, alt_override: str = "", text_is_html_source: bool = False,
+                             text_is_code: bool = False) -> List[ContentGroup]:
     groups: Dict[str, ContentGroup] = {}
     alts: Dict[str, str] = {}
 
@@ -222,14 +234,22 @@ def _group_processed_content(processed: dict, alt_override: str = "", text_is_ht
         return groups.setdefault(_extract_item_key(key), ContentGroup())
 
     for entry in _keep_dicts(processed.get("searchablePlainTexts")):
-        key, value = _coerce_text(entry.get("key")), _decode_sp_escapes(_coerce_text(entry.get("value"))).strip()
+        key, value = _coerce_text(entry.get("key")), _decode_sp_escapes(_coerce_text(entry.get("value")))
+        if text_is_code:
+            value = _clean_code(value)
+            if value.strip() and key not in _HEADING_KEYS:
+                get_or_add_group(key).code.append(value)
+            continue
+        value = value.strip()
         if not value or key in _HEADING_KEYS:
             continue
         if key.casefold().endswith(("alternatetext", "alttext")):
             alts[_extract_item_key(key)] = value
             continue
         get_or_add_group(key).texts.append(value)
-    for entry in _keep_dicts(processed.get("htmlStrings")):
+    # The Code snippet web part keeps the code as searchable text; its HTML is the editor's own markup (a line
+    # per block, line numbers, a placeholder), which the reader doesn't see as page content
+    for entry in [] if text_is_code else _keep_dicts(processed.get("htmlStrings")):
         value = _coerce_text(entry.get("value")).strip()
         if value:
             get_or_add_group(_coerce_text(entry.get("key"))).html.append(value)
@@ -246,7 +266,7 @@ def _group_processed_content(processed: dict, alt_override: str = "", text_is_ht
     whole_part = groups.get("")
     if text_is_html_source and whole_part is not None and whole_part.html:
         whole_part.texts.clear()
-    return [g for g in groups.values() if g.texts or g.html or g.links or g.images]
+    return [g for g in groups.values() if g.texts or g.html or g.links or g.images or g.code]
 
 
 def _find_heading(processed: dict) -> str:
@@ -277,7 +297,8 @@ def parse_web_part(part: dict) -> WebPart:
         if caption and not any(caption in g.texts for g in groups):
             groups.append(ContentGroup(texts=[caption]))
         return WebPart(kind="image" if groups else "empty", groups=groups, **base)
-    groups = _group_processed_content(processed, text_is_html_source=type_id == MARKDOWN_WEB_PART)
+    groups = _group_processed_content(processed, text_is_html_source=type_id == MARKDOWN_WEB_PART,
+                                      text_is_code=type_id == CODE_SNIPPET_WEB_PART)
     return WebPart(kind="static" if groups else "empty", groups=groups, **base)
 
 

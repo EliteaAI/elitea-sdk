@@ -203,8 +203,16 @@ def _format_page_header(title: str, kind: str, state: str, modified: str, modifi
     return lines
 
 
+def _fence_code(code: str) -> str:
+    """The code in a fenced block, its fence longer than any run of backticks inside it."""
+    longest = max((len(run) for run in re.findall(r"`+", code)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}\n{code}\n{fence}"
+
+
 def _render_content_group(group: ContentGroup, page_url: str, budget: ExpansionBudget) -> List[str]:
     lines = [convert_web_part_html(value, page_url, budget) for value in group.html]
+    lines.extend(_fence_code(code) for code in group.code)
     links = [link_url(page_url, value) or value for value in group.links]
     text = " · ".join(group.texts)
     if text and links:
